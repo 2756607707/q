@@ -1,0 +1,7 @@
+Id: i32,
+TutorialType: i32 = 0,
+TutorialOrder: i32 = 0,
+DropId: i32 = 0,
+DisableDropReward: bool = false,
+DefaultUnlock: bool = false,
+SilentUnlock: bool = false,

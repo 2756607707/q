@@ -1,0 +1,7 @@
+Id: i32,
+ItemId: i32,
+ItemCount: i32,
+PayId: i32,
+StageImage: []const u8 = "",
+BonusItemCount: i32 = 0,
+SpecialBonusItemCount: i32 = 0,

@@ -1,0 +1,5 @@
+Id: i32,
+GroupId: i32 = 0,
+DifficultPreLevel: []const i32 = &.{},
+Star: i32 = 0,
+Line: i32 = 0,

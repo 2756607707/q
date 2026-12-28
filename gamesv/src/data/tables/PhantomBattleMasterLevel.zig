@@ -1,0 +1,11 @@
+const std = @import("std");
+Id: i32,
+Level: i32 = 0,
+ActivityId: i32 = 0,
+Exp: i32 = 0,
+ExpNext: i32 = 0,
+ExpNeed: i32 = 0,
+UnlockDropId: i32 = 0,
+NormalDropId: i32 = 0,
+TitleId: i32 = 0,
+Desc: []const []const u8 = &.{},

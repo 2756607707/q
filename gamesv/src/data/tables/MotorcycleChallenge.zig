@@ -1,0 +1,8 @@
+Id: i32,
+LevelPlayId: i32 = 0,
+NeedScore: i32 = 0,
+Reward: i32 = 0,
+JumpId: i32 = 0,
+UnlockTravelLevel: i32 = 0,
+UnlockQuestId: i32 = 0,
+ClassificationId: i32 = 0,

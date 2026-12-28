@@ -1,0 +1,12 @@
+const std = @import("std");
+Id: i32,
+BuffId: []const i32 = &.{},
+PassiveSkill: []const std.json.Value = &.{},
+Texture: []const u8 = "",
+Name: []const u8 = "",
+PopDescIdList: []const i32 = &.{},
+BuffTitle: []const u8 = "",
+BuffDesc: []const u8 = "",
+BuffDescParam: []const std.json.Value = &.{},
+Description: []const u8 = "",
+DescriptionParam: []const []const u8 = &.{},

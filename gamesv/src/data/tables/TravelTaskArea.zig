@@ -1,0 +1,5 @@
+Id: i32,
+ActivityId: i32 = 0,
+UnLockCondition: i32 = 0,
+UnlockAccessId: i32 = 0,
+Sort: i32 = 0,

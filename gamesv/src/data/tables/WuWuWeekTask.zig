@@ -1,0 +1,7 @@
+Id: i32,
+WrapId: i32 = 0,
+ActivityId: i32 = 0,
+ConditionGroup: i32 = 0,
+ProgressType: i32 = 0,
+ProgressCondition: i32 = 0,
+DropId: i32 = 0,

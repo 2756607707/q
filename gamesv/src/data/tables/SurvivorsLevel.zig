@@ -1,0 +1,20 @@
+const std = @import("std");
+const IntMap = @import("int_map.zig").IntMap;
+
+Id: i32,
+ActivityId: i32 = 0,
+InstId: i32 = 0,
+UnlockConditionId: i32 = 0,
+EndlessMode: bool = false,
+InitRoles: []const i32 = &.{},
+InitWeapons: []const i32 = &.{},
+Diff: i32 = 0,
+Icon: []const u8 = "",
+Name: []const u8 = "",
+InstDesc: IntMap(i32, []const u8) = .{},
+TargetDesc: IntMap(i32, []const u8) = .{},
+MonsterSpawnPoints: []const i32 = &.{},
+ComboCfgId: i32 = 0,
+RewardId: []const i32 = &.{},
+BoundsPath: []const u8 = "",
+LevelInfoType: i32 = 0,

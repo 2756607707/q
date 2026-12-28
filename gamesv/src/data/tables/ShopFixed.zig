@@ -1,0 +1,17 @@
+const std = @import("std");
+
+Id: i32,
+ShopId: i32 = 0,
+SortIndex: i32 = 0,
+ItemId: i32 = 0,
+ItemNum: i32 = 1,
+CondId: i32 = 0,
+VisableCondition: i32 = 0,
+DisableCondition: i32 = 0,
+LimitNum: i32 = -1,
+OriginalPrice: std.json.Value = .null,
+Price: std.json.Value = .null,
+Show: bool = true,
+Label: []const u8 = "",
+SwitchText: []const u8 = "",
+PurchaseText: []const u8 = "",

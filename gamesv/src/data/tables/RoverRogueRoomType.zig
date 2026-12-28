@@ -1,0 +1,10 @@
+const std = @import("std");
+Id: i32,
+EnterEntityId: i32 = 0,
+RoomType: []const u8 = "",
+EnableRoomReward: bool = false,
+EnableLootChange: bool = false,
+EnableBlessGroupe: bool = false,
+Name: []const u8 = "",
+Icon: []const u8 = "",
+MusicState: []const u8 = "",

@@ -1,0 +1,12 @@
+const std = @import("std");
+Id: i32,
+Name: []const u8 = "",
+Type: i32 = 0,
+TreeLevel: i32 = 0,
+Area: i32 = 0,
+IndexId: i32 = 0,
+PreNode: i32 = 0,
+UnlockCondition: i32 = 0,
+Effect: []const i32 = &.{},
+Icon: []const u8 = "",
+TagName: []const u8 = "",

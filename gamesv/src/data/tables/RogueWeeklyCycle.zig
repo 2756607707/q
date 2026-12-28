@@ -1,0 +1,6 @@
+ActivityId: i32 = 0,
+Id: i32,
+TimeId: i32 = 0,
+InstId: i32 = 0,
+BaseScore: i32 = 0,
+MaxScore: i32 = 0,

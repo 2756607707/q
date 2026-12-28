@@ -1,0 +1,6 @@
+Id: i32,
+WeatherType: i32 = 0,
+PhotoWeatherType: i32 = 0,
+Type: i32 = 0,
+DAPath: []const u8 = "",
+SeasonCondition: i32 = 0,

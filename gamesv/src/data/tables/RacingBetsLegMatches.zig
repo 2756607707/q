@@ -1,0 +1,12 @@
+const std = @import("std");
+Id: i32,
+MatchId: i32 = 0,
+Name: []const u8 = "",
+SimpleName: []const u8 = "",
+ShortName: []const u8 = "",
+Type: i32 = 0,
+EndPoint: i32 = 0,
+DiceTypeList: []const i32 = &.{},
+OrganList: []const []const u8 = &.{},
+ShowOrganList: []const i32 = &.{},
+BtnBgPath: []const u8 = "",

@@ -1,0 +1,12 @@
+const std = @import("std");
+Id: i32,
+Title: []const u8 = "",
+Desc: []const u8 = "",
+Steps: []const i32 = &.{},
+ChapterImageSmall: []const u8 = "",
+ChapterImageLarge: []const u8 = "",
+MusicEvent: []const u8 = "",
+SubEnding1: i32 = 0,
+SubEnding2: i32 = 0,
+SubEnding3: i32 = 0,
+BranchPoint: i32 = 0,

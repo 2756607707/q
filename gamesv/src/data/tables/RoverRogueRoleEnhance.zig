@@ -1,0 +1,12 @@
+const std = @import("std");
+Id: i32,
+RoleType: []const i32 = &.{},
+Name: []const u8 = "",
+Desc: []const u8 = "",
+DescParams: []const []const u8 = &.{},
+BriefDesc: []const u8 = "",
+BriefDescParams: []const std.json.Value = &.{},
+AdditionText: []const u8 = "",
+AdditionParams: []const std.json.Value = &.{},
+Icon: []const u8 = "",
+IsRecommend: bool = false,

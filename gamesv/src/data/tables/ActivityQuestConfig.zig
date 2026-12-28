@@ -1,0 +1,6 @@
+Id: i32,
+QuestId: i32 = 0,
+ActivityId: i32 = 0,
+ConditionId: i32 = 0,
+OpenDay: i32 = 0,
+IsDisplay: bool = false,

@@ -1,0 +1,13 @@
+const std = @import("std");
+Id: i32,
+QuestKey: []const u8 = "",
+QuestName: []const u8 = "",
+QuestType: i32 = 0,
+IsRepeat: bool = false,
+IsAutoTrack: bool = false,
+QuestText: []const u8 = "",
+IsOnline: i32 = 0,
+RewardShow: i32 = 0,
+AreaId: i32 = 0,
+Duration: i32 = 0,
+PanelTexturePath: []const u8 = "",

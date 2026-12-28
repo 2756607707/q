@@ -1,0 +1,6 @@
+Id: i32,
+AnomalyFuncId: i32 = 0,
+QuestFuncId: i32 = 0,
+ItemId: i32 = 0,
+ActivityId: i32 = 0,
+MapId: i32 = 0,

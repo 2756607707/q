@@ -1,0 +1,10 @@
+const std = @import("std");
+Id: i32,
+ActivityId: i32 = 0,
+Index: i32 = 0,
+RewardName: []const u8 = "",
+PageType: i32 = 0,
+LimitTime: bool = false,
+DelayTime: i32 = 0,
+DropId: i32 = 0,
+JumpId: i32 = 0,

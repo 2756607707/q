@@ -1,0 +1,10 @@
+const std = @import("std");
+Id: i32,
+WeaponId: i32 = 0,
+Level: i32 = 0,
+Effect: i32 = 0,
+Quality: i32 = 0,
+Describe: []const u8 = "",
+PropertyId: i32 = 0,
+PropertyValue: i32 = 0,
+IsPercent: bool = false,

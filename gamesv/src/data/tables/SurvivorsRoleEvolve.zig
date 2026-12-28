@@ -1,0 +1,11 @@
+const std = @import("std");
+Id: i32,
+RoleId: i32 = 0,
+Level: i32 = 0,
+Quality: i32 = 0,
+CondLevel: i32 = 0,
+CondType: i32 = 0,
+EvolveName: []const u8 = "",
+Describe: []const u8 = "",
+Icon: []const u8 = "",
+SkillId: i32 = 0,

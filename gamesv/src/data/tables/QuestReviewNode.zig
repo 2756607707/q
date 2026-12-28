@@ -1,0 +1,5 @@
+﻿Id: i32,
+QuestLine: i32 = 0,
+PosIndex: i32 = 0,
+SuccessorNodeId: i32 = 0,
+ShowOnceUnlock: bool = false,

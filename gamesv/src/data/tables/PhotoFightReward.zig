@@ -1,0 +1,5 @@
+Id: i32,
+ActivityId: i32 = 0,
+TabId: i32 = 0,
+Target: i32 = 0,
+RewardId: i32 = 0,

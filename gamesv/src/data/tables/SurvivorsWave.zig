@@ -1,0 +1,11 @@
+const std = @import("std");
+Id: i32,
+Level: i32 = 0,
+Wave: i32 = 0,
+WaveConditions: []const i32 = &.{},
+WaveTime: i32 = 0,
+EndlessModeWaveTime: i32 = 0,
+ConditionSpawnIds: []const i32 = &.{},
+EndlessModeConditionSpawnIds: []const i32 = &.{},
+WaveType: i32 = 0,
+TreasurePool: std.json.Value = .null,

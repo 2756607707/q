@@ -1,0 +1,5 @@
+Id: i32,
+SheriffAnomalyId: i32 = 0,
+SheriffClueId: []const i32 = &.{},
+Context: []const u8 = "",
+Icon: []const u8 = "",

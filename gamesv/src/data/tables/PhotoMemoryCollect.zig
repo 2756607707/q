@@ -1,0 +1,8 @@
+Id: i32,
+TopicID: i32 = 0,
+Type: i32 = 0,
+Rank: i32 = 0,
+ClueId: i32 = 0,
+DropId: i32 = 0,
+QuestId: i32 = 0,
+QuestIdList: []const i32 = &.{},

@@ -1,0 +1,6 @@
+Id: i32,
+MonsterId: i32 = 0,
+Type: i32 = 0,
+IsSkin: bool = false,
+OriginalFormInfoId: i32 = 0,
+DefaultUnlock: bool = false,

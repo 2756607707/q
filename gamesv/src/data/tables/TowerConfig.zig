@@ -1,0 +1,23 @@
+pub const ShowMonsterLevel = struct {
+    Item1: i32 = 0,
+    Item2: i32 = 0,
+};
+
+Id: i32,
+Season: i32 = 0,
+Difficulty: i32 = 0,
+AreaNum: i32 = 0,
+Floor: i32 = 0,
+InstanceId: i32 = 0,
+AreaName: []const u8 = "",
+Cost: i32 = 0,
+RecommendElement: []const i32 = &.{},
+ShowMonsters: []const i32 = &.{},
+ShowMonstersAndLevel: []const ShowMonsterLevel = &.{},
+ShowBuffs: []const i32 = &.{},
+RoleBuff: []const i32 = &.{},
+MonsterBuff: []const i64 = &.{},
+Target: []const i32 = &.{},
+TargetConfig: []const i32 = &.{},
+BgPath: []const u8 = "",
+ItemBgPath: []const u8 = "",

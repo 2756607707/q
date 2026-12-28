@@ -1,0 +1,11 @@
+const std = @import("std");
+Id: i32,
+Slots: []const i32 = &.{},
+InspirationInitValue: i32 = 0,
+InspirationMaxValue: i32 = 0,
+InspirationRecoverSec: i32 = 0,
+LimitRewardDuration: i32 = 0,
+State1UnlockCondition: i32 = 0,
+State2UnlockCondition: i32 = 0,
+RecommendQuestId: i32 = 0,
+RecommendQuestTips: []const u8 = "",

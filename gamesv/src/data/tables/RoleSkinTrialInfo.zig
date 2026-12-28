@@ -1,0 +1,8 @@
+Id: i32,
+RoleId: i32 = 0,
+TrialRoleId: i32 = 0,
+PreviewSkinId: i32 = 0,
+InstanceId: i32 = 0,
+AccessId: i32 = 0,
+DropId: i32 = 0,
+UiConfigId: i32 = 0,

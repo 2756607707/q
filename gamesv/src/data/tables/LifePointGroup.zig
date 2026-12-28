@@ -1,0 +1,8 @@
+GroupId: i32,
+ChallengeList: []const i32 = &.{},
+LockEntracneGroupNumResource: []const u8 = "",
+EntracneGroupNumResource: []const u8 = "",
+HighlightEntranceResource: []const u8 = "",
+LockHighlightEntranceResource: []const u8 = "",
+LevelNumResource: []const u8 = "",
+Name: []const u8 = "",

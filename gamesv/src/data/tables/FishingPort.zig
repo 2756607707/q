@@ -1,0 +1,13 @@
+const std = @import("std");
+Id: i32,
+EntityConfigId: i32 = 0,
+NpcEntityConfigId: i32 = 0,
+UnlockCondition: i32 = 0,
+SceneConfigId: i32 = 0,
+SailingPoint: i32 = 0,
+AshorePoint: i32 = 0,
+MarkId: i32 = 0,
+ShopId: i32 = 0,
+EnterRange: i32 = 0,
+LeaveRange: i32 = 0,
+RangeCenter: i32 = 0,

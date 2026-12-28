@@ -1,0 +1,8 @@
+Id: i32,
+ActivityId: i32 = 0,
+ConditionGroup: i32 = 0,
+TargetQuestID: i32 = 0,
+DirectTrainActivityId: i32 = 0,
+PathQuestArray: []const i32 = &.{},
+MaleSkinId: i32 = 0,
+FemaleSkinId: i32 = 0,

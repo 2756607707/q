@@ -1,0 +1,6 @@
+Id: i32,
+ActivityId: i32 = 0,
+TitleText: []const u8 = "",
+DirectTrainActivityId: i32 = 0,
+IsEnd: bool = false,
+Type: i32 = 0,

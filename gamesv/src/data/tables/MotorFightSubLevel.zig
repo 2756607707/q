@@ -1,0 +1,13 @@
+const std = @import("std");
+SubLevelId: i32,
+SubLevelType: i32 = 0,
+WaveGroupIds: []const i32 = &.{},
+PreSegmentId: i32 = 0,
+MobilePreSegmentId: i32 = 0,
+PreSegmentLength: i32 = 0,
+SegmentId: i32 = 0,
+MobileSegmentId: i32 = 0,
+WorldSpeedMultiply: i32 = 0,
+BornDistance: i32 = 0,
+DistanceToNext: i32 = 0,
+LevelAttrRate: []const i32 = &.{},

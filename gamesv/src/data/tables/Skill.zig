@@ -1,0 +1,5 @@
+Id: i32,
+MaxSkillLevel: i32,
+SkillGroupId: i32,
+SkillLevelGroupId: i32,
+SkillType: i32 = 0,

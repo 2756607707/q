@@ -1,0 +1,5 @@
+Id: i32,
+BattleScoreId: i32 = 0,
+BuringTideDesc: []const u8 = "",
+HotDesc: []const u8 = "",
+IsOpenHot: bool = false,

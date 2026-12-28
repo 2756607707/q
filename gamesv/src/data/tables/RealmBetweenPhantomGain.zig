@@ -1,0 +1,5 @@
+Id: i32,
+ActivityId: i32 = 0,
+MonsterInfoId: i32 = 0,
+UnLockReward: i32 = 0,
+Sort: i32 = 0,

@@ -1,0 +1,22 @@
+Attribution / 归属声明
+=======================
+
+This repository is a derivative work (fork) of the open-source project
+"zizzy" by WavyRooms / xeondev:
+
+    Upstream: https://git.xeondev.com/WavyRooms/zizzy
+    Community: https://discord.xeondev.com
+    Client patch (helios): https://git.xeondev.com/WavyRooms/helios
+
+The original zizzy code base and its design originate from the upstream
+authors. Changes in this repository (including the 4.0 protocol port, quest
+runner, world/reward/spawn helpers, documentation and client-side patch
+scripts authored here) are maintained by the maintainers of this fork.
+
+No license file is included in this repository because the upstream project
+does not ship an explicit license text. This repository does not grant,
+extend, or relicense any rights to the upstream code. If the upstream authors
+publish terms, those terms take precedence for the upstream portions.
+
+Game assets (BinData, client pak files, and any extracted game data) are NOT
+included in this repository. See README for how to supply your own BinData.

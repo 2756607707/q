@@ -1,0 +1,8 @@
+RoundId: i32,
+ActivityId: i32 = 0,
+PreRoundId: i32 = 0,
+Size: i32 = 7,
+RewardSortList: []const i32 = &.{},
+YellowRoundIcon: []const u8 = "",
+BlackRoundIcon: []const u8 = "",
+TogRoundIcon: []const u8 = "",

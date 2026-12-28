@@ -1,0 +1,13 @@
+const std = @import("std");
+Id: i32,
+ActivityId: i32 = 0,
+PersonType: i32 = 0,
+Type: i32 = 0,
+QualityId: i32 = 0,
+PropList: []const i32 = &.{},
+MainEntry: i32 = 0,
+Name: []const u8 = "",
+AttributesDescription: []const u8 = "",
+Icon: []const u8 = "",
+SortId: i32 = 0,
+FragmentNum: i32 = 0,

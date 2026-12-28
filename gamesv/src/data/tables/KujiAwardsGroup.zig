@@ -1,0 +1,5 @@
+Id: i32,
+KujiId: i32 = 0,
+Amount: i32 = 0,
+RewardId: i32 = 0,
+Rank: i32 = 0,

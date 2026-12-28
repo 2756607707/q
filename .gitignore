@@ -1,0 +1,14 @@
+# Build artifacts
+zig-out/
+.zig-cache/
+proto/pb/*
+
+# Persistent state
+state/account/
+state/player/
+
+# BinData
+assets/BinData
+
+# Stray debug symbols
+*.pdb

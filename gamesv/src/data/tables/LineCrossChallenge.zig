@@ -1,0 +1,13 @@
+const std = @import("std");
+Id: i32,
+GroupId: i32 = 0,
+Difficulty: i32 = 0,
+SubTitle: []const u8 = "",
+DifficultTexture: []const u8 = "",
+ActivityId: i32 = 0,
+OpenDay: i32 = 0,
+RewardId: i32 = 0,
+EntityConfigId: i32 = 0,
+Name: []const u8 = "",
+DifficultDesc: []const u8 = "",
+Desc: []const u8 = "",

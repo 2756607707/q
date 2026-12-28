@@ -1,0 +1,12 @@
+const std = @import("std");
+Id: i32,
+ExploreBox: []const i32 = &.{},
+Name: []const u8 = "",
+PlotIdList: []const i32 = &.{},
+DescBigBgPath: []const u8 = "",
+DescGridBgPath: []const u8 = "",
+DescGridBgAddX: i32 = 0,
+BuffLockDesc: []const u8 = "",
+BuffActiveDesc: []const u8 = "",
+BuffId: i32 = 0,
+MonsterIconPath: []const u8 = "",

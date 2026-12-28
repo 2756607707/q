@@ -1,0 +1,5 @@
+Id: i32,
+FetterId: i32,
+Cost: i32,
+LockGroup: []const i32 = &.{},
+DiscardGroup: []const i32 = &.{},

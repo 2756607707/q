@@ -1,0 +1,10 @@
+const std = @import("std");
+GroupId: i32,
+WaveIds: []const i32 = &.{},
+GroupType: i32 = 0,
+GroupLength: i32 = 0,
+BossFightTime: i32 = 0,
+BossFightDistance: i32 = 0,
+AttrRate: []const i32 = &.{},
+DamageIds: []const i32 = &.{},
+Amplify: i32 = 0,

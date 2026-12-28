@@ -1,0 +1,13 @@
+const std = @import("std");
+Id: i32,
+QualityId: i32 = 0,
+ItemAccess: []const std.json.Value = &.{},
+Icon: []const u8 = "",
+IconMiddle: []const u8 = "",
+IconSmall: []const u8 = "",
+ShowTypes: []const i32 = &.{},
+Title: []const u8 = "",
+AttributesDescription: []const u8 = "",
+ObtainedShowDescription: []const u8 = "",
+TypeDescription: []const u8 = "",
+BgDescription: []const u8 = "",

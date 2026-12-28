@@ -1,0 +1,13 @@
+const std = @import("std");
+Id: i32,
+ActivityId: i32 = 0,
+Name: []const u8 = "",
+Area: i32 = 0,
+Type: i32 = 0,
+IndexId: i32 = 0,
+IndexSortId: i32 = 0,
+PreNode: []const i32 = &.{},
+UnlockCondition: i32 = 0,
+UnlockConditionDesc: []const u8 = "",
+Effect: i32 = 0,
+Icon: []const u8 = "",

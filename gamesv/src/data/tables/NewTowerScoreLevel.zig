@@ -1,0 +1,11 @@
+const std = @import("std");
+Id: i32,
+Level: []const u8 = "",
+Icon: []const u8 = "",
+IconSettlement: []const u8 = "",
+BgColor: []const u8 = "",
+SquareColor: []const u8 = "",
+CircleColor: []const u8 = "",
+GridColor: []const u8 = "",
+BgLightColor: []const u8 = "",
+TextColor: []const u8 = "",

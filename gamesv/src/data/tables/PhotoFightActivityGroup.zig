@@ -1,0 +1,5 @@
+Id: i32,
+ActivityId: i32 = 0,
+SortId: i32 = 0,
+Difficulty: []const i32 = &.{},
+OpenDay: i32 = 0,

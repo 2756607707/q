@@ -1,0 +1,11 @@
+const std = @import("std");
+Id: i32,
+ItemIds: []const i32 = &.{},
+Goal: []const i32 = &.{},
+DropIds: []const i32 = &.{},
+UnlockCondition: i32 = 0,
+MaxLevelCost: i32 = 0,
+MaxLevelDropId: i32 = 0,
+MaxStableValue: i32 = 0,
+MaxDeliveryCount: i32 = 0,
+AltarMarkId: i32 = 0,

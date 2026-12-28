@@ -1,0 +1,6 @@
+Id: i32,
+ActivityId: i32 = 0,
+DropId: i32 = 0,
+QuestId: i32 = 0,
+QuestName: []const u8 = "",
+QuestDesc: []const u8 = "",

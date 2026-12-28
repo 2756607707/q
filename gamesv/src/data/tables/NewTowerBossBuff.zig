@@ -1,0 +1,10 @@
+const std = @import("std");
+Id: i32,
+SkillBgQuality: []const u8 = "",
+SkillIconBgQuality: []const u8 = "",
+DetailTipBgQuality: []const u8 = "",
+BuffColor: []const u8 = "",
+SkillIcon: []const u8 = "",
+SmallIcon: []const u8 = "",
+SkillTitle: []const u8 = "",
+SkillDesc: []const u8 = "",

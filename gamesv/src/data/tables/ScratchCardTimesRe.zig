@@ -1,0 +1,7 @@
+TaskId: i32,
+TaskName: []const u8 = "",
+TaskType: i32 = 0,
+TaskTypeName: []const u8 = "",
+TaskReward: i32 = 0,
+TaskParams: []const i32 = &.{},
+RefreshTimesLimit: i32 = 0,

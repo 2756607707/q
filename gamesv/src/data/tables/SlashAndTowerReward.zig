@@ -1,0 +1,6 @@
+Id: i32,
+BelongToSeason: i32 = 0,
+SumScore: i32 = 0,
+RewardId: i32 = 0,
+EndLessReward: bool = false,
+Desc: []const u8 = "",

@@ -1,0 +1,11 @@
+const std = @import("std");
+Id: i32,
+AttriId: i32 = 0,
+Name: []const u8 = "",
+Desc: []const u8 = "",
+ShowInMainGun: bool = false,
+ShowInWingman: bool = false,
+ShowInCommon: bool = false,
+SortId: i32 = 0,
+Ratio: i32 = 0,
+IsNeedPercentSign: bool = false,

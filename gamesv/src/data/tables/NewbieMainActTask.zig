@@ -1,0 +1,6 @@
+Id: i32,
+TabId: i32 = 0,
+QuestId: i32 = 0,
+Quest: []const i32 = &.{},
+QuestType: i32 = 0,
+Act: i32 = 0,

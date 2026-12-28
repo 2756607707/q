@@ -1,0 +1,5 @@
+Id: i32,
+PlayerLevelMax: i32 = 0,
+ConditionGroupId: i32 = 0,
+AiTeamLevelId: i32 = 0,
+TrainingLevel: i32 = 0,

@@ -1,0 +1,10 @@
+const std = @import("std");
+Id: i32,
+TaskType: i32 = 0,
+TargetName: []const u8 = "",
+TaskSubType: i32 = 0,
+AccessPathId: i32 = 0,
+TargetReward: i32 = 0,
+ProgressType: i32 = 0,
+Grade: i32 = 0,
+Version: i32 = 0,

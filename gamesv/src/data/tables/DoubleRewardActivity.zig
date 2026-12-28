@@ -1,0 +1,5 @@
+Id: i32,
+Type: i32 = 0,
+Count: i32 = 0,
+UpRate: i32 = 0,
+Prefab: []const u8 = "",

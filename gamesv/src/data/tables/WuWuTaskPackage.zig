@@ -1,0 +1,5 @@
+Id: i32,
+PreWrap: i32 = 0,
+OpenDay: i32 = 0,
+DropId: i32 = 0,
+DescGroupId: i32 = 0,

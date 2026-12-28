@@ -1,0 +1,22 @@
+const std = @import("std");
+const IntMap = @import("int_map.zig").IntMap;
+
+Id: i32,
+UnlockInsId: i32 = 0,
+ActivityId: i32 = 0,
+BlessRoleWeightChange: IntMap(i32, i32) = .{},
+BaseWeight: i32 = 0,
+BlessRoleName: []const u8 = "",
+UnlockDesc: []const u8 = "",
+SortId: i32 = 0,
+EnableRoleType: []const i32 = &.{},
+RoleIcon: []const u8 = "",
+IconPath: []const u8 = "",
+Stand: []const u8 = "",
+UnlockStand: []const u8 = "",
+SkillStand: []const u8 = "",
+SkillDesc: []const u8 = "",
+EntityId: i32 = 0,
+PortalBallEntityId: i32 = 0,
+BlessSelectDesc: []const u8 = "",
+BlessVoice: []const i32 = &.{},

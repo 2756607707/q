@@ -1,0 +1,11 @@
+const std = @import("std");
+Id: i32,
+Name: []const u8 = "",
+IconTexture: []const u8 = "",
+BigTexture: []const u8 = "",
+DesText: []const u8 = "",
+LockText: []const u8 = "",
+Mesh: []const u8 = "",
+TemplateId: i32 = 0,
+TechLevel: i32 = 0,
+TechEffect: i32 = 0,

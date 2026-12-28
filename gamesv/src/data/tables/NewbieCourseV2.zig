@@ -1,0 +1,5 @@
+Id: i32,
+ActivityId: i32 = 0,
+TargetLevel: i32 = 0,
+Reward: i32 = 0,
+WeaponPreviewList: []const i32 = &.{},

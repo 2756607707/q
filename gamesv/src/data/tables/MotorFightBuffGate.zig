@@ -1,0 +1,12 @@
+const std = @import("std");
+Id: i32,
+GateTemptId: i32 = 0,
+BuffEffect: []const i32 = &.{},
+Height: i32 = 0,
+BornBuff: []const i32 = &.{},
+DetailDesc: []const u8 = "",
+Desc: []const u8 = "",
+DescArgs: []const []const u8 = &.{},
+AffectedByRate: i32 = 0,
+Type: i32 = 0,
+Quality: i32 = 0,

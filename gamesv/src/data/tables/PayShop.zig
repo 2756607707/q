@@ -1,0 +1,7 @@
+Id: i32,
+ShopTabViewType: i32 = 0,
+DynamicTabId: i32 = 0,
+Sort: i32 = 0,
+Name: []const u8 = "",
+Money: []i32 = &.{},
+SortRule: i32 = 0,

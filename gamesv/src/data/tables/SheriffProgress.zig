@@ -1,0 +1,8 @@
+Id: i32,
+SheriffAnomalyId: i32 = 0,
+ProgressType: i32 = 0,
+GroupId: i32 = 0,
+GroupPriority: i32 = 0,
+Title: []const u8 = "",
+Context: []const u8 = "",
+Percent: i32 = 0,

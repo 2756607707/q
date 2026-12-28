@@ -1,0 +1,10 @@
+const std = @import("std");
+Id: i32,
+Level: i32 = 0,
+GroupId: i32 = 0,
+Gainings: []const i32 = &.{},
+Name: []const u8 = "",
+Desc: []const u8 = "",
+DescArgs: []const []const u8 = &.{},
+Icon: []const u8 = "",
+SubIcon: []const u8 = "",

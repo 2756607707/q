@@ -1,0 +1,10 @@
+const std = @import("std");
+IdKey: i32,
+Id: i32 = 0,
+Index: i32 = 0,
+Type: i32 = 0,
+SortId: i32 = 0,
+Desc: []const u8 = "",
+RuleId: i32 = 0,
+Cond: i32 = 0,
+Award: i32 = 0,

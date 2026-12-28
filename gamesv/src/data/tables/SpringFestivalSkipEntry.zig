@@ -1,0 +1,10 @@
+const std = @import("std");
+Id: i32,
+Activity: i32 = 0,
+Name: []const u8 = "",
+JumpId: i32 = 0,
+FinishCondition: i32 = 0,
+UnlockCondition: i32 = 0,
+TrackPosition: []const i32 = &.{},
+TrackIconPath: []const u8 = "",
+IsTeleport: bool = false,

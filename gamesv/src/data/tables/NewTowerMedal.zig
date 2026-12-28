@@ -1,0 +1,10 @@
+const std = @import("std");
+Id: i32,
+SeasonId: i32 = 0,
+GroupId: i32 = 0,
+Name: []const u8 = "",
+CycleId: i32 = 0,
+Target: i32 = 0,
+Background: []const u8 = "",
+Icon: []const u8 = "",
+Desc: []const u8 = "",

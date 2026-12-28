@@ -1,0 +1,7 @@
+Id: i32,
+QuestionDesc: []const u8 = "",
+EnterFlowStateId: []const []const u8 = &.{},
+NeedClueCount: i32 = 0,
+FailResultDesc: []const []const u8 = &.{},
+SoftPityCount: i32 = 0,
+SoftPityClueIds: []const i32 = &.{},

@@ -1,0 +1,20 @@
+const std = @import("std");
+const IntMap = @import("int_map.zig").IntMap;
+
+Id: i32,
+InstId: i32 = 0,
+AiRole: i32 = 0,
+PreLevelId: i32 = 0,
+UnLockCondition: i32 = 0,
+PassReward: i32 = 0,
+WhoCardSkill: i32 = 0,
+AiCardSkill: i32 = 0,
+InitHP: i32 = 0,
+CoinIconPath: []const u8 = "",
+WinEmojiPath: []const []const u8 = &.{},
+FailEmojiPath: []const []const u8 = &.{},
+WinText: IntMap(i32, []const u8) = .{},
+FailText: IntMap(i32, []const u8) = .{},
+LockText: []const u8 = "",
+FirstEnterFlow: []const []const u8 = &.{},
+FirstLeftFlow: []const []const u8 = &.{},

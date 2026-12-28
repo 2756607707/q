@@ -1,0 +1,13 @@
+const std = @import("std");
+Id: i32,
+Row: i32 = 0,
+Column: i32 = 0,
+Type: i32 = 0,
+PostId: []const i32 = &.{},
+Consule: i32 = 0,
+EffectTrigger: i32 = 0,
+NextLevelTalentId: i32 = 0,
+Name: []const u8 = "",
+Desc: []const u8 = "",
+Params: []const []const u8 = &.{},
+Icon: []const u8 = "",

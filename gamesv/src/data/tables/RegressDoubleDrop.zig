@@ -1,0 +1,10 @@
+const std = @import("std");
+Id: i32,
+Grade: i32 = 0,
+BossDoubleTimes: i32 = 0,
+WeekDoubleTimes: i32 = 0,
+BossUnLock: i32 = 0,
+WeekUnLock: i32 = 0,
+Tips: []const u8 = "",
+WorldBossAccessPathId: i32 = 0,
+WeekAccessPathId: i32 = 0,

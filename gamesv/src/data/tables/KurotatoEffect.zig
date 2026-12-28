@@ -1,0 +1,11 @@
+const std = @import("std");
+Id: i32,
+Type: []const u8 = "",
+DisableShow: i32 = 0,
+Desc: []const u8 = "",
+DescArgs: []const std.json.Value = &.{},
+Param1: []const u8 = "",
+Param2: []const u8 = "",
+Param3: []const u8 = "",
+Param4: []const u8 = "",
+Param5: []const u8 = "",

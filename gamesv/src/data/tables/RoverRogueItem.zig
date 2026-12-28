@@ -1,0 +1,13 @@
+const std = @import("std");
+Id: i32,
+ActivityId: i32 = 0,
+Classify: i32 = 0,
+Repeated: bool = false,
+Type: []const u8 = "",
+Quality: i32 = 0,
+Name: []const u8 = "",
+Desc: []const u8 = "",
+DescParams: []const []const u8 = &.{},
+Icon: []const u8 = "",
+RoomPassedRequired: i32 = 0,
+ShowObtain: bool = false,

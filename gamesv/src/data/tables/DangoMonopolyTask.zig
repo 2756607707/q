@@ -1,0 +1,12 @@
+const std = @import("std");
+TaskId: i32,
+TaskGroupId: i32 = 0,
+Sort: i32 = 0,
+Source: i32 = 0,
+TaskType: i32 = 0,
+ConditionGroupId: i32 = 0,
+ProgressConditionId: i32 = 0,
+ItemId: i32 = 0,
+ItemNum: i32 = 0,
+Desc: []const u8 = "",
+Title: []const u8 = "",

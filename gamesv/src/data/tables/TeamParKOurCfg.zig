@@ -1,0 +1,8 @@
+Id: i32,
+ActivityId: i32 = 0,
+InstId: i32 = 0,
+OpenDay: i32 = 0,
+TitleText: []const u8 = "",
+DescPicPath: []const u8 = "",
+RomePath: []const u8 = "",
+TaskList: []const i32 = &.{},

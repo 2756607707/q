@@ -1,0 +1,5 @@
+﻿Id: i32,
+QuestTabs: []const i32 = &.{},
+TargetTab: i32 = 0,
+RelatedQuest: []const i32 = &.{},
+TimerDuration: i32 = 0,

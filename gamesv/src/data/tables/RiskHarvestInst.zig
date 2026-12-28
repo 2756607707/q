@@ -1,0 +1,27 @@
+const std = @import("std");
+pub const RiskHarvestInst_StarRewardListEntry = struct {
+    Item1: i32 = 0,
+    Item2: i32 = 0,
+};
+
+Id: i32,
+ActivityId: i32 = 0,
+InstanceID: i32 = 0,
+UnlockDay: i32 = 0,
+UnlockInst: i32 = 0,
+UnlockScore: i32 = 0,
+RewardScore: i32 = 0,
+MaxScore: i32 = 0,
+HarvestBuff: i32 = 0,
+Reward: i32 = 0,
+Difficulty: i32 = 0,
+DifficultyName: []const u8 = "",
+MonsterRatio: []const u8 = "",
+TimePointName: []const u8 = "",
+ScorePointName: []const u8 = "",
+TimeScoreValidName: []const u8 = "",
+MaxTimeScore: i32 = 0,
+StarRewardList: []const RiskHarvestInst_StarRewardListEntry = &.{},
+Accumulate: bool = false,
+Desc: []const u8 = "",
+StarRewardDesc: []const u8 = "",

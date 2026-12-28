@@ -1,0 +1,12 @@
+const std = @import("std");
+Id: i32,
+FloorGroupId: i32 = 0,
+Stage: i32 = 0,
+Branch: i32 = 0,
+FloorIndex: i32 = 0,
+FloorType: i32 = 0,
+FloorName: []const u8 = "",
+FloorShortName: []const u8 = "",
+FloorIcon: []const u8 = "",
+MechanismDesc: []const u8 = "",
+MonsterPreview: []const i32 = &.{},

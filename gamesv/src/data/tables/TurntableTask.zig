@@ -1,0 +1,5 @@
+TaskId: i32,
+ActivityId: i32 = 0,
+TaskDescription: []const u8 = "",
+TaskReward: i32 = 0,
+TaskSort: i32 = 0,

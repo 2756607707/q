@@ -1,0 +1,10 @@
+const std = @import("std");
+Id: i32,
+Name: []const u8 = "",
+Time: i32 = 0,
+Superposition: i32 = 0,
+RefreshTime: bool = false,
+FollowRemove: bool = false,
+Caculagraph: bool = false,
+IsShowOnTip: bool = false,
+IsShowEffect: bool = false,

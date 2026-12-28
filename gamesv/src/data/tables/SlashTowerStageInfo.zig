@@ -1,0 +1,5 @@
+Id: i32,
+InstId: i32 = 0,
+SeasonVersion: i32 = 0,
+MonsterId: []const i32 = &.{},
+BuffId: []const i32 = &.{},

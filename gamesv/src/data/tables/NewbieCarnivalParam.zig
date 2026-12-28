@@ -1,0 +1,7 @@
+ActivityId: i32,
+Roles: []const i32 = &.{},
+PayGifts: []const i32 = &.{},
+GachaIds: []const i32 = &.{},
+RoleTask: i32 = 0,
+AllCount: i32 = 0,
+ItemId: i32 = 0,

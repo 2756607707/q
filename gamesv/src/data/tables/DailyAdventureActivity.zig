@@ -1,0 +1,5 @@
+ActivityId: i32,
+AreaDefaultMarkId: i32 = 0,
+TaskList: []const i32 = &.{},
+RewardList: []const i32 = &.{},
+TaskRefreshNum: i32 = 0,

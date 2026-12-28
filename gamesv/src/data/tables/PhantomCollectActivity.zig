@@ -1,0 +1,7 @@
+Id: i32,
+Phantoms: []const i32 = &.{},
+PhantomReward: i32 = 0,
+DataDockLevel: i32 = 0,
+DataDockReward: i32 = 0,
+PhantomSideQuest: []const i32 = &.{},
+PhantomSideQuestReward: i32 = 0,

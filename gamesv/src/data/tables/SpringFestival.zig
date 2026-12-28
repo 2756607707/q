@@ -1,0 +1,13 @@
+const std = @import("std");
+Id: i32,
+InstanceId: i32 = 0,
+ScoreItemId: i32 = 0,
+ShopId: i32 = 0,
+ShopNpcEntityId: i32 = 0,
+SpareShopNpcEntityId: i32 = 0,
+ShopNpcName: []const u8 = "",
+ShopNpcSpeak: []const u8 = "",
+ShopNpcStartMontage: []const u8 = "",
+VisionSkinItemId: i32 = 0,
+TrackRewardIconPath: []const u8 = "",
+EntityWhiteList: []const i32 = &.{},

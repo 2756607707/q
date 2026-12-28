@@ -1,0 +1,15 @@
+const IntMap = @import("int_map.zig").IntMap;
+
+Id: i32,
+InitialLevel: i32,
+BattlePassRewardId: i32,
+LevelLimit: i32,
+LevelUpExp: i32,
+ConsumeId: i32,
+ConsumeCount: i32,
+IsRecurringLevel: bool,
+FreeRecurringReward: IntMap(i32, i32),
+PayRecurringReward: IntMap(i32, i32),
+RecurringLevelExp: i32,
+WeekExpLimit: i32,
+ExclusiveRewardPath: []const u8,

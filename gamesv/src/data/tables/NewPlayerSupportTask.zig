@@ -1,0 +1,7 @@
+Id: i32,
+ActivityId: i32 = 0,
+Index: i32 = 0,
+ConditionGroup: i32 = 0,
+NormalDropId: i32 = 0,
+TrialRoleGroupId: i32 = 0,
+RewardName: []const u8 = "",

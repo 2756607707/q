@@ -1,0 +1,5 @@
+Id: i32,
+ActivityId: i32 = 0,
+Reward: i32 = 0,
+ShowText: []const u8 = "",
+RoleLevelSum: i32 = 0,

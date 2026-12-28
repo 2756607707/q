@@ -1,0 +1,5 @@
+Id: i32,
+ActivityId: i32 = 0,
+DropId: i32 = 0,
+MainPrefabId: []const u8 = "",
+SplashPrefabId: []const u8 = "",

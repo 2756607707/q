@@ -1,0 +1,7 @@
+Id: i32,
+PayId: i32,
+Region: []const u8,
+Amount: f64,
+GlobalAmount: f64,
+ProductId: []const u8,
+CurrencyType: []const u8,

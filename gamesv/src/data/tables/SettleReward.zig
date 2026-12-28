@@ -1,0 +1,6 @@
+ActivityId: i32,
+PhotoReward: i32 = 0,
+PhotoRewardFemale: i32 = 0,
+SkinReward: i32 = 0,
+MalePhotoPath: []const u8 = "",
+FemalePhotoPath: []const u8 = "",

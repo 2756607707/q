@@ -1,0 +1,12 @@
+const std = @import("std");
+Id: i32,
+ActivityId: i32 = 0,
+DropId: i32 = 0,
+PlayCount: i32 = 0,
+PlayCountDes: []const u8 = "",
+Champion: i32 = 0,
+ChampionDes: []const u8 = "",
+SpeedLap: i32 = 0,
+SpeedLapDes: []const u8 = "",
+FirstRunner: i32 = 0,
+FirstRunnerDes: []const u8 = "",

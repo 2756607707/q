@@ -1,0 +1,7 @@
+﻿Id: i32,
+UnlockCondition: i32 = 0,
+QuestId: i32 = 0,
+BranchPage: i32 = 0,
+ComponentGroup: []const i32 = &.{},
+Sort: i32 = 0,
+IsBranchNode: bool = false,

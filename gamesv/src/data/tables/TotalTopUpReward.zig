@@ -1,0 +1,10 @@
+const std = @import("std");
+Id: i32,
+ActivityId: i32 = 0,
+PreviewFunction: i32 = 0,
+ShowPreviewIcon: bool = false,
+ShowRewardCount: i32 = 0,
+PreviewButtonRegistry: []const i32 = &.{},
+MotorPreviewId: i32 = 0,
+PreviewContentId: []const u8 = "",
+ClaimFunction: i32 = 0,

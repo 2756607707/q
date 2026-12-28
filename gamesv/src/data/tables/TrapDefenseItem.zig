@@ -1,0 +1,11 @@
+const std = @import("std");
+Id: i32,
+ExploreToolId: i32 = 0,
+ItemType: i32 = 0,
+Name: []const u8 = "",
+Desc: []const u8 = "",
+Icon: []const u8 = "",
+Quality: i32 = 0,
+SkillIndex: i32 = 0,
+CarryLimit: i32 = 0,
+MaxCarryLimit: i32 = 0,

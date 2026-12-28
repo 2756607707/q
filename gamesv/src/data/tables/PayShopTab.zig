@@ -1,0 +1,6 @@
+ShopId: i32 = 0,
+TabId: i32,
+Sort: i32 = 0,
+Name: []const u8 = "",
+Logic: i32 = 0,
+Enable: bool = false,

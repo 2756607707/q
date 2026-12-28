@@ -1,0 +1,11 @@
+const std = @import("std");
+Id: i32,
+ActivityId: i32 = 0,
+Level: i32 = 0,
+Name: []const u8 = "",
+IfRepeat: bool = false,
+TextureBg: []const u8 = "",
+Icon: []const u8 = "",
+IconLock: []const u8 = "",
+IconBg: []const u8 = "",
+IconRoman: []const u8 = "",

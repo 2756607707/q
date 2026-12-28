@@ -1,0 +1,8 @@
+Id: i32,
+InstId: i32 = 0,
+PreInstId: i32 = 0,
+SortId: i32 = 0,
+TrailRole: []const i32 = &.{},
+PreSelectRoleList: []const i32 = &.{},
+TargetRoles: []const i32 = &.{},
+IsDifficulty: bool = false,

@@ -1,0 +1,11 @@
+const std = @import("std");
+Id: i32,
+Name: []const u8 = "",
+Desc: []const u8 = "",
+DescArgs: []const std.json.Value = &.{},
+MonsterType: i32 = 0,
+SimpleCombatSubtypeId: i32 = 0,
+InitBuffs: []const i32 = &.{},
+Deathrattles: []const i32 = &.{},
+Tag: []const std.json.Value = &.{},
+AttrShow: []const std.json.Value = &.{},

@@ -1,0 +1,5 @@
+Id: i32,
+InitIdentityId: i32 = 0,
+SheriffAnomalyId: i32 = 0,
+DropId: i32 = 0,
+Priority: i32 = 0,

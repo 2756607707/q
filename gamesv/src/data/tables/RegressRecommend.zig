@@ -1,0 +1,10 @@
+const std = @import("std");
+Id: i32,
+Type: i32 = 0,
+ActivityGroup: i32 = 0,
+Sort: i32 = 0,
+Icon: []const u8 = "",
+Title: []const u8 = "",
+TagIcon: []const u8 = "",
+ShowReward: i32 = 0,
+JumpParam: i32 = 0,

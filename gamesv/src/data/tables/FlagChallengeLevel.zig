@@ -1,0 +1,11 @@
+const std = @import("std");
+Id: i32,
+ActivityId: i32 = 0,
+InstId: i32 = 0,
+UnlockLevel: i32 = 0,
+PreLevelId: []const i32 = &.{},
+Name: []const u8 = "",
+Desc: []const u8 = "",
+UiStyle: i32 = 0,
+IsHiddenLevel: bool = false,
+RecommendLevels: []const i32 = &.{},

@@ -1,0 +1,12 @@
+const std = @import("std");
+Id: i32,
+CalculateType: i32 = 0,
+Element: i32 = 0,
+RelatedProperty: i32 = 0,
+Amplify: i32 = 0,
+BaseValue: i32 = 0,
+IsRecordedCombo: i32 = 0,
+RecoverSkillEnergy: i32 = 0,
+IsRecoverTeamSkillEnergy: i32 = 0,
+RecoverSprintEnergy: i32 = 0,
+RecoverFeverEnergy: i32 = 0,

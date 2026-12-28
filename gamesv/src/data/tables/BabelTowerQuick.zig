@@ -1,0 +1,5 @@
+Id: i32,
+InstId: i32 = 0,
+ActivityId: i32 = 0,
+QuickSelect: i32 = 0,
+BuffGroup: []const i32 = &.{},

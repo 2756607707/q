@@ -1,0 +1,26 @@
+const std = @import("std");
+pub const RoverRogueIns_LevelDetailParamEntry = struct {
+    ArrayInt: []const i32 = &.{},
+};
+
+InstId: i32 = 0,
+ActivityId: i32,
+RoadTypeList: []const i32 = &.{},
+RoverList: []const i32 = &.{},
+MaxLootNum: i32 = 0,
+BlessGroupNum: i32 = 0,
+BlessGroupTargetBlessRoleId: []const i32 = &.{},
+Name: []const u8 = "",
+Difficulty: i32 = 0,
+SortId: i32 = 0,
+IconPath: []const u8 = "",
+LevelName: []const u8 = "",
+LevelDesc: []const u8 = "",
+LevelRoomNumDesc: []const u8 = "",
+LevelRoomNumParam: []const i32 = &.{},
+LevelMonsterRateDesc: []const u8 = "",
+LevelMonsterRateParam: []const i32 = &.{},
+LevelRewardRateDesc: []const u8 = "",
+LevelRewardRateParam: []const std.json.Value = &.{},
+LevelDetailDesc: []const []const u8 = &.{},
+LevelDetailParam: []const RoverRogueIns_LevelDetailParamEntry = &.{},
