@@ -73,3 +73,9 @@ zig build serve-all -Doptimize=ReleaseSmall
 Depending on the version the private server currently targets, you may need to get the client from a third-party (if it's a BETA) OR get the client from Kuro's official launcher (or steam) (if it's LIVE).
 
 Next, you have to apply the necessary [client patch](https://git.xeondev.com/WavyRooms/helios). Follow the instructions from the patch's README.
+
+本站提供的一切软件、教程和内容信息仅限用于学习和研究目的。
+2 不得私自将上述内容用于商业或者非法用途，否则，一切后果请用户自负。
+3 本站资源来自网络收集整理，版权争议与本站无关。您必须在下载后的24个小时之内，从您的设备中彻底删除上述内容。
+4 如果您喜欢该程序和内容，请支持正版，购买注册，得到更好的正版服务。
+5 我们非常重视版权问题，如有侵权请邮件与我们联系处理删除。敬请谅解！
