@@ -51,14 +51,13 @@ fn appendTagNotify(
     tag_id: i32,
     add: bool,
 ) !void {
-    // Generated names are stale: AddTagIds is the tag id, RemoveTagIds is the add/remove flag.
     try notify.Data.append(alloc.arena, .{ .Message = .{
         .CombatNotifyData = .{
             .CombatCommon = combat_common,
             .Message = .{
                 .AnimationGameplayTagNotify = .{
-                    .AddTagIds = tag_id,
-                    .RemoveTagIds = add,
+                    .ChangedTagId = tag_id,
+                    .IsAdd = add,
                 },
             },
         },

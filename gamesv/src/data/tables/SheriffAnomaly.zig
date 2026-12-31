@@ -1,3 +1,5 @@
+const std = @import("std");
+
 Id: i32,
 QuestionId: i32 = 0,
 MarkId: i32 = 0,
@@ -10,5 +12,5 @@ SheriffZoneId: i32 = 0,
 MainBTId: i32 = 0,
 DropId: i32 = 0,
 ClueLessCount: i32 = 0,
-BTParamName: []const u8 = "",
+BTParamName: std.json.Value = .null,
 TextVisibleScale: i32 = 0,

@@ -1,0 +1,6 @@
+Id: i32,
+ModelId: i32,
+IfShowModel: bool,
+Name: []const u8,
+Icon: []const u8,
+SortWeight: i32,

@@ -1,0 +1,7 @@
+Id: i32,
+EnhanceLevel: i32 = 0,
+RoleId: i32 = 0,
+RoleEnhanceLevel: i32 = 0,
+Tag: i32 = 0,
+TagEnhanceLevel: i32 = 0,
+GroupId: i32 = 0,

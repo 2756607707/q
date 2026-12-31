@@ -162,6 +162,32 @@ fn flushPending(
     }
 }
 
+// Copies the live Energy attribute of every player-character in the active
+// world back into the role save and queues it. Only InstType==1 (open world)
+// maps count: instanced domains rebuild the role from the save on entry, so
+// there the live value is not the authoritative one. Plot party members are
+// skipped -- their energy belongs to the temporary story avatar, not the save.
+pub fn captureWorldEnergy(queue: *DirtySaveQueue, gpa: Allocator, scene: *Scene, assets: *const Assets, roles: *PlayerRoleComponent, now_ms: i64) !void {
+    const dungeon = assets.tables.instance_dungeon.getDataById(scene.instance_id) orelse return;
+    if (dungeon.InstType != 1) return;
+    const slice = scene.entities.slice();
+    for (slice.items(.config), slice.items(.attribute), slice.items(.entity_id)) |config, maybe_attr, entity| {
+        if (config.entity_type != .player or config.config_type != .character) continue;
+        // Mecha avatars carry the owner's BindToRole as config_id, so they would
+        // write the suit's energy over the role's own value.
+        if (config.entity_sub_type == .mecha) continue;
+        if (scene.plot_party) |party| {
+            if (std.mem.indexOfScalar(i64, party.temporary, entity.net_id) != null) continue;
+        }
+        const attr = maybe_attr orelse continue;
+        const role = roles.role_map.getPtr(config.config_id) orelse continue;
+        const energy = attr.attributes[@intFromEnum(@import("proto").pb.EAttributeType.Energy)].current;
+        if (role.world_energy == energy) continue;
+        try queue.markRole(gpa, config.config_id, now_ms);
+        role.world_energy = energy;
+    }
+}
+
 pub fn saveAllBuffs(
     gpa: Allocator,
     fs: *FileSystem,

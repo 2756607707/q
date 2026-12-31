@@ -36,6 +36,7 @@ pub const Path = enum {
     @"/health",
     @"/api/login",
     @"/api/CopyUserLogin", // 1 more example of kuro games being the most retarded piece of shit company there is like holy shit what the fuck is this for
+    @"/TDCfg/config",
 };
 
 fn serveRequest(
@@ -66,7 +67,7 @@ fn serveRequest(
         .@"/health" => response = .{ .status = .OK },
         .@"/api/login", .@"/api/CopyUserLogin" => {
             const parameters = parseQuery(LoginParameters, request.query) catch |err| {
-                log.warn("bad request: {t}, query string: '{s}'", .{ err, request.query });
+                log.warn("bad request: {t}", .{err});
                 response = .bad_request;
                 return;
             };
@@ -86,6 +87,7 @@ fn serveRequest(
                 .body = body,
             };
         },
+        .@"/TDCfg/config" => response = .{ .status = .OK },
     }
 }
 
@@ -108,10 +110,9 @@ fn parseQuery(comptime Repr: type, query: []const u8) !Repr {
 
     var params = std.mem.tokenizeScalar(u8, query, '&');
     while (params.next()) |param| {
-        var pair = std.mem.splitScalar(u8, param, '=');
-        const name = pair.next() orelse return error.MalformedQuery;
-        const value = pair.next() orelse return error.MalformedQuery;
-        if (pair.next() != null) return error.MalformedQuery;
+        const eq = std.mem.findScalar(u8, param, '=') orelse return error.MalformedQuery;
+        const name = param[0..eq];
+        const value = param[eq + 1 ..];
 
         const parameter = std.meta.stringToEnum(Parameter, name) orelse return error.InvalidParameter;
 
@@ -178,15 +179,14 @@ fn login(
     params: LoginParameters,
 ) LoginResult {
     const log = std.log.scoped(.login);
-    log.debug(
-        "request: loginType: {d}, userId: '{s}', userName: '{s}', token: '{s}', userData: {d}, deviceId: {?s}, loginTraceId: {?s}",
-        .{ params.loginType, params.userId, params.userName, params.token, params.userData, params.deviceId, params.loginTraceId },
-    );
-
     const account = Account.loadOrCreate(arena, fs, params.userId, params.userName, params.token) catch |err| switch (err) {
         error.TokenMismatch => {
             log.warn("login failed due to token mismatch for user with id: {s}", .{params.userId});
             return LoginResult.err(1, "Login Failed", params.userData);
+        },
+        error.InvalidUserId => {
+            log.warn("login rejected due to invalid user id", .{});
+            return LoginResult.err(1, "Invalid Account", params.userData);
         },
         else => {
             log.err("login failed due to an internal error: {t}", .{err});

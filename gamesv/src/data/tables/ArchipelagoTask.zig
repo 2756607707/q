@@ -1,0 +1,6 @@
+TaskId: i32,
+ActivityId: i32 = 0,
+AreaId: i32 = 0,
+TaskReward: i32 = 0,
+JumpId: i32 = 0,
+ConditionalJumpId: i32 = 0,

@@ -147,7 +147,7 @@ pub const weapon_item = struct {
 
 fn parseCount(action: ?[]const u8, default: i32) !i32 {
     const value = action orelse return default;
-    return @max(try std.fmt.parseInt(i32, value, 10), 1);
+    return std.math.clamp(try std.fmt.parseInt(i32, value, 10), 1, 1_000_000);
 }
 
 fn saveInventoryInfo(

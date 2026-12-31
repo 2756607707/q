@@ -128,8 +128,9 @@ pub fn resetForSeason(info: *TowerState, gpa: Allocator, new_season: i32, now: i
     info.groups = &.{};
     info.season = new_season;
     info.data_season = new_season;
-    info.begin_ts = now - 14 * 24 * 60 * 60;
-    info.end_ts = now + 14 * 24 * 60 * 60;
+    const season_window = @import("../logic/helpers/season_schedule.zig").towerWindow(now);
+    info.begin_ts = season_window.begin;
+    info.end_ts = season_window.end;
     info.max_unlock_difficulty = 1;
     info.quick_pass_id = 0;
 }

@@ -34,10 +34,19 @@ pub const ActionMark = struct {
 };
 
 finished: []i32 = &.{},
+region_badge_ids: []i32 = &.{},
 rewarded: []i32 = &.{},
 reward_ledger_version: i32 = 0,
 current: i32 = 0,
 step: i32 = 0,
+// The elemental core this player carried out of a 底座 and has not put back.
+// A take-out is a real inventory-like transfer, so it must survive a reconnect
+// or the next CheckIsTargetHoldElementalBox would wrongly read "empty-handed".
+held_elemental_box_id: i32 = 0,
+held_elemental_source_id: i32 = 0,
+held_elemental_type: []const u8 = "",
+held_elemental_state: []const u8 = "",
+held_elemental_priority: i32 = 1,
 // Deferred per-step outcome that must survive a reconnect: 0 none,
 // 1 flow ended (completion packets pending), 2 step completed (finish flow
 // pending/not started), 3 finish flow ended (advance pending). Only the side

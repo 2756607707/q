@@ -12,6 +12,15 @@ user_name: []const u8,
 token: []const u8,
 sex: i32 = 0,
 
+fn validateUserId(user_id: []const u8) !void {
+    if (user_id.len == 0 or user_id.len > 64) return error.InvalidUserId;
+    if (std.mem.eql(u8, user_id, ".") or std.mem.eql(u8, user_id, "..")) return error.InvalidUserId;
+    for (user_id) |c| {
+        const ok = (c >= 'A' and c <= 'Z') or (c >= 'a' and c <= 'z') or (c >= '0' and c <= '9') or c == '.' or c == '_' or c == '-';
+        if (!ok) return error.InvalidUserId;
+    }
+}
+
 pub fn loadOrCreate(
     arena: Allocator,
     fs: *FileSystem,
@@ -20,6 +29,7 @@ pub fn loadOrCreate(
     token: []const u8,
 ) !Account {
     const log = std.log.scoped(.account);
+    try validateUserId(user_id);
 
     const path = try std.fmt.allocPrint(arena, "account/{s}", .{user_id});
     if (try fs.readFile(arena, path)) |account_data| {

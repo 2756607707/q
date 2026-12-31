@@ -27,8 +27,16 @@ const WireType = enum(u32) {
     }
 };
 
+// An unimplemented RPC has no payload other than its declared error field.
+pub const ErrorReply = struct { field_number: u32, code: pb.ErrorCode };
+
 pub fn encodeMessage(w: *Io.Writer, message: anytype, comptime desc_namespace: type) anyerror!void {
     const Message = @TypeOf(message);
+    if (Message == ErrorReply) {
+        if (message.field_number == 0) return;
+        try writeVarInt(w, wireTag(message.field_number, .var_int));
+        return writeVarInt(w, @intFromEnum(message.code));
+    }
     const message_name = @typeName(Message)[3..];
     const message_desc = blk: {
         if (!@hasDecl(desc_namespace, message_name)) {
@@ -136,16 +144,12 @@ fn Optional(comptime T: type) ?type {
     };
 }
 
-inline fn wireTag(comptime field_number: u32, comptime wire_type: WireType) u32 {
+inline fn wireTag(field_number: u32, comptime wire_type: WireType) u32 {
     return (field_number << 3) | @intFromEnum(wire_type);
 }
 
 fn writeVarInt(w: *Io.Writer, value: anytype) !void {
-    // Protobuf int32/int64 use a sign-extended 64-bit varint for negatives.
-    var v: u64 = if (@typeInfo(@TypeOf(value)).int.signedness == .signed)
-        @bitCast(@as(i64, value))
-    else
-        value;
+    var v = value;
     while (v >= 0x80) : (v >>= 7) {
         try w.writeByte(@intCast(0x80 | (v & 0x7F)));
     } else try w.writeByte(@intCast(v & 0x7F));

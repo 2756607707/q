@@ -1,10 +1,5 @@
-const std = @import("std");
 Id: i32,
 ActivityId: i32 = 0,
-TabId: i32 = 0,
 Sort: i32 = 0,
-Desc: []const u8 = "",
 ConditionGroup: i32 = 0,
 DropId: i32 = 0,
-SkipType: i32 = 0,
-SkipParam: []const std.json.Value = &.{},

@@ -22,7 +22,8 @@ pub const photo = struct {
                 .levels = blk: {
                     var levels: std.ArrayList(pb.LevelData) = .empty;
                     var roles: std.ArrayList(i32) = .empty;
-                    const formation = scene.formation_info.formations[@intCast(scene.formation_info.cur_formation)];
+                    const cur_idx = std.math.cast(usize, scene.formation_info.cur_formation) orelse 0;
+                    const formation = scene.formation_info.formations[if (cur_idx < scene.formation_info.formations.len) cur_idx else 0];
                     for (formation.roles) |maybe_role| {
                         if (maybe_role) |role| {
                             try roles.append(alloc.arena, role.role_id);

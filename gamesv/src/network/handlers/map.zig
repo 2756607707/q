@@ -1,4 +1,4 @@
-﻿const std = @import("std");
+const std = @import("std");
 const common = @import("common");
 const pb = @import("proto").pb;
 const mem = @import("../../mem.zig");
@@ -9,13 +9,20 @@ const PlayerInventoryComponent = @import("../../logic/component/player/PlayerInv
 const PlayerBasicComponent = @import("../../logic/component/player/PlayerBasicComponent.zig");
 const PlayerRoleComponent = @import("../../logic/component/player/PlayerRoleComponent.zig");
 const PlayerWeaponComponent = @import("../../logic/component/player/PlayerWeaponComponent.zig");
+const PlayerEchoComponent = @import("../../logic/component/player/PlayerEchoComponent.zig");
 const PlayerQuestComponent = @import("../../logic/component/player/PlayerQuestComponent.zig");
 const PlayerSideQuestComponent = @import("../../logic/component/player/PlayerSideQuestComponent.zig");
 const PlayerWorldComponent = @import("../../logic/component/player/PlayerWorldComponent.zig");
+const PlayerDungeonComponent = @import("../../logic/component/player/PlayerDungeonComponent.zig");
 const WorldIndex = @import("../../data/WorldIndex.zig");
+const MapInfo = @import("../../fs/MapInfo.zig");
 const Scene = @import("../../logic/Scene.zig");
 const EventQueue = @import("../../logic/EventQueue.zig");
 const quest_reward = @import("../../logic/helpers/quest_reward.zig");
+const quest_conditions = @import("../../logic/helpers/quest_conditions.zig");
+const moon_building = @import("../../logic/helpers/moon_building.zig");
+const BuildingInfo = @import("../../fs/BuildingInfo.zig");
+const log_capture = @import("../../log_capture.zig");
 
 const FileSystem = common.FileSystem;
 const VarValue = @typeInfo(@FieldType(pb.VarDefinePb, "Value")).optional.child;
@@ -143,10 +150,46 @@ fn effectiveAreaPercent(
     return @min(100, best);
 }
 
-// Pays every claim in pending_stage_grants. A reward is granted and its
-// inventory/basic written before the pending id is cleared, so a crash before
-// the payout leaves the id in map_info and the next explore request retries.
-// Notification failures never abort the payout loop.
+fn pendingWithoutId(gpa: std.mem.Allocator, ids: []const i32, remove_id: i32) ![]i32 {
+    if (ids.len <= 1) return &.{};
+    const next = try gpa.alloc(i32, ids.len - 1);
+    var count: usize = 0;
+    var removed = false;
+    for (ids) |id| {
+        if (id == remove_id and !removed) {
+            removed = true;
+            continue;
+        }
+        if (count < next.len) {
+            next[count] = id;
+            count += 1;
+        }
+    }
+    if (count == next.len) return next;
+    if (count == 0) {
+        gpa.free(next);
+        return &.{};
+    }
+    const shrunk = try gpa.dupe(i32, next[0..count]);
+    gpa.free(next);
+    return shrunk;
+}
+
+fn mapInfoSave(
+    player_id: i32,
+    info: MapInfo,
+    arena: std.mem.Allocator,
+) !FileSystem.Save {
+    return .{
+        .path = try std.fmt.allocPrint(arena, "player/{d}/{s}", .{ player_id, MapInfo.data_path }),
+        .content = try @import("../../fs/file_util.zig").serializeZon(arena, info),
+    };
+}
+
+// Pays every claim in pending_stage_grants. Each payout, its achievement
+// progress and the pending-id removal land in one writeRewards transaction, so
+// a crash either rolls the whole payout back (retried from pending) or commits
+// it once. Notification failures never abort the payout loop.
 fn payPendingStageGrants(
     txn: anytype,
     events: *EventQueue,
@@ -158,20 +201,50 @@ fn payPendingStageGrants(
     basic_comp: *PlayerBasicComponent,
     role_comp: *PlayerRoleComponent,
     weapon_comp: *PlayerWeaponComponent,
+    echo_comp: *PlayerEchoComponent,
     io: std.Io,
 ) !void {
     while (map_comp.info.pending_stage_grants.len != 0) {
         const reward_id = map_comp.info.pending_stage_grants[0];
         const config = assets.tables.explore_progress_reward.getDataById(reward_id) orelse {
-            map_comp.info.removePendingStageGrant(alloc.gpa, reward_id);
-            map_comp.save(fs, alloc.arena) catch |err| {
-                std.log.scoped(.map).err("failed to save dropped pending reward {d}: {t}", .{ reward_id, err });
-            };
+            const old_pending = map_comp.info.pending_stage_grants;
+            const next_pending = try pendingWithoutId(alloc.gpa, old_pending, reward_id);
+            var committed_pending = false;
+            errdefer if (!committed_pending and next_pending.len != 0) alloc.gpa.free(next_pending);
+            var view = map_comp.info;
+            view.pending_stage_grants = next_pending;
+            const save = try mapInfoSave(map_comp.player_id, view, alloc.arena);
+            try fs.writeRewards(&.{save});
+            if (old_pending.len != 0) alloc.gpa.free(old_pending);
+            map_comp.info.pending_stage_grants = next_pending;
+            committed_pending = true;
             continue;
         };
 
-        var out: quest_reward.Outcome = .{};
-        _ = quest_reward.grant(
+        var stage = try quest_reward.initStaged(alloc.gpa, inventory_comp, basic_comp);
+        defer quest_reward.deinitStage(&stage, alloc.gpa);
+        _ = quest_reward.grantStaged(
+            alloc,
+            fs,
+            assets,
+            events,
+            role_comp,
+            weapon_comp,
+            &stage,
+            config.DropReward,
+        ) catch |err| {
+            std.log.scoped(.map).err("failed to stage pending explore reward {d}: {t}", .{ reward_id, err });
+            return;
+        };
+
+        const old_pending = map_comp.info.pending_stage_grants;
+        const next_pending = try pendingWithoutId(alloc.gpa, old_pending, reward_id);
+        var pending_committed = false;
+        defer if (!pending_committed and next_pending.len != 0) alloc.gpa.free(next_pending);
+        var view = map_comp.info;
+        view.pending_stage_grants = next_pending;
+        const map_save = try mapInfoSave(map_comp.player_id, view, alloc.arena);
+        quest_reward.commitStage(
             alloc,
             fs,
             assets,
@@ -180,27 +253,29 @@ fn payPendingStageGrants(
             basic_comp,
             role_comp,
             weapon_comp,
-            config.DropReward,
-            &out,
+            &stage,
+            &.{map_save},
         ) catch |err| {
-            std.log.scoped(.map).err("failed to grant pending explore reward {d}: {t}", .{ reward_id, err });
+            log_capture.err(.map, "failed to commit pending explore reward {d}: {t}", .{ reward_id, err });
             return;
         };
-        quest_reward.saveInventory(alloc, fs, inventory_comp) catch |err| {
-            std.log.scoped(.map).err("failed to save inventory after pending reward {d}: {t}", .{ reward_id, err });
-        };
-        if (out.basic_mutated) quest_reward.saveBasic(alloc, fs, basic_comp) catch |err| {
-            std.log.scoped(.map).err("failed to save basic after pending reward {d}: {t}", .{ reward_id, err });
-        };
+        if (old_pending.len != 0) alloc.gpa.free(old_pending);
+        map_comp.info.pending_stage_grants = next_pending;
+        pending_committed = true;
 
-        map_comp.info.removePendingStageGrant(alloc.gpa, reward_id);
-        if (map_comp.info.hasPendingStageGrant(reward_id)) return;
-        map_comp.save(fs, alloc.arena) catch |err| {
-            std.log.scoped(.map).err("failed to save cleared pending reward {d}: {t}", .{ reward_id, err });
-        };
-        quest_reward.pushOutcome(&out, txn.conn, alloc, io, basic_comp) catch |err| {
+        quest_reward.pushOutcome(&stage.out, txn.conn, alloc, io, basic_comp) catch |err| {
             std.log.scoped(.map).err("failed to push pending reward {d} notify: {t}", .{ reward_id, err });
         };
+        quest_reward.pushNewRoles(
+            alloc,
+            txn.conn,
+            io,
+            assets,
+            role_comp,
+            weapon_comp,
+            echo_comp,
+            stage.out.new_roles.items,
+        );
     }
 }
 
@@ -209,56 +284,29 @@ const CountryExploreScoreData = struct {
     received: std.ArrayList(pb.CountryExploreScoreReceived),
 };
 
-fn appendMaxExploreLevelEntries(
+fn appendExploreLevel(
+    levels: *std.ArrayList(pb.CountryExploreLevel),
     arena: std.mem.Allocator,
     assets: *const Assets,
-    country_filter: ?i32,
+    country_id: i32,
     player_score: i32,
-) !std.ArrayList(pb.CountryExploreLevel) {
-    var levels: std.ArrayList(pb.CountryExploreLevel) = .empty;
-
+) !void {
+    var best: ?i32 = null;
     for (assets.tables.explore_reward.items) |reward| {
-        if (country_filter) |country_id| {
-            if (reward.Country != country_id) continue;
-        }
-        // Report only levels the player's real score already reaches; the
-        // client treats these as unlocked nodes and used to show the final
-        // table level as reachable from the first minute of play.
-        if (reward.NeedScore > player_score) continue;
-
-        for (levels.items) |*entry| {
-            if (entry.CountryId == reward.Country) {
-                entry.ExploreLevel = @max(entry.ExploreLevel, reward.ExploreLevel);
-                break;
-            }
-        } else {
-            try levels.append(arena, .{
-                .CountryId = reward.Country,
-                .ExploreLevel = reward.ExploreLevel,
-            });
-        }
+        if (reward.Country != country_id or reward.NeedScore > player_score) continue;
+        best = @max(best orelse 0, reward.ExploreLevel);
     }
-
-    return levels;
-}
-
-pub const AreaPercent = struct {
-    area_id: i32,
-    percent: i32,
-};
-
-fn areaPercentOf(percents: []const AreaPercent, area_id: i32) i32 {
-    for (percents) |entry| {
-        if (entry.area_id == area_id) return entry.percent;
-    }
-    return 0;
+    if (best) |level| try levels.append(arena, .{ .CountryId = country_id, .ExploreLevel = level });
 }
 
 fn buildCountryExploreScoreData(
     arena: std.mem.Allocator,
     assets: *const Assets,
     country_id: i32,
-    area_percents: []const AreaPercent,
+    map_comp: *const PlayerMapComponent,
+    quest_comp: *const PlayerQuestComponent,
+    side_comp: *const PlayerSideQuestComponent,
+    world_comp: *const PlayerWorldComponent,
 ) !CountryExploreScoreData {
     var received: std.ArrayList(pb.CountryExploreScoreReceived) = .empty;
     var total_score: i32 = 0;
@@ -267,7 +315,7 @@ fn buildCountryExploreScoreData(
         const area = assets.tables.area.getDataById(score_cfg.Area) orelse continue;
         if (area.CountryId != country_id) continue;
 
-        const actual_percent = areaPercentOf(area_percents, score_cfg.Area);
+        const actual_percent = effectiveAreaPercent(assets, map_comp, quest_comp, side_comp, &assets.world, world_comp, score_cfg.Area);
         var thresholds: std.ArrayList(i32) = .empty;
         var it = score_cfg.Score.map.iterator();
         while (it.next()) |entry| {
@@ -289,45 +337,6 @@ fn buildCountryExploreScoreData(
         .score = total_score,
         .received = received,
     };
-}
-
-// Country-wide explore score built from the areas the player has progress in.
-fn countryExploreScore(
-    arena: std.mem.Allocator,
-    assets: *const Assets,
-    map_comp: *const PlayerMapComponent,
-    quest_comp: *const PlayerQuestComponent,
-    side_comp: *const PlayerSideQuestComponent,
-    world_index: ?*const WorldIndex,
-    world_comp: ?*const PlayerWorldComponent,
-    area_ids: []const i32,
-) i32 {
-    var percents: std.ArrayList(AreaPercent) = .empty;
-    for (area_ids) |area_id| {
-        percents.append(arena, .{
-            .area_id = area_id,
-            .percent = effectiveAreaPercent(
-                assets,
-                map_comp,
-                quest_comp,
-                side_comp,
-                world_index,
-                world_comp,
-                area_id,
-            ),
-        }) catch return 0;
-    }
-    var total: i32 = 0;
-    for (assets.tables.explore_score.items) |score_cfg| {
-        const percent = areaPercentOf(percents.items, score_cfg.Area);
-        if (percent == 0) continue;
-        var it = score_cfg.Score.map.iterator();
-        while (it.next()) |entry| {
-            if (entry.key_ptr.* > percent) continue;
-            total += entry.value_ptr.*;
-        }
-    }
-    return total;
 }
 
 pub fn onMapTraceRequest(
@@ -402,14 +411,15 @@ pub fn onMapMarkRequest(
     });
 }
 
-pub fn onRemoveMapMarkRequest(
-    txn: *Transaction(pb.RemoveMapMarkRequest),
+pub fn onMapRemoveMarkRequest(
+    txn: *Transaction(pb.MapRemoveMarkRequest),
     map_comp: *PlayerMapComponent,
     fs: *FileSystem,
     alloc: mem.Alloc,
     io: std.Io,
 ) !void {
-    try map_comp.info.deleteCustomMarks(alloc.gpa, txn.message.MarkList.items);
+    // 4.0 renamed RemoveMapMarkRequest.MarkList (#4) to MapRemoveMarkRequest.MarkIds.
+    try map_comp.info.deleteCustomMarks(alloc.gpa, txn.message.MarkIds.items);
     try map_comp.save(fs, alloc.arena);
 
     try txn.conn.push(alloc.gpa, io, pb.MapMarkInfoNotify{
@@ -418,7 +428,7 @@ pub fn onRemoveMapMarkRequest(
 
     txn.respond(.{
         .ErrorCode = .Success,
-        .MarkList = txn.message.MarkList,
+        .MarkIds = txn.message.MarkIds,
     });
 }
 
@@ -466,6 +476,7 @@ pub fn onExploreProgressRequest(
     basic_comp: *PlayerBasicComponent,
     role_comp: *PlayerRoleComponent,
     weapon_comp: *PlayerWeaponComponent,
+    echo_comp: *PlayerEchoComponent,
     world_comp: *const PlayerWorldComponent,
     fs: *FileSystem,
     alloc: mem.Alloc,
@@ -484,26 +495,21 @@ pub fn onExploreProgressRequest(
         basic_comp,
         role_comp,
         weapon_comp,
+        echo_comp,
         io,
     );
 
-    try txn.conn.push(alloc.gpa, io, pb.ExploreLevelNotify{
-        .CountryExploreLevel = try appendMaxExploreLevelEntries(
-            alloc.arena,
-            assets,
-            null,
-            countryExploreScore(
-                alloc.arena,
-                assets,
-                map_comp,
-                quest_comp,
-                side_quest_comp,
-                &assets.world,
-                world_comp,
-                txn.message.AreaIds.items,
-            ),
-        ),
-    });
+    // AreaIds selects detail rows. Level totals always use the whole country.
+    var levels: std.ArrayList(pb.CountryExploreLevel) = .empty;
+    const rewards = assets.tables.explore_reward.items;
+    countries: for (rewards, 0..) |row, index| {
+        for (rewards[0..index]) |prev| {
+            if (prev.Country == row.Country) continue :countries;
+        }
+        const data = try buildCountryExploreScoreData(alloc.arena, assets, row.Country, map_comp, quest_comp, side_quest_comp, world_comp);
+        try appendExploreLevel(&levels, alloc.arena, assets, row.Country, data.score);
+    }
+    try txn.conn.push(alloc.gpa, io, pb.ExploreLevelNotify{ .CountryExploreLevel = levels });
 
     try txn.conn.push(alloc.gpa, io, pb.ExploreProgressRewardIdsNotify{
         .AreaStageRewardDataList = try appendClaimedStageRewardIds(alloc.arena, map_comp),
@@ -559,8 +565,8 @@ pub fn onExploreProgressRequest(
     });
 }
 
-pub fn onReceiveAreaStageRewardAsyncRequest(
-    txn: *Transaction(pb.ReceiveAreaStageRewardAsyncRequest),
+pub fn onExploreProgressRewardRequest(
+    txn: *Transaction(pb.ExploreProgressRewardRequest),
     events: *EventQueue,
     alloc: mem.Alloc,
     fs: *FileSystem,
@@ -572,12 +578,15 @@ pub fn onReceiveAreaStageRewardAsyncRequest(
     basic_comp: *PlayerBasicComponent,
     role_comp: *PlayerRoleComponent,
     weapon_comp: *PlayerWeaponComponent,
+    echo_comp: *PlayerEchoComponent,
     world_comp: *const PlayerWorldComponent,
     io: std.Io,
 ) !void {
+    // 4.0 renamed ReceiveAreaStageRewardAsync(.*) to ExploreProgressReward(.*),
+    // AreaStageRewardDataList (#8 request / #11 response) to RewardIds.
     // Validate every requested stage before touching anything: a mid-list
     // failure after partial grants would leave items paid but unmarked.
-    for (txn.message.AreaStageRewardDataList.items) |reward_id| {
+    for (txn.message.RewardIds.items) |reward_id| {
         const config = assets.tables.explore_progress_reward.getDataById(reward_id) orelse {
             txn.respond(.{});
             return;
@@ -603,7 +612,7 @@ pub fn onReceiveAreaStageRewardAsyncRequest(
     // pay twice, and an interrupted payout is retried on the next explore
     // request because the id stays in pending_stage_grants until it is paid.
     var claimed: std.ArrayList(i32) = .empty;
-    for (txn.message.AreaStageRewardDataList.items) |reward_id| {
+    for (txn.message.RewardIds.items) |reward_id| {
         if (map_comp.info.hasClaimedStageReward(reward_id)) continue;
         try map_comp.info.addClaimedStageReward(alloc.gpa, reward_id);
         map_comp.info.addPendingStageGrant(alloc.gpa, reward_id) catch |err| {
@@ -636,11 +645,12 @@ pub fn onReceiveAreaStageRewardAsyncRequest(
         basic_comp,
         role_comp,
         weapon_comp,
+        echo_comp,
         io,
     );
 
     txn.respond(.{
-        .AreaStageRewardDataList = claimed,
+        .RewardIds = claimed,
     });
 }
 
@@ -656,25 +666,9 @@ pub fn onCountryExploreScoreInfoRequest(
 ) !void {
     const country_id = txn.message.CountryId;
 
-    var percents: std.ArrayList(AreaPercent) = .empty;
-    for (assets.tables.area.items) |area| {
-        if (area.CountryId != country_id) continue;
-        try percents.append(alloc.arena, .{
-            .area_id = area.AreaId,
-            .percent = effectiveAreaPercent(
-                assets,
-                map_comp,
-                quest_comp,
-                side_quest_comp,
-                &assets.world,
-                world_comp,
-                area.AreaId,
-            ),
-        });
-    }
-
-    const score_data = try buildCountryExploreScoreData(alloc.arena, assets, country_id, percents.items);
-    const levels = try appendMaxExploreLevelEntries(alloc.arena, assets, country_id, score_data.score);
+    const score_data = try buildCountryExploreScoreData(alloc.arena, assets, country_id, map_comp, quest_comp, side_quest_comp, world_comp);
+    var levels: std.ArrayList(pb.CountryExploreLevel) = .empty;
+    try appendExploreLevel(&levels, alloc.arena, assets, country_id, score_data.score);
 
     try txn.conn.push(alloc.gpa, io, pb.ExploreLevelNotify{ .CountryExploreLevel = levels });
     txn.respond(.{
@@ -683,8 +677,8 @@ pub fn onCountryExploreScoreInfoRequest(
     });
 }
 
-pub fn onMultiExploreScoreRewardRequest(
-    txn: *Transaction(pb.MultiExploreScoreRewardRequest),
+pub fn onMulExploreScoreRewardRequest(
+    txn: *Transaction(pb.MulExploreScoreRewardRequest),
     assets: *const Assets,
     map_comp: *PlayerMapComponent,
     quest_comp: *const PlayerQuestComponent,
@@ -694,13 +688,20 @@ pub fn onMultiExploreScoreRewardRequest(
     basic_comp: *PlayerBasicComponent,
     role_comp: *PlayerRoleComponent,
     weapon_comp: *PlayerWeaponComponent,
+    echo_comp: *PlayerEchoComponent,
     events: *EventQueue,
     fs: *FileSystem,
     alloc: mem.Alloc,
     io: std.Io,
 ) !void {
-    const entry = txn.message.nBs.items[0];
-    // nBs is (country, threshold) pairs requested for claim. Each threshold
+    // 4.0 renamed MultiExploreScoreRewardRequest to MulExploreScoreRewardRequest
+    // and its field nBs (#7) to Rewards; same map<int32,int32> layout.
+    if (txn.message.Rewards.items.len == 0) {
+        txn.respond(.{ .ErrorCode = .RequestParamError });
+        return;
+    }
+    const entry = txn.message.Rewards.items[0];
+    // Rewards is (country, threshold) pairs requested for claim. Each threshold
     // pays exactly one ExploreReward row, once per player.
     const country_id = entry.key;
     const threshold = entry.value;
@@ -723,65 +724,118 @@ pub fn onMultiExploreScoreRewardRequest(
     // Claim is only legal once the player's real explore score reaches the
     // threshold; otherwise the client could grant the whole country's rewards
     // from the first request.
-    var areas: std.ArrayList(i32) = .empty;
-    for (assets.tables.area.items) |area| {
-        if (area.CountryId != country_id) continue;
-        try areas.append(alloc.arena, area.AreaId);
-    }
-    const score = countryExploreScore(alloc.arena, assets, map_comp, quest_comp, side_quest_comp, &assets.world, world_comp, areas.items);
+    const score = (try buildCountryExploreScoreData(alloc.arena, assets, country_id, map_comp, quest_comp, side_quest_comp, world_comp)).score;
     if (threshold > score) {
         txn.respond(.{ .ErrorCode = .ExploreProgressLackProgress });
         return;
     }
 
+    var stage = try quest_reward.initStaged(alloc.gpa, inventory_comp, basic_comp);
+    defer quest_reward.deinitStage(&stage, alloc.gpa);
     if (row.Drop != 0) {
-        var out: quest_reward.Outcome = .{};
-        _ = quest_reward.grant(
+        _ = quest_reward.grantStaged(
             alloc,
             fs,
             assets,
             events,
-            inventory_comp,
-            basic_comp,
             role_comp,
             weapon_comp,
+            &stage,
             row.Drop,
-            &out,
         ) catch |err| {
             std.log.scoped(.map).err("failed to grant explore reward {d}: {t}", .{ row.Id, err });
             txn.respond(.{ .ErrorCode = .ExploreProgressRewardDone });
             return;
         };
-        quest_reward.saveInventory(alloc, fs, inventory_comp) catch {};
-        if (out.basic_mutated) quest_reward.saveBasic(alloc, fs, basic_comp) catch {};
-        quest_reward.pushOutcome(&out, txn.conn, alloc, io, basic_comp) catch {};
     }
 
-    map_comp.info.addClaimedLevel(alloc.gpa, country_id, row.ExploreLevel) catch |err| {
-        std.log.scoped(.map).err("failed to record explore reward {d}: {t}", .{ row.Id, err });
+    const old_levels = map_comp.info.claimed_levels;
+    const next_levels = try alloc.gpa.alloc(MapInfo.CountryLevel, old_levels.len + 1);
+    var levels_committed = false;
+    defer if (!levels_committed) alloc.gpa.free(next_levels);
+    @memcpy(next_levels[0..old_levels.len], old_levels);
+    next_levels[old_levels.len] = .{ .country = country_id, .level = row.ExploreLevel };
+    var next_map_info = map_comp.info;
+    next_map_info.claimed_levels = next_levels;
+    const map_save = try mapInfoSave(map_comp.player_id, next_map_info, alloc.arena);
+    quest_reward.commitStage(
+        alloc,
+        fs,
+        assets,
+        events,
+        inventory_comp,
+        basic_comp,
+        role_comp,
+        weapon_comp,
+        &stage,
+        &.{map_save},
+    ) catch |err| {
+        log_capture.err(.map, "failed to commit explore reward {d}: {t}", .{ row.Id, err });
         txn.respond(.{ .ErrorCode = .ExploreProgressRewardDone });
         return;
     };
-    map_comp.save(fs, alloc.arena) catch |err| {
-        std.log.scoped(.map).err("failed to save explore reward state after {d}: {t}", .{ row.Id, err });
+    if (old_levels.len != 0) alloc.gpa.free(old_levels);
+    map_comp.info.claimed_levels = next_levels;
+    levels_committed = true;
+
+    quest_reward.pushOutcome(&stage.out, txn.conn, alloc, io, basic_comp) catch |err| {
+        std.log.scoped(.map).err("failed to push explore reward {d} notify: {t}", .{ row.Id, err });
     };
+    quest_reward.pushNewRoles(
+        alloc,
+        txn.conn,
+        io,
+        assets,
+        role_comp,
+        weapon_comp,
+        echo_comp,
+        stage.out.new_roles.items,
+    );
 
     txn.respond(.{ .ErrorCode = .Success });
 }
 
-pub fn onDarkCoastDeliveryRequest(txn: *Transaction(pb.DarkCoastDeliveryRequest)) !void {
-    const drop_items = pb.DragonPoolDropItems{
-        .DragonPoolId = txn.message.DragonPoolId,
-        .DropIds = .empty,
-        .DropItems = .empty,
+pub fn onDarkCoastDeliveryRequest(
+    txn: *Transaction(pb.DarkCoastInfoRequest),
+    assets: *const Assets,
+    alloc: mem.Alloc,
+) !void {
+    const pool = assets.tables.dragon_pool.getDataById(txn.message.DragonPoolId) orelse {
+        txn.respond(.{ .ErrorCode = .ErrDragonPoolConf });
+        return;
     };
-
+    var drop_ids: std.ArrayList(i32) = .empty;
+    try drop_ids.appendSlice(alloc.arena, pool.DropIds);
+    var drop_items: std.ArrayList(pb.ItemDict) = .empty;
+    for (pool.DropIds) |drop_id| {
+        var dict: pb.ItemDict = .{};
+        if (assets.tables.drop_package.getDataById(drop_id)) |package| {
+            var iterator = package.DropPreview.map.iterator();
+            while (iterator.next()) |entry| {
+                if (entry.key_ptr.* == 0 or entry.value_ptr.* <= 0) continue;
+                try dict.Items.append(alloc.arena, .{
+                    .ItemId = entry.key_ptr.*,
+                    .ItemCount = entry.value_ptr.*,
+                });
+            }
+        }
+        try drop_items.append(alloc.arena, dict);
+    }
+    // 4.0 renamed DarkCoastDelivery(.*) to DarkCoastInfo(.*): the response's
+    // #2 DefeatedGuard -> GuardIds, #3 LevelGain -> LevelGains, #4
+    // DragonPoolDropItems -> DragonPoolConf (identical inner struct), #15
+    // ReceivedGuardReward -> TreasureBoxDone. The request's DragonPoolId is
+    // unchanged at #13.
     txn.respond(.{
         .ErrorCode = .Success,
-        .DragonPoolDropItems = drop_items,
-        .DefeatedGuard = .empty,
-        .ReceivedGuardReward = .empty,
-        .LevelGain = 0,
+        .DragonPoolConf = .{
+            .DragonPoolId = pool.Id,
+            .DropIds = drop_ids,
+            .DropItems = drop_items,
+        },
+        .GuardIds = .empty,
+        .TreasureBoxDone = .empty,
+        .LevelGains = 0,
     });
 }
 
@@ -809,20 +863,6 @@ pub fn onInitRangeRequest(
             .EntityId = txn.message.EntityId,
             .RangeType = .RangeInit,
         },
-    });
-}
-
-pub fn onPlayerAccessEffectAreaRequest(txn: *Transaction(pb.PlayerAccessEffectAreaRequest)) !void {
-    const access_info = pb.EntityAccessInfo{
-        .EntityId = txn.message.EntityId,
-        .RangeType = txn.message.RangeType,
-        .AcessRangeResults = .empty,
-    };
-
-    txn.respond(.{
-        .ErrorCode = .Success,
-        .EntityId = txn.message.EntityId,
-        .Info = access_info,
     });
 }
 
@@ -885,7 +925,54 @@ pub fn onPlayPointStateAsyncRequest(
     txn: *Transaction(pb.PlayPointStateAsyncRequest),
     assets: *const Assets,
     alloc: mem.Alloc,
+    fs: *FileSystem,
+    quest_comp: *PlayerQuestComponent,
+    side: *PlayerSideQuestComponent,
+    basic_comp: *PlayerBasicComponent,
+    world_comp: *PlayerWorldComponent,
+    dungeon_comp: *PlayerDungeonComponent,
+    inventory_comp: *PlayerInventoryComponent,
+    scene: *?Scene,
 ) !void {
+    var active_scene: ?*Scene = null;
+    var pos: ?[3]f32 = null;
+    if (scene.*) |*s| {
+        active_scene = s;
+        for (s.instance.players) |player| {
+            if (player.id == quest_comp.player_id) {
+                pos = player.location;
+                break;
+            }
+        }
+    }
+    // CheckSystemState{TrackMoonBuilding} needs the building levels, which
+    // live on the save (load failure leaves it null so the gate fails closed).
+    // Allocated from the arena: a pointer into a function-local optional would
+    // dangle as soon as this scope ended.
+    const building_slot: ?*BuildingInfo = if (moon_building.readInfo(alloc.arena, fs, quest_comp.player_id)) |info|
+        blk: {
+            const slot = alloc.arena.create(BuildingInfo) catch break :blk null;
+            slot.* = info;
+            break :blk slot;
+        }
+    else
+        null;
+    const gate: quest_conditions.Ctx = .{
+        .assets = assets,
+        .qc = quest_comp,
+        .sibling = &side.quest,
+        .basic_comp = basic_comp,
+        .world_comp = world_comp,
+        .dungeon_comp = dungeon_comp,
+        .inventory_comp = inventory_comp,
+        .scene = active_scene,
+        .scene_id = if (active_scene) |sc| sc.instance_id else 0,
+        .player_pos = pos,
+        .building_info = building_slot,
+        .fs = fs,
+        .alloc_arena = alloc.arena,
+    };
+
     var states: std.ArrayList(pb.MapEntry(i32, pb.LevelPlayStateMsg)) = .empty;
     for (assets.tables.level_play_data.items) |row| {
         const instance_id = row.Data.InstanceId orelse continue;
@@ -894,7 +981,7 @@ pub fn onPlayPointStateAsyncRequest(
 
         const entity_id = row.Data.LevelPlayEntityId;
         if (entity_id == 0 or containsLevelPlayEntity(states.items, entity_id)) continue;
-        const is_unlocked = levelPlayOpenByDefault(row);
+        const is_unlocked = levelPlayOpenByDefault(row, gate);
         try states.append(alloc.arena, .{
             .key = entity_id,
             .value = .{
@@ -912,10 +999,11 @@ pub fn onPlayPointStateAsyncRequest(
     txn.respond(.{ .ErrorCode = .Success, .LevelPlayStateDict = states });
 }
 
-fn levelPlayOpenByDefault(row: anytype) bool {
-    const condition = row.Data.LevelPlayOpenCondition orelse return true;
-    const conditions = condition.Conditions orelse return true;
-    return conditions.len == 0;
+fn levelPlayOpenByDefault(row: anytype, ctx: quest_conditions.Ctx) bool {
+    // A play whose authored condition list is empty (or absent) has no gate at
+    // all; everything else is judged by the same evaluator LevelPlayOpenRequest
+    // uses, so the map panel and the open path agree on what counts as open.
+    return quest_conditions.levelPlayGate(ctx, row).satisfied;
 }
 
 fn containsLevelPlayEntity(items: []const pb.MapEntry(i32, pb.LevelPlayStateMsg), entity_id: i32) bool {

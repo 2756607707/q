@@ -193,7 +193,11 @@ fn conditionParamInt(params: std.json.Value, key: []const u8) ?i32 {
     return switch (value) {
         .string => |text| std.fmt.parseInt(i32, text, 10) catch null,
         .integer => |number| std.math.cast(i32, number),
-        .float => |number| @intFromFloat(number),
+        .float => |number| blk: {
+            if (!std.math.isFinite(number)) break :blk null;
+            if (number < @as(f64, @floatFromInt(std.math.minInt(i32))) or number > @as(f64, @floatFromInt(std.math.maxInt(i32)))) break :blk null;
+            break :blk @as(i32, @intFromFloat(number));
+        },
         .number_string => |text| std.fmt.parseInt(i32, text, 10) catch null,
         else => null,
     };

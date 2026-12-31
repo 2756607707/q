@@ -10,6 +10,16 @@ const PlayerInventoryComponent = @import("../../logic/component/player/PlayerInv
 const PlayerRoleComponent = @import("../../logic/component/player/PlayerRoleComponent.zig");
 const InventoryInfo = @import("../../fs/InventoryInfo.zig");
 const comp_util = @import("../../logic/component/comp_util.zig");
+const PlayerBasicComponent = @import("../../logic/component/player/PlayerBasicComponent.zig");
+const PlayerQuestComponent = @import("../../logic/component/player/PlayerQuestComponent.zig");
+const PlayerSideQuestComponent = @import("../../logic/component/player/PlayerSideQuestComponent.zig");
+const PlayerEchoComponent = @import("../../logic/component/player/PlayerEchoComponent.zig");
+const PlayerShopComponent = @import("../../logic/component/player/PlayerShopComponent.zig");
+const PlayerDungeonComponent = @import("../../logic/component/player/PlayerDungeonComponent.zig");
+const PlayerWeaponComponent = @import("../../logic/component/player/PlayerWeaponComponent.zig");
+const condition_eval = @import("../../logic/helpers/condition_eval.zig");
+const log_capture = @import("../../log_capture.zig");
+const quest_reward = @import("../../logic/helpers/quest_reward.zig");
 const Scene = @import("../../logic/Scene.zig");
 const Assets = @import("../../data/Assets.zig");
 const EventQueue = @import("../../logic/EventQueue.zig");
@@ -148,7 +158,7 @@ fn buildMotorTaskListData(motor_comp: *PlayerMotorComponent, alloc: mem.Alloc, t
         if (task.tree_type != tree_id) continue;
         try task_list.append(alloc.arena, .{
             .Id = task.id,
-            .Type = @enumFromInt(task.type),
+            .Type = std.enums.fromInt(pb.MotorTaskTypePb, task.type),
             .Process = .{
                 .Current = task.current,
                 .Target = task.target,
@@ -164,8 +174,9 @@ fn buildMotorTaskListData(motor_comp: *PlayerMotorComponent, alloc: mem.Alloc, t
 }
 
 fn replaceList(gpa: std.mem.Allocator, target: *[]i32, source: []const i32) !void {
+    const next = try gpa.dupe(i32, source);
     if (target.len != 0) gpa.free(target.*);
-    target.* = try gpa.dupe(i32, source);
+    target.* = next;
 }
 
 fn motorOutlookErrorCode(err: anyerror) ?pb.ErrorCode {
@@ -576,39 +587,53 @@ fn convertMotorExpItems(
 
     var use_count = held;
     if (params.MotorExpMonsterDropDailyLimit > 0) {
-        const remaining = params.MotorExpMonsterDropDailyLimit - motor_comp.info.daily_exp_gain;
-        if (remaining <= 0) return;
+        const remaining_i64 = @as(i64, params.MotorExpMonsterDropDailyLimit) - @as(i64, motor_comp.info.daily_exp_gain);
+        if (remaining_i64 <= 0) return;
+        const remaining: i32 = if (remaining_i64 > std.math.maxInt(i32)) std.math.maxInt(i32) else @intCast(remaining_i64);
         use_count = @min(use_count, @divTrunc(remaining, per_item));
     }
     if (use_count <= 0) return;
 
     const gained: i64 = @as(i64, use_count) * @as(i64, per_item);
-    const old_level = motor_comp.info.level;
-    const old_exp = motor_comp.info.exp;
-    const old_daily = motor_comp.info.daily_exp_gain;
-
-    const consumed = InventoryInfo.consumeNormalItem(&inventory_comp.info, alloc.gpa, item_id, use_count) catch |err| {
+    var next_inv = inventory_comp.info;
+    const old_items = inventory_comp.info.normal_items;
+    next_inv.normal_items = if (old_items.len != 0)
+        alloc.gpa.dupe(InventoryInfo.NormalItem, old_items) catch return
+    else
+        &.{};
+    var next_items_committed = false;
+    defer if (!next_items_committed and next_inv.normal_items.len != 0) alloc.gpa.free(next_inv.normal_items);
+    const consumed = InventoryInfo.consumeNormalItem(&next_inv, alloc.gpa, item_id, use_count) catch |err| {
         log.err("failed to consume motor exp items for player {d}: {t}", .{ inventory_comp.player_id, err });
         return;
     };
     if (!consumed) return;
 
-    const new_daily = @as(i64, old_daily) + gained;
-    motor_comp.info.daily_exp_gain = if (new_daily > std.math.maxInt(i32)) std.math.maxInt(i32) else @intCast(new_daily);
-    MotorInfo.addExp(&motor_comp.info, assets, gained);
+    var next_motor = motor_comp.info;
+    const new_daily = @as(i64, motor_comp.info.daily_exp_gain) + gained;
+    next_motor.daily_exp_gain = if (new_daily > std.math.maxInt(i32)) std.math.maxInt(i32) else @intCast(new_daily);
+    MotorInfo.addExp(&next_motor, assets, gained);
 
-    saveInventory(alloc, fs, inventory_comp) catch |err| {
-        log.err("failed to save inventory after motor exp conversion for player {d}: {t}", .{ inventory_comp.player_id, err });
-        rollbackMotorExp(motor_comp, inventory_comp, alloc, item_id, use_count, old_level, old_exp, old_daily);
+    const saves = [_]FileSystem.Save{
+        .{
+            .path = std.fmt.allocPrint(alloc.arena, "player/{d}/{s}", .{ inventory_comp.player_id, InventoryInfo.data_path }) catch return,
+            .content = @import("../../fs/file_util.zig").serializeZon(alloc.arena, next_inv) catch return,
+        },
+        .{
+            .path = std.fmt.allocPrint(alloc.arena, "player/{d}/{s}", .{ motor_comp.player_id, MotorInfo.data_path }) catch return,
+            .content = @import("../../fs/file_util.zig").serializeZon(alloc.arena, next_motor) catch return,
+        },
+    };
+    fs.writeRewards(&saves) catch |err| {
+        log.err("failed to commit motor exp conversion for player {d}: {t}", .{ inventory_comp.player_id, err });
         return;
     };
-    motor_comp.save(fs, alloc.arena) catch |err| {
-        log.err("failed to save motor info after exp conversion for player {d}: {t}", .{ motor_comp.player_id, err });
-        rollbackMotorExp(motor_comp, inventory_comp, alloc, item_id, use_count, old_level, old_exp, old_daily);
-        saveInventory(alloc, fs, inventory_comp) catch {};
-        motor_comp.save(fs, alloc.arena) catch {};
-        return;
-    };
+    if (old_items.len != 0) alloc.gpa.free(old_items);
+    inventory_comp.info = next_inv;
+    next_items_committed = true;
+    motor_comp.info.level = next_motor.level;
+    motor_comp.info.exp = next_motor.exp;
+    motor_comp.info.daily_exp_gain = next_motor.daily_exp_gain;
 
     pushNormalItemUpdate(conn, alloc, io, item_id, inventory_comp.info.normalItemCount(item_id)) catch |err| {
         log.warn("failed to push motor exp item update for player {d}: {t}", .{ inventory_comp.player_id, err });
@@ -698,24 +723,32 @@ pub fn onMotorCreateRequest(txn: *Transaction(pb.MotorCreateRequest)) !void {
     txn.respond(.{ .ErrorCode = .Success });
 }
 
-pub fn onSendMovieModeRideSharingRequest(
-    txn: *Transaction(pb.SendMovieModeRideSharingRequest),
+pub fn onVehicleEnterSharingRequest(
+    txn: *Transaction(pb.VehicleEnterSharingRequest),
     alloc: mem.Alloc,
     player_id: PlayerID,
     io: std.Io,
 ) !void {
+    // 4.0 renamed SendMovieModeRideSharingRequest to VehicleEnterSharingRequest,
+    // IsInMovieRideSharingMode (#1) to IsEnter and ShareRideMode (#7) to RideMode.
+    // The enum names stayed with the messages: the request's RideMode field is
+    // typed ?ShareRideMode (only ShareRideMode_MovieMotor = 0) and the notify's
+    // ShareRideMode field is typed ?RideMode (only MovieMotor = 0).
+    const share_mode: pb.RideMode = switch (txn.message.RideMode orelse pb.ShareRideMode.MovieMotor) {
+        .MovieMotor => .ShareRideMode_MovieMotor,
+    };
     try txn.conn.push(alloc.gpa, io, pb.VehicleShareNotify{
         .PlayerId = player_id.id,
-        .ShareRideMode = txn.message.ShareRideMode,
-        .IsInMovieRideSharingMode = txn.message.IsInMovieRideSharingMode,
+        .ShareRideMode = share_mode,
+        .IsInMovieRideSharingMode = txn.message.IsEnter,
         .Reason = .ClientRequest,
     });
 
     txn.respond(.{ .ErrorCode = .Success });
 }
 
-pub fn onChangeVehicleRideSharingRequest(
-    txn: *Transaction(pb.ChangeVehicleRideSharingRequest),
+pub fn onVehicleChangePassengerRequest(
+    txn: *Transaction(pb.VehicleChangePassengerRequest),
     alloc: mem.Alloc,
     fs: *FileSystem,
     player_id: PlayerID,
@@ -725,6 +758,8 @@ pub fn onChangeVehicleRideSharingRequest(
     buff_timers: *BuffTimerScheduler,
     io: std.Io,
 ) !void {
+    // 4.0 renamed ChangeVehicleRideSharingRequest to VehicleChangePassengerRequest
+    // and its Seat (#7) to SeatId.
     const passenger_seat = 1;
     const now_ms = (std.Io.Clock.awake).now(io).toMilliseconds();
 
@@ -885,8 +920,36 @@ pub fn onMotorTechTreeSwitchRequest(
     motor_comp: *PlayerMotorComponent,
     scene: *Scene,
     assets: *const Assets,
+    basic_comp: *const PlayerBasicComponent,
+    inventory_comp: *const PlayerInventoryComponent,
+    quest_comp: *const PlayerQuestComponent,
+    side_quest_comp: *const PlayerSideQuestComponent,
+    echo_comp: *const PlayerEchoComponent,
+    shop_comp: *const PlayerShopComponent,
+    dungeon_comp: *const PlayerDungeonComponent,
 ) !void {
-    motor_comp.info.tree_in_use = txn.message.TreeId;
+    const tree_id = txn.message.TreeId;
+    const tree = assets.tables.motor_tech_tree.getDataById(tree_id) orelse {
+        txn.respond(.{ .ErrorCode = .MotorTechTreeCfgNotFound, .TreeInUse = motor_comp.info.tree_in_use });
+        return;
+    };
+    if (tree.UnlockCondition != 0) {
+        const ctx: condition_eval.Ctx = .{
+            .assets = assets,
+            .basic_comp = basic_comp,
+            .inventory_comp = inventory_comp,
+            .quest_comp = quest_comp,
+            .side_quest_comp = side_quest_comp,
+            .echo_comp = echo_comp,
+            .shop_comp = shop_comp,
+            .dungeon_comp = dungeon_comp,
+        };
+        if (!condition_eval.evaluateGroup(ctx, tree.UnlockCondition)) {
+            txn.respond(.{ .ErrorCode = .MotorTechTreeLocked, .TreeInUse = motor_comp.info.tree_in_use });
+            return;
+        }
+    }
+    motor_comp.info.tree_in_use = tree_id;
     try motor_comp.save(fs, alloc.arena);
     if (findMotorEntity(scene, assets)) |entity| {
         try PlayerEntityTemplates.refreshMotorcycleBornBuffs(events, scene, alloc, assets, motor_comp, entity);
@@ -899,12 +962,110 @@ pub fn onMotorTechTreeSwitchRequest(
 
 pub fn onMotorLevelOneKeyRewardRequest(
     txn: *Transaction(pb.MotorLevelOneKeyRewardRequest),
+    events: *EventQueue,
     alloc: mem.Alloc,
     fs: *FileSystem,
+    assets: *const Assets,
     motor_comp: *PlayerMotorComponent,
+    inventory_comp: *PlayerInventoryComponent,
+    basic_comp: *PlayerBasicComponent,
+    role_comp: *PlayerRoleComponent,
+    weapon_comp: *PlayerWeaponComponent,
+    echo_comp: *PlayerEchoComponent,
+    io: std.Io,
 ) !void {
-    motor_comp.info.rewarded_max_level = motor_comp.info.level;
-    try motor_comp.save(fs, alloc.arena);
+    const claimed = motor_comp.info.rewarded_max_level;
+    const target = motor_comp.info.level;
+
+    var pending: std.ArrayList(i32) = .empty;
+    for (motor_comp.info.pending_level_grants) |lvl| try pending.append(alloc.arena, lvl);
+    var lvl = claimed + 1;
+    while (lvl <= target) : (lvl += 1) {
+        const row = assets.tables.motor_lvl.getDataById(lvl) orelse continue;
+        if (row.RewardId == 0) continue;
+        var exists = false;
+        for (pending.items) |already| {
+            if (already == lvl) {
+                exists = true;
+                break;
+            }
+        }
+        if (!exists) try pending.append(alloc.arena, lvl);
+    }
+
+    if (pending.items.len == 0 and target <= claimed) {
+        txn.respond(.{
+            .ErrorCode = .Success,
+            .MotorRewardedLvMax = claimed,
+        });
+        return;
+    }
+
+    var stage = try quest_reward.initStaged(alloc.gpa, inventory_comp, basic_comp);
+    defer quest_reward.deinitStage(&stage, alloc.gpa);
+    for (pending.items) |reward_level| {
+        const row = assets.tables.motor_lvl.getDataById(reward_level);
+        const reward_id: i32 = if (row) |r| r.RewardId else 0;
+        if (reward_id == 0) continue;
+        _ = quest_reward.grantStaged(
+            alloc,
+            fs,
+            assets,
+            events,
+            role_comp,
+            weapon_comp,
+            &stage,
+            reward_id,
+        ) catch |err| {
+            log.err("failed to stage motor level {d} reward {d}: {t}", .{ reward_level, reward_id, err });
+            txn.respond(.{ .ErrorCode = .InternalError, .MotorRewardedLvMax = motor_comp.info.rewarded_max_level });
+            return;
+        };
+    }
+
+    const next_max = @max(claimed, target);
+    var next_motor = motor_comp.info;
+    next_motor.rewarded_max_level = next_max;
+    next_motor.pending_level_grants = &.{};
+    const motor_save: FileSystem.Save = .{
+        .path = try std.fmt.allocPrint(alloc.arena, "player/{d}/{s}", .{ motor_comp.player_id, MotorInfo.data_path }),
+        .content = try @import("../../fs/file_util.zig").serializeZon(alloc.arena, next_motor),
+    };
+    quest_reward.commitStage(
+        alloc,
+        fs,
+        assets,
+        events,
+        inventory_comp,
+        basic_comp,
+        role_comp,
+        weapon_comp,
+        &stage,
+        &.{motor_save},
+    ) catch |err| {
+        log_capture.err(.motor, "failed to commit motor level rewards for player {d}: {t}", .{ motor_comp.player_id, err });
+        txn.respond(.{ .ErrorCode = .InternalError, .MotorRewardedLvMax = motor_comp.info.rewarded_max_level });
+        return;
+    };
+    if (motor_comp.info.pending_level_grants.len != 0)
+        alloc.gpa.free(motor_comp.info.pending_level_grants);
+    motor_comp.info.pending_level_grants = &.{};
+    motor_comp.info.rewarded_max_level = next_max;
+
+    quest_reward.pushOutcome(&stage.out, txn.conn, alloc, io, basic_comp) catch |err| {
+        log.err("failed to push motor level reward notify for player {d}: {t}", .{ motor_comp.player_id, err });
+    };
+    quest_reward.pushNewRoles(
+        alloc,
+        txn.conn,
+        io,
+        assets,
+        role_comp,
+        weapon_comp,
+        echo_comp,
+        stage.out.new_roles.items,
+    );
+
     txn.respond(.{
         .ErrorCode = .Success,
         .MotorRewardedLvMax = motor_comp.info.rewarded_max_level,

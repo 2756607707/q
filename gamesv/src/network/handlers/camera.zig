@@ -16,6 +16,7 @@ pub fn onCameraSettingQueryRequest(
         .CameraSetting = .{
             .CameraParam = settings_comp.camera.toProto(),
         },
+        .ErrorCode = .Success,
     });
 }
 
@@ -32,8 +33,6 @@ pub fn onCameraSettingModifyRequest(
         }
     }
 
-    // CameraSettingModifyResponse carries Q4n; leaving it null drops the field
-    // from the wire and the client sees `undefined !== KRs`.
     txn.respond(.{ .ErrorCode = .Success });
 }
 
@@ -50,7 +49,15 @@ pub fn onSelfPortraitStateRequest(
             .Rot = .{ .Roll = scene.instance.players[0].rotation[0], .Pitch = scene.instance.players[0].rotation[1], .Yaw = scene.instance.players[0].rotation[2] },
         } },
     };
-    const current_formation = &scene.formation_info.formations[@intCast(scene.formation_info.cur_formation)];
+    const cur_idx = std.math.cast(usize, scene.formation_info.cur_formation) orelse {
+        txn.respond(.{ .ErrorCode = .ErrFormationIdOutOfRange });
+        return;
+    };
+    if (cur_idx >= scene.formation_info.formations.len) {
+        txn.respond(.{ .ErrorCode = .ErrFormationIdOutOfRange });
+        return;
+    }
+    const current_formation = &scene.formation_info.formations[cur_idx];
     for (current_formation.roles) |maybe_slot| {
         const slot = maybe_slot orelse continue;
         if (slot.role_id == current_formation.cur_role) {
@@ -62,8 +69,5 @@ pub fn onSelfPortraitStateRequest(
 
     try txn.conn.push(alloc.gpa, io, switch_role_notify);
 
-    // SelfPortraitStateResponse carries Q4n; PhotoSelfieTeamHelper treats
-    // `undefined !== KRs` as a failure: it unmarks the self-portrait switch and
-    // finishes the waiter as failed.
     txn.respond(.{ .ErrorCode = .Success });
 }

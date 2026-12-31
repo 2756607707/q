@@ -180,13 +180,17 @@ pub fn claimCorniceRewards(
     if (pending.items.len == 0) {
         return .{ .code = .Success, .granted = granted };
     }
-    if (!simple_activity2.saveInfo(ctx.fs, ctx.alloc.arena, ctx.player_id, info)) {
-        return .{ .code = .InternalError };
-    }
-    const rewards = ctx.reward();
+    var drop_ids: std.ArrayList(i32) = .empty;
     for (pending.items) |item| {
-        activity_reward.grantDropOrLog(rewards, item.drop_id, "cornice");
+        if (item.drop_id > 0) try drop_ids.append(ctx.alloc.arena, item.drop_id);
     }
+    const save = activity_progress.prepareSave(ctx.alloc.arena, ctx.player_id, info) catch {
+        return .{ .code = .InternalError };
+    };
+    _ = activity_reward.grantDropsWithSaves(ctx.reward(), drop_ids.items, &.{save}) catch |err| {
+        log.err("failed to commit cornice: {t}", .{err});
+        return .{ .code = .InternalError };
+    };
     return .{ .code = .Success, .granted = granted };
 }
 
@@ -242,8 +246,6 @@ pub fn claimMotorDevelopTasks(ctx: simple_activity2.Ctx, task_ids: []const i32) 
     for (rows.items) |row| {
         info = try activity_progress.set(ctx.alloc.arena, info, row.ActivityId, group_motor_develop_claimed, row.TaskId, 1);
     }
-    if (!simple_activity2.saveInfo(ctx.fs, ctx.alloc.arena, ctx.player_id, info)) return .InternalError;
-
     var items: std.ArrayList(activity_reward.ItemGrant) = .empty;
     var notify_tasks: std.ArrayList(pb.ConditionTask) = .empty;
     for (rows.items) |row| {
@@ -260,11 +262,11 @@ pub fn claimMotorDevelopTasks(ctx: simple_activity2.Ctx, task_ids: []const i32) 
             .Status = taken,
         });
     }
-    if (items.items.len != 0) {
-        _ = activity_reward.grantItems(ctx.reward(), items.items) catch |err| {
-            log.err("failed to grant motor develop rewards: {t}", .{err});
-        };
-    }
+    const save = activity_progress.prepareSave(ctx.alloc.arena, ctx.player_id, info) catch return .InternalError;
+    _ = activity_reward.grantItemsWithSaves(ctx.reward(), items.items, &.{save}) catch |err| {
+        log.err("failed to grant motor develop rewards: {t}", .{err});
+        return .InternalError;
+    };
     ctx.conn.push(ctx.alloc.gpa, ctx.io, pb.Act27674Notify{ .F4 = notify_tasks }) catch |err| {
         log.warn("failed to push motor develop notify: {t}", .{err});
     };
@@ -326,21 +328,19 @@ pub fn claimMotorLinkageRewards(ctx: simple_activity2.Ctx, ip_id: i32) !IdListRe
     for (rows.items) |row| {
         info = try activity_progress.set(ctx.alloc.arena, info, state_activity_id, group_motor_linkage_claimed, row.TaskId, 1);
     }
-    if (!simple_activity2.saveInfo(ctx.fs, ctx.alloc.arena, ctx.player_id, info)) {
-        return .{ .code = .InternalError };
-    }
-
     var result: IdListResult = .{ .code = .Success };
     var items: std.ArrayList(activity_reward.ItemGrant) = .empty;
     for (rows.items) |row| {
         try result.ids.append(ctx.alloc.arena, row.TaskId);
         try collectRewardItems(ctx.alloc.arena, &items, row.RewardInfo.map);
     }
-    if (items.items.len != 0) {
-        _ = activity_reward.grantItems(ctx.reward(), items.items) catch |err| {
-            log.err("failed to grant motor linkage rewards for ip {d}: {t}", .{ ip_id, err });
-        };
-    }
+    const save = activity_progress.prepareSave(ctx.alloc.arena, ctx.player_id, info) catch {
+        return .{ .code = .InternalError };
+    };
+    _ = activity_reward.grantItemsWithSaves(ctx.reward(), items.items, &.{save}) catch |err| {
+        log.err("failed to grant motor linkage rewards for ip {d}: {t}", .{ ip_id, err });
+        return .{ .code = .InternalError };
+    };
     for (result.ids.items) |task_id| {
         const taken: pb.ConditionTaskState = .ConditionTaskTaken;
         const task: pb.ConditionTask = .{
@@ -434,21 +434,19 @@ pub fn claimMotorDecalRewards(ctx: simple_activity2.Ctx, ip_id: i32) !IdListResu
     for (rows.items) |row| {
         info = try activity_progress.set(ctx.alloc.arena, info, state_activity_id, group_motor_decal_claimed, row.TaskId, 1);
     }
-    if (!simple_activity2.saveInfo(ctx.fs, ctx.alloc.arena, ctx.player_id, info)) {
-        return .{ .code = .InternalError };
-    }
-
     var result: IdListResult = .{ .code = .Success };
     var items: std.ArrayList(activity_reward.ItemGrant) = .empty;
     for (rows.items) |row| {
         try result.ids.append(ctx.alloc.arena, row.TaskId);
         try collectRewardItems(ctx.alloc.arena, &items, row.RewardInfo.map);
     }
-    if (items.items.len != 0) {
-        _ = activity_reward.grantItems(ctx.reward(), items.items) catch |err| {
-            log.err("failed to grant motor decal rewards for ip {d}: {t}", .{ ip_id, err });
-        };
-    }
+    const save = activity_progress.prepareSave(ctx.alloc.arena, ctx.player_id, info) catch {
+        return .{ .code = .InternalError };
+    };
+    _ = activity_reward.grantItemsWithSaves(ctx.reward(), items.items, &.{save}) catch |err| {
+        log.err("failed to grant motor decal rewards for ip {d}: {t}", .{ ip_id, err });
+        return .{ .code = .InternalError };
+    };
     for (result.ids.items) |task_id| {
         const taken: pb.ConditionTaskState = .ConditionTaskTaken;
         const task: pb.ConditionTask = .{
@@ -530,10 +528,13 @@ pub fn claimLineCrossChallenge(ctx: simple_activity2.Ctx, challenge_id: i32) !Li
     const already = simple_activity2.isClaimed(info, row.ActivityId, group_line_cross_claimed, row.Id);
     if (!already) {
         info = try activity_progress.set(ctx.alloc.arena, info, row.ActivityId, group_line_cross_claimed, row.Id, 1);
-        if (!simple_activity2.saveInfo(ctx.fs, ctx.alloc.arena, ctx.player_id, info)) {
+        const save = activity_progress.prepareSave(ctx.alloc.arena, ctx.player_id, info) catch {
             return .{ .code = .InternalError };
-        }
-        activity_reward.grantDropOrLog(ctx.reward(), row.RewardId, "line_cross");
+        };
+        _ = activity_reward.grantDropWithSaves(ctx.reward(), if (row.RewardId > 0) row.RewardId else 0, &.{save}) catch |err| {
+            log.err("failed to commit line_cross: {t}", .{err});
+            return .{ .code = .InternalError };
+        };
     }
 
     const entry: pb.ActPb_Eed = .{
@@ -636,11 +637,12 @@ pub fn completeEncircleChallenge(
 
     info = try activity_progress.set(ctx.alloc.arena, info, activity_id, group_encircle_passed, challenge_id, 1);
     info = try activity_progress.set(ctx.alloc.arena, info, activity_id, group_encircle_min_step, challenge_id, new_min);
-    if (!simple_activity2.saveInfo(ctx.fs, ctx.alloc.arena, ctx.player_id, info)) return .InternalError;
-
-    if (!old_pass) {
-        activity_reward.grantDropOrLog(ctx.reward(), resolved.challenge.RewardId, "encircle");
-    }
+    const save = activity_progress.prepareSave(ctx.alloc.arena, ctx.player_id, info) catch return .InternalError;
+    const drop_id: i32 = if (!old_pass and resolved.challenge.RewardId > 0) resolved.challenge.RewardId else 0;
+    _ = activity_reward.grantDropWithSaves(ctx.reward(), drop_id, &.{save}) catch |err| {
+        log.err("failed to commit encircle: {t}", .{err});
+        return .InternalError;
+    };
     const update: pb.ActPb_ryg = .{
         .F1 = challenge_id,
         .F2 = 0,
@@ -702,8 +704,11 @@ pub fn reportGolemCrackLevel(
     var info = simple_activity2.loadInfo(ctx.fs, ctx.alloc.arena, ctx.player_id);
     if (!simple_activity2.isClaimed(info, row.ActivityId, group_golem_crack_finished, row.Id)) {
         info = try activity_progress.set(ctx.alloc.arena, info, row.ActivityId, group_golem_crack_finished, row.Id, 1);
-        if (!simple_activity2.saveInfo(ctx.fs, ctx.alloc.arena, ctx.player_id, info)) return .InternalError;
-        activity_reward.grantDropOrLog(ctx.reward(), row.DropId, "golem_crack");
+        const save = activity_progress.prepareSave(ctx.alloc.arena, ctx.player_id, info) catch return .InternalError;
+        _ = activity_reward.grantDropWithSaves(ctx.reward(), if (row.DropId > 0) row.DropId else 0, &.{save}) catch |err| {
+            log.err("failed to commit golem_crack: {t}", .{err});
+            return .InternalError;
+        };
     }
     return .Success;
 }
@@ -763,8 +768,11 @@ pub fn claimAvignonTask(ctx: simple_activity2.Ctx, activity_id: i32, task_id: i3
     if (row.TaskReward <= 0) return .AvignonNotConfig;
 
     info = try activity_progress.set(ctx.alloc.arena, info, activity_id, group_avignon_claimed, task_id, 1);
-    if (!simple_activity2.saveInfo(ctx.fs, ctx.alloc.arena, ctx.player_id, info)) return .InternalError;
-    activity_reward.grantDropOrLog(ctx.reward(), row.TaskReward, "avignon");
+    const save = activity_progress.prepareSave(ctx.alloc.arena, ctx.player_id, info) catch return .InternalError;
+    _ = activity_reward.grantDropWithSaves(ctx.reward(), if (row.TaskReward > 0) row.TaskReward else 0, &.{save}) catch |err| {
+        log.err("failed to commit avignon: {t}", .{err});
+        return .InternalError;
+    };
 
     const taken: pb.ActivityTaskState = .ActivityTaskTaken;
     const task: pb.ActivityTask = .{

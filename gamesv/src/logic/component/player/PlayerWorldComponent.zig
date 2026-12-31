@@ -46,6 +46,18 @@ has_center: bool = false,
 next_tick_ms: i64 = 0,
 spawned: std.ArrayListUnmanaged(Spawned) = .empty,
 capture_entities: std.ArrayListUnmanaged(CaptureEntity) = .empty,
+// The set of level plays the player is currently inside. Deliberately NOT part
+// of WorldState (which is persisted): it mirrors the client's per-session
+// LevelPlayModel.$pi set, and a persisted copy suppressed the first Enter
+// notify on every login made inside a play.
+level_play_inside_now: std.ArrayListUnmanaged(i32) = .empty,
+// (tree, node) pairs the LevelPlay node driver already answered this session.
+// Same lifetime rule as level_play_inside_now: session-scoped, not persisted,
+// so a relog re-pushes the notifies the fresh client tree needs; the dedup key
+// must NOT be the quest node history (the two node tables share id pairs).
+level_play_nodes_answered: std.ArrayListUnmanaged(NodeAnswer) = .empty,
+
+pub const NodeAnswer = struct { tree_id: i32 = 0, node_id: i32 = 0 };
 
 pub fn init(gpa: Allocator, fs: *FileSystem, player_id: i32) !PlayerWorldComponent {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
@@ -74,6 +86,8 @@ pub fn deinit(comp: *PlayerWorldComponent, gpa: Allocator) void {
     comp.info.deinit(gpa);
     comp.spawned.deinit(gpa);
     comp.capture_entities.deinit(gpa);
+    comp.level_play_inside_now.deinit(gpa);
+    comp.level_play_nodes_answered.deinit(gpa);
 }
 
 pub fn save(comp: *const PlayerWorldComponent, fs: *FileSystem, arena: Allocator) !void {
@@ -98,8 +112,42 @@ pub fn levelPlayClaimed(comp: *const PlayerWorldComponent, level_play_id: i32) b
     return comp.info.levelPlayClaimed(level_play_id);
 }
 
+pub fn hasReadDisplay(comp: *const PlayerWorldComponent, display_id: i32) bool {
+    return comp.info.hasReadDisplay(display_id);
+}
+
+pub fn markReadDisplay(comp: *PlayerWorldComponent, gpa: Allocator, display_id: i32) !bool {
+    return comp.info.markReadDisplay(gpa, display_id);
+}
+
 pub fn markLevelPlayClaim(comp: *PlayerWorldComponent, gpa: Allocator, level_play_id: i32, now: i64) !WorldState.LevelPlayClaim {
     return comp.info.markLevelPlayClaim(gpa, level_play_id, now);
+}
+
+pub fn levelPlayInside(comp: *const PlayerWorldComponent, level_play_id: i32) bool {
+    return std.mem.indexOfScalar(i32, comp.level_play_inside_now.items, level_play_id) != null;
+}
+
+pub fn setLevelPlayInside(comp: *PlayerWorldComponent, gpa: Allocator, level_play_id: i32, inside: bool) !bool {
+    if (level_play_id <= 0) return false;
+    const present = levelPlayInside(comp, level_play_id);
+    if (present == inside) return false;
+    if (inside) {
+        try comp.level_play_inside_now.append(gpa, level_play_id);
+        return true;
+    }
+    const index = std.mem.indexOfScalar(i32, comp.level_play_inside_now.items, level_play_id) orelse return false;
+    _ = comp.level_play_inside_now.swapRemove(index);
+    // Leaving drops the driver's answered marks for that tree: the client tore
+    // its tree down (LeaveLevelPlayNotify -> LevelPlayModel.LeaveLevelPlayRange)
+    // and a re-entry builds a fresh one whose nodes start NotActive again.
+    var i: usize = 0;
+    while (i < comp.level_play_nodes_answered.items.len) {
+        if (comp.level_play_nodes_answered.items[i].tree_id == level_play_id) {
+            _ = comp.level_play_nodes_answered.swapRemove(i);
+        } else i += 1;
+    }
+    return true;
 }
 
 pub fn findByNet(comp: *PlayerWorldComponent, net_id: i64) ?*Spawned {

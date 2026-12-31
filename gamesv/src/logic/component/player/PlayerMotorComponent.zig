@@ -16,17 +16,18 @@ pub fn init(gpa: Allocator, fs: *FileSystem, assets: *const Assets, player_id: i
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    var info = try file_util.loadZon(
+    const loaded = try file_util.loadZon(
         MotorInfo,
         gpa,
         arena,
         fs,
         "player/{}/{s}",
         .{ player_id, MotorInfo.data_path },
-    ) orelse MotorInfo{};
+    );
+    var info = loaded orelse MotorInfo{};
 
     var should_save = false;
-    if (info.isEmpty()) {
+    if (loaded == null) {
         try info.addDefaults(gpa, assets);
         should_save = true;
     }
@@ -34,14 +35,6 @@ pub fn init(gpa: Allocator, fs: *FileSystem, assets: *const Assets, player_id: i
     if (info.scene_in_use == 0) {
         info.scene_in_use = MotorInfo.defaultSceneId(assets);
         should_save = should_save or info.scene_in_use != 0;
-    }
-
-    const params = assets.tables.common_params;
-    if (params.MotorExpMonsterDropDailyLimit > 0 and
-        info.daily_exp_limit != params.MotorExpMonsterDropDailyLimit)
-    {
-        info.daily_exp_limit = params.MotorExpMonsterDropDailyLimit;
-        should_save = true;
     }
 
     if (should_save) {

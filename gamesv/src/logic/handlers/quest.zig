@@ -12,6 +12,9 @@ const quest_flow = @import("../helpers/quest_flow.zig");
 const quest_reward = @import("../helpers/quest_reward.zig");
 const achievement = @import("../helpers/achievement.zig");
 const daily_progress = @import("../helpers/daily_progress.zig");
+const world_spawn = @import("../helpers/world_spawn.zig");
+const level_play_range = @import("../helpers/level_play_range.zig");
+const level_play_nodes = @import("../helpers/level_play_nodes.zig");
 const AchievementInfo = @import("../../fs/AchievementInfo.zig");
 const PlayerQuestComponent = @import("../component/player/PlayerQuestComponent.zig");
 const PlayerSideQuestComponent = @import("../component/player/PlayerSideQuestComponent.zig");
@@ -23,7 +26,10 @@ const PlayerWorldComponent = @import("../component/player/PlayerWorldComponent.z
 const PlayerRoleComponent = @import("../component/player/PlayerRoleComponent.zig");
 const PlayerWeaponComponent = @import("../component/player/PlayerWeaponComponent.zig");
 const PlayerEchoComponent = @import("../component/player/PlayerEchoComponent.zig");
+const PlayerMailComponent = @import("../component/player/PlayerMailComponent.zig");
+const PlayerPhoneComponent = @import("../component/player/PlayerPhoneComponent.zig");
 const RoleStats = @import("../helpers/role_stats.zig");
+const PlayerMapComponent = @import("../component/player/PlayerMapComponent.zig");
 
 const FileSystem = common.FileSystem;
 
@@ -40,6 +46,7 @@ fn buildCtx(
     io: std.Io,
     inventory_comp: ?*PlayerInventoryComponent,
     world_comp: ?*PlayerWorldComponent,
+    map_comp: ?*const PlayerMapComponent,
 ) quest_runner.Ctx {
     return .{
         .qc = quest_comp,
@@ -54,6 +61,7 @@ fn buildCtx(
         .io = io,
         .inventory_comp = inventory_comp,
         .world_comp = world_comp,
+        .map_comp = map_comp,
     };
 }
 
@@ -74,6 +82,9 @@ pub fn onQuestTick(
     io: std.Io,
     inventory_comp: *PlayerInventoryComponent,
     world_comp: *PlayerWorldComponent,
+    mail_comp: *PlayerMailComponent,
+    phone_comp: *PlayerPhoneComponent,
+    map_comp: *PlayerMapComponent,
 ) !void {
     _ = event;
     var ctx = buildCtx(
@@ -89,12 +100,72 @@ pub fn onQuestTick(
         io,
         inventory_comp,
         world_comp,
+        map_comp,
     );
+    ctx.mail_comp = mail_comp;
+    ctx.phone_comp = phone_comp;
     ctx.echo_comp = echo_comp;
     ctx.dungeon_comp = dungeon_comp;
     ctx.sibling = &side_quest.quest;
     ctx.side_quest_comp = side_quest;
-    try quest_runner.tick(ctx);
+    if (!try quest_runner.tickDungeon(ctx, dungeon_comp)) try quest_runner.tick(ctx);
+    // World spawn had no caller: onSceneJoin placed the first batch, then
+    // nothing ever refreshed it, so moving out of the 30km radius left the
+    // world empty and captured monsters never expired. Throttled to its own
+    // 2s interval so it runs alongside the 500ms quest tick.
+    const now_ms = (std.Io.Clock.awake).now(io).toMilliseconds();
+    if (now_ms >= world_comp.next_tick_ms) {
+        world_spawn.tick(.{
+            .scene = scene,
+            .world_comp = world_comp,
+            .basic_comp = @constCast(basic_comp),
+            .inventory_comp = inventory_comp,
+            .conn = conn,
+            .fs = fs,
+            .assets = assets,
+            .alloc = alloc,
+            .io = io,
+        }) catch |err| {
+            std.log.scoped(.world).warn("world spawn tick failed: {t}", .{err});
+        };
+        // LevelPlay range Enter/Leave: the client only fills its processing
+        // set from these notifies, so riding the same 2s gate keeps the anchor
+        // cell scan off the 500ms path.
+        level_play_range.tick(.{
+            .scene = scene,
+            .world_comp = world_comp,
+            .basic_comp = basic_comp,
+            .qc = quest_comp,
+            .side = side_quest,
+            .dungeon_comp = dungeon_comp,
+            .inventory_comp = inventory_comp,
+            .conn = conn,
+            .fs = fs,
+            .assets = assets,
+            .alloc = alloc,
+            .io = io,
+        }) catch |err| {
+            std.log.scoped(.level_play_range).warn("level play range tick failed: {t}", .{err});
+        };
+        // Child-quest nodes the client cannot complete itself (CheckEntityState,
+        // Kill, DoInteract, ...): its node subclasses only render progress and
+        // never call SubmitNode, so the tree stops on them. Drive the trees the
+        // player is standing in from the same 2 s gate.
+        level_play_nodes.tickInScene(.{
+            .assets = assets,
+            .scene = scene,
+            .qc = quest_comp,
+            .basic_comp = basic_comp,
+            .world_comp = world_comp,
+            .dungeon_comp = dungeon_comp,
+            .inventory_comp = inventory_comp,
+            .conn = conn,
+            .alloc = alloc,
+            .io = io,
+        }, world_comp.level_play_inside_now.items) catch |err| {
+            std.log.scoped(.level_play_nodes).warn("level play node tick failed: {t}", .{err});
+        };
+    }
     if (scene_comp.last_scene_info.instance_id == scene.instance_id) try quest_runner.promptStoryDungeon(ctx, dungeon_comp);
     quest_flow.detectFlowStart(
         assets,
@@ -121,12 +192,15 @@ pub fn onQuestTick(
         io,
         inventory_comp,
         world_comp,
+        map_comp,
     );
     side_ctx.side = true;
+    side_ctx.mail_comp = mail_comp;
+    side_ctx.phone_comp = phone_comp;
     side_ctx.dungeon_comp = dungeon_comp;
     side_ctx.sibling = quest_comp;
     side_ctx.side_quest_comp = side_quest;
-    quest_runner.tick(side_ctx) catch |err| {
+    if (!try quest_runner.tickDungeon(side_ctx, dungeon_comp)) quest_runner.tick(side_ctx) catch |err| {
         std.log.scoped(.quest).err("failed to tick side quest: {t}", .{err});
     };
     try quest_runner.promptSideDungeon(side_ctx, dungeon_comp);
@@ -171,6 +245,9 @@ pub fn onQuestResume(
     assets: *const Assets,
     alloc: mem.Alloc,
     io: std.Io,
+    mail_comp: *PlayerMailComponent,
+    phone_comp: *PlayerPhoneComponent,
+    map_comp: *PlayerMapComponent,
 ) !void {
     _ = event;
     var ctx = buildCtx(
@@ -186,7 +263,10 @@ pub fn onQuestResume(
         io,
         inventory_comp,
         world_comp,
+        map_comp,
     );
+    ctx.mail_comp = mail_comp;
+    ctx.phone_comp = phone_comp;
     ctx.sibling = &side_quest.quest;
     ctx.side_quest_comp = side_quest;
     if (scene_comp.last_scene_info.instance_id != scene.instance_id) return;
@@ -207,8 +287,11 @@ pub fn onQuestResume(
         io,
         inventory_comp,
         world_comp,
+        map_comp,
     );
     side_ctx.side = true;
+    side_ctx.mail_comp = mail_comp;
+    side_ctx.phone_comp = phone_comp;
     side_ctx.sibling = quest_comp;
     side_ctx.side_quest_comp = side_quest;
     quest_runner.resumeFlow(side_ctx) catch |err| {
@@ -231,7 +314,17 @@ pub fn onQuestEntityDead(
     assets: *const Assets,
     alloc: mem.Alloc,
     io: std.Io,
+    map_comp: *PlayerMapComponent,
 ) !void {
+    const dead_index = scene.net_id_map.get(event.data.net_id) orelse {
+        std.log.scoped(.quest).debug("ignored quest_entity_dead for entity {d} not in scene {d}", .{
+            event.data.net_id,
+            scene.instance_id,
+        });
+        return;
+    };
+    if (scene.entities.items(.config)[dead_index].entity_type != .monster) return;
+
     var ctx = buildCtx(
         scene,
         quest_comp,
@@ -245,6 +338,7 @@ pub fn onQuestEntityDead(
         io,
         inventory_comp,
         world_comp,
+        map_comp,
     );
     ctx.sibling = &side_quest.quest;
     ctx.side_quest_comp = side_quest;
@@ -263,6 +357,7 @@ pub fn onQuestEntityDead(
         io,
         inventory_comp,
         world_comp,
+        map_comp,
     );
     side_ctx.side = true;
     side_ctx.sibling = quest_comp;
@@ -270,6 +365,22 @@ pub fn onQuestEntityDead(
     quest_runner.onEntityDead(side_ctx, event.data.config_id, event.data.net_id) catch |err| {
         std.log.scoped(.quest).err("failed to handle side entity death: {t}", .{err});
     };
+
+    // Ambient world monsters carry their own reward/echo-capture drop and
+    // respawn timer; without this the kill only reached the quest bookkeeping.
+    // Non-ambient deaths (quest spawns, other players' entities) fall through
+    // inside onEntityDead's findSpawnedIndex miss.
+    world_spawn.onEntityDead(.{
+        .scene = scene,
+        .world_comp = world_comp,
+        .basic_comp = @constCast(basic_comp),
+        .inventory_comp = inventory_comp,
+        .conn = conn,
+        .fs = fs,
+        .assets = assets,
+        .alloc = alloc,
+        .io = io,
+    }, event.data.net_id);
 
     var scratch_state = std.heap.ArenaAllocator.init(alloc.gpa);
     defer scratch_state.deinit();
@@ -329,74 +440,86 @@ pub fn onQuestReward(
     if (event.data.reward_id == 0) return;
 
     const ledger_comp = if (event.data.side) &side_quest.quest else quest_comp;
-    if (event.data.quest_id != 0) {
-        if (ledger_comp.info.hasRewarded(event.data.quest_id)) return;
+    if (event.data.quest_id != 0 and ledger_comp.info.hasRewarded(event.data.quest_id)) return;
 
-        // Record the payout before granting it. A crash after the inventory
-        // write cannot pay the same quest twice on relog.
-        try ledger_comp.info.addRewarded(alloc.gpa, event.data.quest_id);
-        quest_runner.saveQuestInfo(fs, alloc, ledger_comp) catch |err| {
-            ledger_comp.info.removeRewarded(alloc.gpa, event.data.quest_id);
-            return err;
-        };
-    }
-
-    var out: quest_reward.Outcome = .{};
-    const granted = quest_reward.grant(
+    var stage = try quest_reward.initStaged(alloc.gpa, inventory_comp, basic_comp);
+    defer quest_reward.deinitStage(&stage, alloc.gpa);
+    const granted = try quest_reward.grantStaged(
         alloc,
         fs,
         assets,
         events,
-        inventory_comp,
-        basic_comp,
         role_comp,
         weapon_comp,
+        &stage,
         event.data.reward_id,
-        &out,
-    ) catch |err| {
-        if (!out.mutated and event.data.quest_id != 0) {
-            ledger_comp.info.removeRewarded(alloc.gpa, event.data.quest_id);
-            quest_runner.saveQuestInfo(fs, alloc, ledger_comp) catch |save_err| {
-                std.log.scoped(.quest).err(
-                    "failed to roll back reward ledger for quest {d}: {t}",
-                    .{ event.data.quest_id, save_err },
-                );
-            };
-        }
-        std.log.scoped(.quest).err(
-            "failed to grant reward {d} for quest {d}: {t}",
-            .{ event.data.reward_id, event.data.quest_id, err },
-        );
-        return err;
-    };
+    );
     if (!granted) {
         std.log.scoped(.quest).warn(
             "reward {d} for quest {d} resolves to no items",
             .{ event.data.reward_id, event.data.quest_id },
         );
+        return;
     }
 
-    try quest_reward.saveInventory(alloc, fs, inventory_comp);
-    if (out.basic_mutated) try quest_reward.saveBasic(alloc, fs, basic_comp);
-    try quest_reward.pushOutcome(&out, conn, alloc, io, basic_comp);
-
-    if (out.new_roles.items.len != 0) {
-        var role_list: std.ArrayList(pb.RoleInfo) = .empty;
-        for (out.new_roles.items) |role_id| {
-            const role_info = role_comp.role_map.getPtr(role_id) orelse continue;
-            try role_list.append(alloc.arena, try RoleStats.toClientRoleInfo(
-                alloc.gpa,
-                alloc.arena,
-                assets,
-                role_comp,
-                role_id,
-                role_info,
-                weapon_comp,
-                echo_comp,
-            ));
+    if (event.data.quest_id != 0) {
+        const uid = ledger_comp.player_id;
+        var new_rewarded: []i32 = &.{};
+        var ledger_allocated = false;
+        var ledger_committed = false;
+        defer if (ledger_allocated and !ledger_committed) alloc.gpa.free(new_rewarded);
+        if (!ledger_comp.info.hasRewarded(event.data.quest_id)) {
+            new_rewarded = try alloc.gpa.alloc(i32, ledger_comp.info.rewarded.len + 1);
+            ledger_allocated = true;
+            @memcpy(new_rewarded[0..ledger_comp.info.rewarded.len], ledger_comp.info.rewarded);
+            new_rewarded[ledger_comp.info.rewarded.len] = event.data.quest_id;
         }
-        if (role_list.items.len != 0) {
-            try conn.push(alloc.gpa, io, pb.PbGetRoleListNotify{ .RoleList = role_list });
+        var next_ledger = ledger_comp.info;
+        next_ledger.rewarded = new_rewarded;
+        const ledger_save: @import("common").FileSystem.Save = .{
+            .path = try std.fmt.allocPrint(alloc.arena, "player/{d}/{s}", .{ uid, ledger_comp.data_path }),
+            .content = try @import("../../fs/file_util.zig").serializeZon(alloc.arena, next_ledger),
+        };
+        try quest_reward.commitStage(
+            alloc,
+            fs,
+            assets,
+            events,
+            inventory_comp,
+            basic_comp,
+            role_comp,
+            weapon_comp,
+            &stage,
+            &.{ledger_save},
+        );
+        if (ledger_allocated) {
+            if (ledger_comp.info.rewarded.len != 0) alloc.gpa.free(ledger_comp.info.rewarded);
+            ledger_comp.info.rewarded = new_rewarded;
+            ledger_committed = true;
         }
+    } else {
+        try quest_reward.commitStage(
+            alloc,
+            fs,
+            assets,
+            events,
+            inventory_comp,
+            basic_comp,
+            role_comp,
+            weapon_comp,
+            &stage,
+            &.{},
+        );
     }
+    try quest_reward.pushOutcome(&stage.out, conn, alloc, io, basic_comp);
+    quest_reward.pushNewRoles(
+        alloc,
+        conn,
+        io,
+        assets,
+        role_comp,
+        weapon_comp,
+        echo_comp,
+        stage.out.new_roles.items,
+    );
 }

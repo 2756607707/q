@@ -19,8 +19,16 @@ const PlayerEchoComponent = @import("../component/player/PlayerEchoComponent.zig
 const PlayerRoleComponent = @import("../component/player/PlayerRoleComponent.zig");
 const PlayerWeaponComponent = @import("../component/player/PlayerWeaponComponent.zig");
 const PlayerDungeonComponent = @import("../component/player/PlayerDungeonComponent.zig");
+const DungeonInfo = @import("../../fs/DungeonInfo.zig");
+const moon_team = @import("moon_team.zig");
+const moon_building = @import("moon_building.zig");
+const PlayerWorldComponent = @import("../component/player/PlayerWorldComponent.zig");
+const BuildingInfo = @import("../../fs/BuildingInfo.zig");
+const MoonTeamInfo = @import("../../fs/MoonTeamInfo.zig");
+const activity_mid_m2_logic = @import("activity_mid_m2_logic.zig");
 
 const log = std.log.scoped(.simple_activity2);
+const log_capture = @import("../../log_capture.zig");
 
 pub const day_seconds: i64 = 24 * 60 * 60;
 
@@ -65,7 +73,7 @@ pub const group_double_used: i32 = 75;
 
 pub const PreSignResult = struct {
     code: pb.ErrorCode,
-    survey: ?pb.ActPb_UM_ = null,
+    survey: ?pb.PreheatSignSurveyInfo = null,
 };
 
 pub const SupportTaskClaimResult = struct {
@@ -97,7 +105,7 @@ pub const TeamParkourClaimResult = struct {
 pub const KujiDrawResult = struct {
     code: pb.ErrorCode,
     next_quest_id: i32 = 0,
-    awards: std.ArrayList(pb.ActPb_VOd) = .empty,
+    awards: std.ArrayList(pb.KujiAwardGroupPb) = .empty,
 };
 
 pub fn loadInfo(fs: *FileSystem, allocator: std.mem.Allocator, player_id: i32) ActivityProgressInfo {
@@ -206,6 +214,9 @@ pub const Ctx = struct {
     quest_comp: *const PlayerQuestComponent,
     side_quest_comp: *const PlayerSideQuestComponent,
     dungeon_comp: ?*const PlayerDungeonComponent = null,
+    // Live world save (level-play claims / consumed entities). Only the
+    // LevelPlayComplete family reads it; leaving it null fails those closed.
+    world_comp: ?*PlayerWorldComponent = null,
 
     pub fn reward(self: Ctx) activity_reward.Components {
         return .{
@@ -224,7 +235,7 @@ pub const Ctx = struct {
     }
 
     pub fn conditionCtx(self: Ctx) condition_eval.Ctx {
-        return buildConditionCtxWithDungeon(
+        var cond = buildConditionCtxWithDungeon(
             self.assets,
             self.basic_comp,
             self.inventory_comp,
@@ -233,6 +244,58 @@ pub const Ctx = struct {
             self.echo_comp,
             self.dungeon_comp,
         );
+        // MoonChasing evaluators need the trained-team store and the
+        // finished-entrust ledger; load both from disk content (no files are
+        // created when the player has none). Other builders leave these null
+        // and their conditions fail closed.
+        const team_ptr: ?*const MoonTeamInfo = if (moon_team.readInfo(self.alloc.arena, self.fs, self.player_id)) |team|
+            blk: {
+                const slot = self.alloc.arena.create(MoonTeamInfo) catch break :blk null;
+                slot.* = team;
+                break :blk slot;
+            }
+        else
+            null;
+        cond.moon_team_info = team_ptr;
+        // LevelPlayComplete (TrackMoon targets 312-316 among others) needs the
+        // world save's level-play claims; a per-request copy loaded from disk
+        // (claims are saved the instant they are marked, so disk is fresh).
+        // Allocate from the request arena, not gpa: the component owns heap
+        // arrays and is never deinit'd here, so gpa would leak per request.
+        const world_ptr: ?*PlayerWorldComponent = blk: {
+            const comp = PlayerWorldComponent.init(self.alloc.arena, self.fs, self.player_id) catch break :blk null;
+            const slot = self.alloc.arena.create(PlayerWorldComponent) catch break :blk null;
+            slot.* = comp;
+            break :blk slot;
+        };
+        cond.world_comp = if (world_ptr) |w| @constCast(w) else null;
+        // CheckMoonBuilding(Up) members read ctx.building_info; without it
+        // those groups fail closed. moon_building.readInfo gives the same
+        // BuildingInfo the building handlers already use.
+        cond.building_info = if (moon_building.readInfo(self.alloc.arena, self.fs, self.player_id)) |bld|
+            blk: {
+                const slot = self.alloc.arena.create(BuildingInfo) catch break :blk null;
+                slot.* = bld;
+                break :blk slot;
+            }
+        else
+            null;
+        cond.entrust_done = activity_mid_m2_logic.trackMoonEntrustDone(
+            self.assets,
+            loadInfo(self.fs, self.alloc.arena, self.player_id),
+            self.alloc.arena,
+            activity_mid_m2_logic.trackMoonCanonicalId(self.assets),
+        );
+        // Several activity-type conditions read the ledger directly (e.g.
+        // AbyssLittleRoleLevel -> group 5123). Dangle it from the request
+        // arena so it lives exactly as long as the Ctx.
+        const act_info = loadInfo(self.fs, self.alloc.arena, self.player_id);
+        cond.activity_info = blk: {
+            const slot = self.alloc.arena.create(ActivityProgressInfo) catch break :blk null;
+            slot.* = act_info;
+            break :blk slot;
+        };
+        return cond;
     }
 
     pub fn playerId(self: Ctx) i32 {
@@ -890,7 +953,7 @@ fn buildAdventureChapters(
     for (assets.tables.adventure_task_chapter_v2.items) |chapter_row| {
         if (chapter_row.ActivityId != activity_id) continue;
         var chapter: pb.NewbieAdventureV2ChapterPb = .{
-            .id = chapter_row.Id,
+            .Id = chapter_row.Id,
             .RewardRoleId = getValue(info, activity_id, group_adv_chapter_role, chapter_row.Id) > 0,
             .RewardedRoleId = @as(i32, @intCast(@max(getValue(info, activity_id, group_adv_chapter_role, chapter_row.Id), 0))),
             .RewardDrop = isClaimed(info, activity_id, group_adv_chapter_drop, chapter_row.Id),
@@ -950,20 +1013,17 @@ pub fn claimActivityLinkage(ctx: Ctx, activity_id: i32, tab_id: i32) !pb.ErrorCo
     var info = loadInfo(ctx.fs, ctx.alloc.arena, ctx.player_id);
     if (isClaimed(info, activity_id, group_linkage_claim, tab_id)) return .ActivityLinkageRewardStatusErr;
     info = try activity_progress.set(ctx.alloc.arena, info, activity_id, group_linkage_claim, tab_id, 1);
-    if (!saveInfo(ctx.fs, ctx.alloc.arena, ctx.player_id, info)) return .InternalError;
-
     var items: std.ArrayList(activity_reward.ItemGrant) = .empty;
     var it = row.Reward.map.iterator();
     while (it.next()) |entry| {
         if (entry.key_ptr.* <= 0 or entry.value_ptr.* <= 0) continue;
         try items.append(ctx.alloc.arena, .{ .id = entry.key_ptr.*, .count = entry.value_ptr.* });
     }
-    if (items.items.len != 0) {
-        _ = activity_reward.grantItems(ctx.reward(), items.items) catch |err| {
-            log.err("failed to grant linkage tab {d} reward: {t}", .{ tab_id, err });
-            return .InternalError;
-        };
-    }
+    const save = activity_progress.prepareSave(ctx.alloc.arena, ctx.player_id, info) catch return .InternalError;
+    _ = activity_reward.grantItemsWithSaves(ctx.reward(), items.items, &.{save}) catch |err| {
+        log.err("failed to grant linkage tab {d} reward: {t}", .{ tab_id, err });
+        return .InternalError;
+    };
     return .Success;
 }
 
@@ -983,8 +1043,8 @@ pub fn claimSkinReward(ctx: Ctx, activity_id: i32, config_id: i32) !pb.ErrorCode
     info = try activity_progress.set(ctx.alloc.arena, info, activity_id, group_skin_claim, config_id, 1);
     if (!saveInfo(ctx.fs, ctx.alloc.arena, ctx.player_id, info)) return .InternalError;
 
-    const notify: pb.SkinRewardStateNotify = .{
-        .Info = .{ .F1 = config_id, .F2 = @intFromEnum(pb.SkinRewardActivityRewardState.TaskRewarded) },
+    const notify: pb.SkinRewardInfoUpdateNotify = .{
+        .RewardInfo = .{ .ConfigId = config_id, .State = pb.SkinRewardActivityRewardState.TaskRewarded },
     };
     ctx.conn.push(ctx.alloc.gpa, ctx.io, notify) catch |err| {
         log.warn("failed to push skin reward state notify: {t}", .{err});
@@ -1007,10 +1067,10 @@ pub fn queryPreheatSign(ctx: Ctx, node_id: i32) !PreSignResult {
     }
     const info = loadInfo(ctx.fs, ctx.alloc.arena, ctx.player_id);
     const choice = getValue(info, row.ActivityId, group_preheat_choice, node_id);
-    const survey: pb.ActPb_UM_ = .{
-        .F1 = if (choice == 1) 1 else 0,
-        .F2 = if (choice == 2) 1 else 0,
-        .F3 = choice != 0,
+    const survey: pb.PreheatSignSurveyInfo = .{
+        .SupportNum = if (choice == 1) 1 else 0,
+        .OpposeNum = if (choice == 2) 1 else 0,
+        .AnswerStatus = choice != 0,
     };
     return .{ .code = .Success, .survey = survey };
 }
@@ -1034,17 +1094,17 @@ pub fn claimPreheatSign(ctx: Ctx, node_id: i32, choice: bool) !PreSignResult {
     const choice_value: i64 = if (choice) 2 else 1;
     info = try activity_progress.set(ctx.alloc.arena, info, row.ActivityId, group_preheat_choice, node_id, choice_value);
     info = try activity_progress.set(ctx.alloc.arena, info, row.ActivityId, group_preheat_claimed, node_id, 1);
-    if (!saveInfo(ctx.fs, ctx.alloc.arena, ctx.player_id, info)) {
+    const save = activity_progress.prepareSave(ctx.alloc.arena, ctx.player_id, info) catch {
         return .{ .code = .InternalError, .survey = null };
-    }
-    _ = activity_reward.grantDrop(ctx.reward(), row.DropId) catch |err| {
+    };
+    _ = activity_reward.grantDropWithSaves(ctx.reward(), row.DropId, &.{save}) catch |err| {
         log.err("failed to grant preheat sign reward {d}: {t}", .{ row.DropId, err });
         return .{ .code = .InternalError, .survey = null };
     };
-    const survey: pb.ActPb_UM_ = .{
-        .F1 = if (choice_value == 1) 1 else 0,
-        .F2 = if (choice_value == 2) 1 else 0,
-        .F3 = true,
+    const survey: pb.PreheatSignSurveyInfo = .{
+        .SupportNum = if (choice_value == 1) 1 else 0,
+        .OpposeNum = if (choice_value == 2) 1 else 0,
+        .AnswerStatus = true,
     };
     return .{ .code = .Success, .survey = survey };
 }
@@ -1082,17 +1142,18 @@ pub fn claimFeiXue(ctx: Ctx, activity_id: i32, task_ids: []const i32) !pb.ErrorC
     for (rows.items) |row| {
         info = try activity_progress.set(ctx.alloc.arena, info, activity_id, group_feixue_claimed, row.Id, 1);
     }
-    if (!saveInfo(ctx.fs, ctx.alloc.arena, ctx.player_id, info)) return .InternalError;
-    var infos: std.ArrayList(pb.ActPb_I8g) = .empty;
+    var drop_ids: std.ArrayList(i32) = .empty;
+    var infos: std.ArrayList(pb.FeiXuePreheatInfo) = .empty;
     for (rows.items) |row| {
-        if (row.DropId > 0) {
-            _ = activity_reward.grantDrop(ctx.reward(), row.DropId) catch |err| {
-                log.err("failed to grant feixue reward {d}: {t}", .{ row.DropId, err });
-            };
-        }
-        try infos.append(ctx.alloc.arena, .{ .F1 = row.Id, .F2 = 3, .F3 = 0 });
+        if (row.DropId > 0) try drop_ids.append(ctx.alloc.arena, row.DropId);
+        try infos.append(ctx.alloc.arena, .{ .Id = row.Id, .State = 3, .QuestUnlockTime = 0 });
     }
-    ctx.conn.push(ctx.alloc.gpa, ctx.io, pb.FeiXueUpdateNotify{ .Infos = infos }) catch |err| {
+    const save = activity_progress.prepareSave(ctx.alloc.arena, ctx.player_id, info) catch return .InternalError;
+    _ = activity_reward.grantDropsWithSaves(ctx.reward(), drop_ids.items, &.{save}) catch |err| {
+        log.err("failed to grant feixue rewards: {t}", .{err});
+        return .InternalError;
+    };
+    ctx.conn.push(ctx.alloc.gpa, ctx.io, pb.FeiXuePreheatInfoUpdateNotify{ .FeiXuePreheatInfos = infos }) catch |err| {
         log.warn("failed to push feixue update notify: {t}", .{err});
     };
     return .Success;
@@ -1136,13 +1197,11 @@ pub fn claimNewbieAdventureChapter(
     if (isClaimed(info, activity_id, group_adv_chapter_drop, chapter_id)) return .RequestParamError;
     if (!unlockNewbieAdventureChapter(ctx, activity_id, chapter_id)) return .RequestParamError;
     info = try activity_progress.set(ctx.alloc.arena, info, activity_id, group_adv_chapter_drop, chapter_id, 1);
-    if (!saveInfo(ctx.fs, ctx.alloc.arena, ctx.player_id, info)) return .InternalError;
-    if (row.DropId > 0) {
-        _ = activity_reward.grantDrop(ctx.reward(), row.DropId) catch |err| {
-            log.err("failed to grant adventure chapter {d} reward: {t}", .{ chapter_id, err });
-            return .InternalError;
-        };
-    }
+    const claim_save = try activity_progress.prepareSave(ctx.alloc.arena, ctx.player_id, info);
+    _ = activity_reward.grantDropWithSaves(ctx.reward(), row.DropId, &.{claim_save}) catch |err| {
+        log_capture.err(.simple_activity2, "failed to commit adventure chapter {d} reward: {t}", .{ chapter_id, err });
+        return .InternalError;
+    };
     return .Success;
 }
 
@@ -1172,9 +1231,9 @@ pub fn selectNewbieAdventureRole(
     if (isClaimed(info, activity_id, group_adv_chapter_role, target_chapter_id)) return .RequestParamError;
     if (!unlockNewbieAdventureChapter(ctx, activity_id, target_chapter_id)) return .RequestParamError;
     info = try activity_progress.set(ctx.alloc.arena, info, activity_id, group_adv_chapter_role, target_chapter_id, role_id);
-    if (!saveInfo(ctx.fs, ctx.alloc.arena, ctx.player_id, info)) return .InternalError;
-    _ = activity_reward.grantItems(ctx.reward(), &.{.{ .id = role_id, .count = 1 }}) catch |err| {
-        log.err("failed to grant adventure role {d}: {t}", .{ role_id, err });
+    const claim_save = try activity_progress.prepareSave(ctx.alloc.arena, ctx.player_id, info);
+    _ = activity_reward.grantItemsWithSaves(ctx.reward(), &.{.{ .id = role_id, .count = 1 }}, &.{claim_save}) catch |err| {
+        log_capture.err(.simple_activity2, "failed to commit adventure role {d}: {t}", .{ role_id, err });
         return .InternalError;
     };
     return .Success;
@@ -1201,14 +1260,13 @@ pub fn claimNewbieAdventureTasks(
     for (rows.items) |row| {
         info = try activity_progress.set(ctx.alloc.arena, info, activity_id, group_adv_task_claimed, row.Id, 1);
     }
-    if (!saveInfo(ctx.fs, ctx.alloc.arena, ctx.player_id, info)) return .InternalError;
-    for (rows.items) |row| {
-        if (row.DropId > 0) {
-            _ = activity_reward.grantDrop(ctx.reward(), row.DropId) catch |err| {
-                log.err("failed to grant adventure task {d} reward: {t}", .{ row.Id, err });
-            };
-        }
-    }
+    const claim_save = try activity_progress.prepareSave(ctx.alloc.arena, ctx.player_id, info);
+    var drops: std.ArrayList(i32) = .empty;
+    for (rows.items) |row| try drops.append(ctx.alloc.arena, row.DropId);
+    _ = activity_reward.grantDropsWithSaves(ctx.reward(), drops.items, &.{claim_save}) catch |err| {
+        log_capture.err(.simple_activity2, "failed to commit adventure task rewards: {t}", .{err});
+        return .InternalError;
+    };
     return .Success;
 }
 
@@ -1255,14 +1313,14 @@ pub fn claimNewbieCarnivalTask(ctx: Ctx, activity_id: i32, task_id: i32) !pb.Err
     }
     if (!role_ok) return .NewbieCarnivalTaskRunning;
     info = try activity_progress.set(ctx.alloc.arena, info, activity_id, group_carnival_task, task_id, 1);
-    if (!saveInfo(ctx.fs, ctx.alloc.arena, ctx.player_id, info)) return .InternalError;
+    const save = activity_progress.prepareSave(ctx.alloc.arena, ctx.player_id, info) catch return .InternalError;
     if (is_role_task and chosen > 0) {
-        _ = activity_reward.grantItems(ctx.reward(), &.{.{ .id = chosen, .count = 1 }}) catch |err| {
+        _ = activity_reward.grantItemsWithSaves(ctx.reward(), &.{.{ .id = chosen, .count = 1 }}, &.{save}) catch |err| {
             log.err("failed to grant carnival role {d}: {t}", .{ chosen, err });
             return .InternalError;
         };
-    } else if (row.TaskReward > 0) {
-        _ = activity_reward.grantDrop(ctx.reward(), row.TaskReward) catch |err| {
+    } else {
+        _ = activity_reward.grantDropWithSaves(ctx.reward(), if (row.TaskReward > 0) row.TaskReward else 0, &.{save}) catch |err| {
             log.err("failed to grant carnival task {d} reward {d}: {t}", .{ task_id, row.TaskReward, err });
             return .InternalError;
         };
@@ -1349,16 +1407,17 @@ pub fn claimNewPlayerSupportTasks(
             }
         }
     }
-    if (!saveInfo(ctx.fs, ctx.alloc.arena, ctx.player_id, info)) {
-        return .{ .code = .InternalError, .trial_role_ids = out };
-    }
+    var drop_ids: std.ArrayList(i32) = .empty;
     for (rows.items) |row| {
-        if (row.NormalDropId > 0) {
-            _ = activity_reward.grantDrop(ctx.reward(), row.NormalDropId) catch |err| {
-                log.err("failed to grant support task {d} reward: {t}", .{ row.Id, err });
-            };
-        }
+        if (row.NormalDropId > 0) try drop_ids.append(ctx.alloc.arena, row.NormalDropId);
     }
+    const save = activity_progress.prepareSave(ctx.alloc.arena, ctx.player_id, info) catch {
+        return .{ .code = .InternalError, .trial_role_ids = out };
+    };
+    _ = activity_reward.grantDropsWithSaves(ctx.reward(), drop_ids.items, &.{save}) catch |err| {
+        log.err("failed to grant support task rewards: {t}", .{err});
+        return .{ .code = .InternalError, .trial_role_ids = out };
+    };
     return .{ .code = .Success, .trial_role_ids = out };
 }
 
@@ -1517,13 +1576,11 @@ pub fn claimCoopRoleReward(ctx: Ctx, level_id: i32) !pb.ErrorCode {
     const max_level = maxCoopLevelForRole(ctx.assets, row.ActivityId, row.CoopRoleId);
     if (max_level < row.CoopLevel) return .CoopRoleNoUnLock;
     info = try activity_progress.set(ctx.alloc.arena, info, row.ActivityId, group_coop_claimed_level, level_id, 1);
-    if (!saveInfo(ctx.fs, ctx.alloc.arena, ctx.player_id, info)) return .InternalError;
-    if (row.Reward > 0) {
-        _ = activity_reward.grantDrop(ctx.reward(), row.Reward) catch |err| {
-            log.err("failed to grant coop role level {d} reward: {t}", .{ level_id, err });
-            return .InternalError;
-        };
-    }
+    const save = activity_progress.prepareSave(ctx.alloc.arena, ctx.player_id, info) catch return .InternalError;
+    _ = activity_reward.grantDropWithSaves(ctx.reward(), if (row.Reward > 0) row.Reward else 0, &.{save}) catch |err| {
+        log.err("failed to grant coop role level {d} reward: {t}", .{ level_id, err });
+        return .InternalError;
+    };
     return .Success;
 }
 
@@ -1555,14 +1612,15 @@ pub fn claimCoopSpReward(ctx: Ctx, reward_ids: []const i32) !pb.ErrorCode {
     for (rows.items) |row| {
         info = try activity_progress.set(ctx.alloc.arena, info, activity_id, group_coop_sp_claimed, row.Id, 1);
     }
-    if (!saveInfo(ctx.fs, ctx.alloc.arena, ctx.player_id, info)) return .InternalError;
+    var drop_ids: std.ArrayList(i32) = .empty;
     for (rows.items) |row| {
-        if (row.Reward > 0) {
-            _ = activity_reward.grantDrop(ctx.reward(), row.Reward) catch |err| {
-                log.err("failed to grant coop sp reward {d}: {t}", .{ row.Id, err });
-            };
-        }
+        if (row.Reward > 0) try drop_ids.append(ctx.alloc.arena, row.Reward);
     }
+    const save = activity_progress.prepareSave(ctx.alloc.arena, ctx.player_id, info) catch return .InternalError;
+    _ = activity_reward.grantDropsWithSaves(ctx.reward(), drop_ids.items, &.{save}) catch |err| {
+        log.err("failed to grant coop sp rewards: {t}", .{err});
+        return .InternalError;
+    };
     return .Success;
 }
 
@@ -1573,13 +1631,11 @@ pub fn claimGatherReward(ctx: Ctx, activity_id: i32, id: i32) !pb.ErrorCode {
     var info = loadInfo(ctx.fs, ctx.alloc.arena, ctx.player_id);
     if (isClaimed(info, use_activity_id, group_gather_claimed, id)) return .ErrGatherActivityData;
     info = try activity_progress.set(ctx.alloc.arena, info, use_activity_id, group_gather_claimed, id, 1);
-    if (!saveInfo(ctx.fs, ctx.alloc.arena, ctx.player_id, info)) return .InternalError;
-    if (row.Reward > 0) {
-        _ = activity_reward.grantDrop(ctx.reward(), row.Reward) catch |err| {
-            log.err("failed to grant gather reward {d}: {t}", .{ id, err });
-            return .InternalError;
-        };
-    }
+    const save = activity_progress.prepareSave(ctx.alloc.arena, ctx.player_id, info) catch return .InternalError;
+    _ = activity_reward.grantDropWithSaves(ctx.reward(), if (row.Reward > 0) row.Reward else 0, &.{save}) catch |err| {
+        log.err("failed to grant gather reward {d}: {t}", .{ id, err });
+        return .InternalError;
+    };
     return .Success;
 }
 
@@ -1612,15 +1668,13 @@ pub fn claimParkourReward(
     }
     var next = info;
     next = try activity_progress.set(ctx.alloc.arena, next, use_activity_id, group_parkour_claimed, challenge_id * 100 + @as(i32, @intCast(idx)), 1);
-    if (!saveInfo(ctx.fs, ctx.alloc.arena, ctx.player_id, next)) {
+    const save = activity_progress.prepareSave(ctx.alloc.arena, ctx.player_id, next) catch {
         return .{ .code = .InternalError, .reward_map = map };
-    }
-    if (reward.Item2 > 0) {
-        _ = activity_reward.grantDrop(ctx.reward(), reward.Item2) catch |err| {
-            log.err("failed to grant parkour reward {d}: {t}", .{ reward.Item2, err });
-            return .{ .code = .InternalError, .reward_map = map };
-        };
-    }
+    };
+    _ = activity_reward.grantDropWithSaves(ctx.reward(), if (reward.Item2 > 0) reward.Item2 else 0, &.{save}) catch |err| {
+        log.err("failed to grant parkour reward {d}: {t}", .{ reward.Item2, err });
+        return .{ .code = .InternalError, .reward_map = map };
+    };
     return .{ .code = .Success, .reward_map = map };
 }
 
@@ -1672,23 +1726,21 @@ pub fn completeLifePointChallenge(ctx: Ctx) !pb.ErrorCode {
     if (isClaimed(info, row.ActivityId, group_life_claimed, challenge_id)) return .Success;
     info = try activity_progress.set(ctx.alloc.arena, info, row.ActivityId, group_life_claimed, challenge_id, 1);
     info = try activity_progress.set(ctx.alloc.arena, info, 0, group_life_current, 0, 0);
-    if (!saveInfo(ctx.fs, ctx.alloc.arena, ctx.player_id, info)) return .InternalError;
-    if (row.RewardId > 0) {
-        _ = activity_reward.grantDrop(ctx.reward(), row.RewardId) catch |err| {
-            log.err("failed to grant lifepoint reward {d}: {t}", .{ row.RewardId, err });
-            return .InternalError;
-        };
-    }
-    var list: std.ArrayList(pb.ActPb_uAu) = .empty;
+    const save = activity_progress.prepareSave(ctx.alloc.arena, ctx.player_id, info) catch return .InternalError;
+    _ = activity_reward.grantDropWithSaves(ctx.reward(), if (row.RewardId > 0) row.RewardId else 0, &.{save}) catch |err| {
+        log.err("failed to grant lifepoint reward {d}: {t}", .{ row.RewardId, err });
+        return .InternalError;
+    };
+    var list: std.ArrayList(pb.LifePointChallengeData) = .empty;
     try list.append(ctx.alloc.arena, .{
-        .F1 = row.Id,
-        .F2 = true,
-        .F3 = 0,
-        .F4 = row.RewardId,
-        .F5 = row.EntityConfigId,
-        .F6 = true,
+        .ChallengeId = row.Id,
+        .CanGetReward = true,
+        .OpenTime = 0,
+        .RewardId = row.RewardId,
+        .EntityConfigId = row.EntityConfigId,
+        .IsPreChallengeState = true,
     });
-    ctx.conn.push(ctx.alloc.gpa, ctx.io, pb.LifePointUpdateNotify{ .Challenges = list }) catch |err| {
+    ctx.conn.push(ctx.alloc.gpa, ctx.io, pb.LifePointChallengeUpdateNotify{ .Challenges = list }) catch |err| {
         log.warn("failed to push lifepoint update notify: {t}", .{err});
     };
     return .Success;
@@ -1705,24 +1757,32 @@ pub fn claimFunPlayReward(ctx: Ctx, challenge_id: i32) !pb.ErrorCode {
     var info = loadInfo(ctx.fs, ctx.alloc.arena, ctx.player_id);
     const status = getValue(info, row.ActivityId, group_funplay_status, challenge_id);
     if (status >= 2) return .FunPlayHadRewarded;
+    // Completion gate: each FunPlay challenge is a dungeon instance (row.InstId,
+    // 9600..9620). Without a recorded clear the claim would pay for a challenge
+    // the player never ran. dungeon_comp is optional on Ctx, so when it is
+    // absent (a caller that cannot see clears) fall through and let the status
+    // bit alone guard it rather than blocking a legitimate claim.
+    if (row.InstId > 0) {
+        if (ctx.dungeon_comp) |comp| {
+            if (DungeonInfo.getCount(comp.info.finish_counts, row.InstId) <= 0) return .FunPlayHadRewarded;
+        }
+    }
     info = try activity_progress.set(ctx.alloc.arena, info, row.ActivityId, group_funplay_status, challenge_id, 2);
     const finish_ms: i64 = now * 1000;
     info = try activity_progress.set(ctx.alloc.arena, info, row.ActivityId, group_funplay_finish, challenge_id, finish_ms);
-    if (!saveInfo(ctx.fs, ctx.alloc.arena, ctx.player_id, info)) return .InternalError;
-    if (row.RewardId > 0) {
-        _ = activity_reward.grantDrop(ctx.reward(), row.RewardId) catch |err| {
-            log.err("failed to grant funplay reward {d}: {t}", .{ row.RewardId, err });
-            return .InternalError;
-        };
-    }
-    var list: std.ArrayList(pb.ActPb_rWc) = .empty;
+    const save = activity_progress.prepareSave(ctx.alloc.arena, ctx.player_id, info) catch return .InternalError;
+    _ = activity_reward.grantDropWithSaves(ctx.reward(), if (row.RewardId > 0) row.RewardId else 0, &.{save}) catch |err| {
+        log.err("failed to grant funplay reward {d}: {t}", .{ row.RewardId, err });
+        return .InternalError;
+    };
+    var list: std.ArrayList(pb.FunPlayChallengeInfo) = .empty;
     try list.append(ctx.alloc.arena, .{
-        .F1 = challenge_id,
-        .F2 = unlock_seconds * 1000,
-        .F3 = @intFromEnum(pb.FunPlayChallengeRewardStatus.FunPlayRewarded),
-        .F5 = finish_ms,
+        .ChallengeId = challenge_id,
+        .UnlockTime = unlock_seconds * 1000,
+        .RewardStatus = pb.FunPlayChallengeRewardStatus.FunPlayRewarded,
+        .FinishTime = finish_ms,
     });
-    ctx.conn.push(ctx.alloc.gpa, ctx.io, pb.FunPlayUpdateNotify{ .Challenges = list }) catch |err| {
+    ctx.conn.push(ctx.alloc.gpa, ctx.io, pb.FunPlayChallengeInfoUpdateNotify{ .FunPlayChallengeInfos = list }) catch |err| {
         log.warn("failed to push funplay update notify: {t}", .{err});
     };
     return .Success;
@@ -1744,15 +1804,13 @@ pub fn claimTeamParkourReward(
         return .{ .code = .TeamParkOurTaskTaken, .task = null };
     }
     info = try activity_progress.set(ctx.alloc.arena, info, row.ActivityId, group_team_claimed, reward_id, 1);
-    if (!saveInfo(ctx.fs, ctx.alloc.arena, ctx.player_id, info)) {
+    const save = activity_progress.prepareSave(ctx.alloc.arena, ctx.player_id, info) catch {
         return .{ .code = .InternalError, .task = null };
-    }
-    if (row.Reward > 0) {
-        _ = activity_reward.grantDrop(ctx.reward(), row.Reward) catch |err| {
-            log.err("failed to grant team parkour reward {d}: {t}", .{ reward_id, err });
-            return .{ .code = .InternalError, .task = null };
-        };
-    }
+    };
+    _ = activity_reward.grantDropWithSaves(ctx.reward(), if (row.Reward > 0) row.Reward else 0, &.{save}) catch |err| {
+        log.err("failed to grant team parkour reward {d}: {t}", .{ reward_id, err });
+        return .{ .code = .InternalError, .task = null };
+    };
     const target = @max(teamParkourTaskTarget(reward_id), 1);
     return .{
         .code = .Success,
@@ -1769,7 +1827,7 @@ pub fn drawKuji(
     ctx: Ctx,
     activity_id: i32,
 ) !KujiDrawResult {
-    var awards: std.ArrayList(pb.ActPb_VOd) = .empty;
+    var awards: std.ArrayList(pb.KujiAwardGroupPb) = .empty;
     const cfg = ctx.assets.tables.kuji_activity.getDataById(activity_id) orelse {
         return .{ .code = .WuWuKujiActivityConfigNotFound, .next_quest_id = 0, .awards = awards };
     };
@@ -1808,37 +1866,69 @@ pub fn drawKuji(
     }
     const row = picked orelse return .{ .code = .WuWuKujiNoAvailableGroup, .next_quest_id = 0, .awards = awards };
 
-    const consumed = InventoryInfo.consumeNormalItem(&ctx.inventory_comp.info, ctx.alloc.gpa, cfg.CostItemId, cfg.CostItemCount) catch false;
+    const quest_reward = @import("quest_reward.zig");
+    var stage = try quest_reward.initStaged(ctx.alloc.gpa, ctx.inventory_comp, ctx.basic_comp);
+    defer quest_reward.deinitStage(&stage, ctx.alloc.gpa);
+    const consumed = InventoryInfo.consumeNormalItem(&stage.inv.info, ctx.alloc.gpa, cfg.CostItemId, cfg.CostItemCount) catch false;
     if (!consumed) {
         return .{ .code = .WuWuKujiNoAvailableGroup, .next_quest_id = 0, .awards = awards };
     }
-    try activity_reward.saveInventoryPublic(ctx.alloc, ctx.fs, ctx.inventory_comp);
-    var updates: std.ArrayList(pb.NormalItem) = .empty;
-    try updates.append(ctx.alloc.arena, .{
+    stage.out.mutated = true;
+    try stage.out.updates.append(ctx.alloc.arena, .{
         .Id = cfg.CostItemId,
-        .Count = ctx.inventory_comp.info.normalItemCount(cfg.CostItemId),
+        .Count = stage.inv.info.normalItemCount(cfg.CostItemId),
         .ExpireTime = 0,
     });
-    ctx.conn.push(ctx.alloc.gpa, ctx.io, pb.NormalItemUpdateNotify{ .NormalItemList = updates }) catch |err| {
-        log.warn("failed to push kuji cost item update: {t}", .{err});
-    };
+    if (row.RewardId > 0) {
+        _ = try quest_reward.grantStaged(
+            ctx.alloc,
+            ctx.fs,
+            ctx.assets,
+            ctx.events,
+            ctx.role_comp,
+            ctx.weapon_comp,
+            &stage,
+            row.RewardId,
+        );
+    }
 
     const cur_before = @as(i32, @intCast(@max(getValue(info, activity_id, group_kuji_group, row.Id), 0)));
     info = try activity_progress.set(ctx.alloc.arena, info, activity_id, group_kuji_group, row.Id, cur_before + 1);
-    if (!saveInfo(ctx.fs, ctx.alloc.arena, ctx.player_id, info)) {
+    const save = activity_progress.prepareSave(ctx.alloc.arena, ctx.player_id, info) catch {
         return .{ .code = .InternalError, .next_quest_id = 0, .awards = awards };
-    }
-    if (row.RewardId > 0) {
-        _ = activity_reward.grantDrop(ctx.reward(), row.RewardId) catch |err| {
-            log.err("failed to grant kuji reward {d}: {t}", .{ row.RewardId, err });
-        };
-    }
-    var award: pb.ActPb_VOd = .{ .F1 = row.Id, .F2 = 1 };
+    };
+    quest_reward.commitStage(
+        ctx.alloc,
+        ctx.fs,
+        ctx.assets,
+        ctx.events,
+        ctx.inventory_comp,
+        ctx.basic_comp,
+        ctx.role_comp,
+        ctx.weapon_comp,
+        &stage,
+        &.{save},
+    ) catch |err| {
+        log.err("failed to commit kuji draw {d}: {t}", .{ row.Id, err });
+        return .{ .code = .InternalError, .next_quest_id = 0, .awards = awards };
+    };
+    try quest_reward.pushOutcome(&stage.out, ctx.conn, ctx.alloc, ctx.io, ctx.basic_comp);
+    quest_reward.pushNewRoles(
+        ctx.alloc,
+        ctx.conn,
+        ctx.io,
+        ctx.assets,
+        ctx.role_comp,
+        ctx.weapon_comp,
+        ctx.echo_comp,
+        stage.out.new_roles.items,
+    );
+    var award: pb.KujiAwardGroupPb = .{ .Id = row.Id, .GroupRank = 1 };
     if (row.RewardId > 0) {
         if (ctx.assets.tables.drop_package.getDataById(row.RewardId)) |pkg| {
             var it = pkg.DropPreview.map.iterator();
             while (it.next()) |entry| {
-                try award.F5.append(ctx.alloc.arena, .{ .key = entry.key_ptr.*, .value = entry.value_ptr.* });
+                try award.PreItemMap.append(ctx.alloc.arena, .{ .key = entry.key_ptr.*, .value = entry.value_ptr.* });
             }
         }
     }
@@ -1876,12 +1966,16 @@ pub fn claimGuQinReward(
     for (rows.items) |row| {
         info = try activity_progress.set(ctx.alloc.arena, info, activity_id, group_guqin_claimed, row.Id, 1);
     }
-    if (!saveInfo(ctx.fs, ctx.alloc.arena, ctx.player_id, info)) return .InternalError;
+    var drop_ids: std.ArrayList(i32) = .empty;
     for (rows.items) |row| {
-        _ = activity_reward.grantDrop(ctx.reward(), row.RewardId) catch |err| {
-            log.err("failed to grant guqin reward {d}: {t}", .{ row.RewardId, err });
-            return .QingXiaoDropNoFind;
-        };
+        if (row.RewardId > 0) try drop_ids.append(ctx.alloc.arena, row.RewardId);
+    }
+    const save = activity_progress.prepareSave(ctx.alloc.arena, ctx.player_id, info) catch return .InternalError;
+    _ = activity_reward.grantDropsWithSaves(ctx.reward(), drop_ids.items, &.{save}) catch |err| {
+        log.err("failed to grant guqin rewards: {t}", .{err});
+        return .QingXiaoDropNoFind;
+    };
+    for (rows.items) |row| {
         ctx.conn.push(ctx.alloc.gpa, ctx.io, pb.GuQinTaskNotify{
             .Task = .{
                 .Id = row.Id,

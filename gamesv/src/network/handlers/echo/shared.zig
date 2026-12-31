@@ -41,6 +41,21 @@ pub fn visionEquipGroupList(echo_comp: *PlayerEchoComponent, arena: std.mem.Allo
     return list;
 }
 
+/// The 4.0 form of the same list: RefreshVisionEquipGroupData (IncId #1,
+/// Name #2) is PhantomEquipGroupInfo with an identical two-field layout.
+pub fn phantomEquipGroupList(echo_comp: *PlayerEchoComponent, arena: std.mem.Allocator) !std.ArrayList(pb.PhantomEquipGroupInfo) {
+    var list: std.ArrayList(pb.PhantomEquipGroupInfo) = .empty;
+    try list.ensureTotalCapacity(arena, echo_comp.preset_info.groups.len);
+    for (echo_comp.preset_info.groups) |group| {
+        const row = try EchoInfo.presetToProto(group, arena);
+        list.appendAssumeCapacity(.{
+            .IncId = row.IncId,
+            .Name = row.Name,
+        });
+    }
+    return list;
+}
+
 pub fn equipInfoList(
     role_comp: *PlayerRoleComponent,
     echo_comp: *PlayerEchoComponent,
@@ -234,6 +249,7 @@ pub fn refreshRoleEntities(
         *Entity.AttributeComponent,
         *Entity.FightBuffComponent,
     }),
+    mechas: Scene.Query(&.{ Scene.Entity, *Scene.Entity.MechaComponent, *Scene.Entity.ConfigComponent, *Scene.Entity.PlayerIDComponent }),
     changed_roles: std.array_hash_map.Auto(i32, void),
     buff_timers: *BuffTimerScheduler,
     io: std.Io,
@@ -339,6 +355,7 @@ pub fn refreshRoleEntities(
             reset_roles.keys(),
             buff_timers,
             now_ms,
+            mechas,
             io,
         );
     }
@@ -450,8 +467,9 @@ fn syncVisionEntities(
 
     const same_ids = std.mem.eql(i64, concomitant_comp.vision_entity_id, final_ids.items);
     if (!same_ids) {
+        const next_ids = try final_ids.toOwnedSlice(alloc.gpa);
         if (concomitant_comp.vision_entity_id.len != 0) alloc.gpa.free(concomitant_comp.vision_entity_id);
-        concomitant_comp.vision_entity_id = try final_ids.toOwnedSlice(alloc.gpa);
+        concomitant_comp.vision_entity_id = next_ids;
     } else {
         final_ids.deinit(alloc.gpa);
     }
@@ -566,8 +584,10 @@ fn syncEchoAttributes(
     try RoleStats.refreshAttributeComponent(alloc.gpa, assets, role_comp, role_id, weapon_comp, echo_comp, attr_comp);
 
     var changed: std.ArrayList(pb.EAttributeType) = .empty;
-    inline for (comptime std.meta.fields(pb.EAttributeType), 0..) |field, index| {
-        if (index >= attr_comp.attributes.len) break;
+    inline for (comptime std.meta.fields(pb.EAttributeType)) |field| {
+        if (field.value < 0) continue;
+        const index: usize = @intCast(field.value);
+        if (index >= attr_comp.attributes.len) continue;
         const attr_type = @field(pb.EAttributeType, field.name);
         const old_attr = if (index < before.len) before[index] else Entity.AttributeComponent.Attribute{ .base = 0, .increment = 0, .current = 0 };
         const new_attr = attr_comp.attributes[index];

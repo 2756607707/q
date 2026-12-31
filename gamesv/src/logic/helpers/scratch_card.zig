@@ -214,6 +214,7 @@ pub fn tickConditions(
         break :blk ActivityProgressInfo{};
     };
 
+    var items: std.ArrayList(Reward.Item) = .empty;
     for (activity.TaskIdList) |task_id| {
         const task = assets.tables.scratch_card_times.getDataById(task_id) orelse continue;
         const status = conditionStatus(task, waveplate_spent);
@@ -233,24 +234,13 @@ pub fn tickConditions(
             var due = status.finished - granted;
             if (due > 16) due = 16;
             if (task.TaskReward > 0) {
+                var resolved: std.ArrayList(Reward.Item) = .empty;
+                try Reward.resolveRewardAtWorldLevel(assets, task.TaskReward, basic_comp.info.attributes.cur_world_level, &resolved, alloc.arena);
                 var i: i32 = 0;
                 while (i < due) : (i += 1) {
-                    Reward.grantReward(
-                        fs,
-                        conn,
-                        io,
-                        alloc,
-                        assets,
-                        inventory_comp,
-                        basic_comp,
-                        task.TaskReward,
-                    ) catch |err| {
-                        log.warn("failed to grant scratch task {d} reward {d}: {t}", .{
-                            task_id,
-                            task.TaskReward,
-                            err,
-                        });
-                    };
+                    for (resolved.items) |it| {
+                        if (it.id > 0 and it.count > 0) try items.append(alloc.arena, it);
+                    }
                 }
             }
             info = try activity_progress.set(
@@ -272,9 +262,19 @@ pub fn tickConditions(
     }
 
     if (result.changed) {
-        saveInfo(fs, alloc.arena, player_id, info) catch |err| {
-            log.err("failed to save activity progress for player {d}: {t}", .{ player_id, err });
-        };
+        if (items.items.len == 0) {
+            saveInfo(fs, alloc.arena, player_id, info) catch |err| {
+                log.err("failed to save activity progress for player {d}: {t}", .{ player_id, err });
+            };
+        } else {
+            const save = activity_progress.prepareSave(alloc.arena, player_id, info) catch |err| {
+                log.err("failed to prepare scratch card save for player {d}: {t}", .{ player_id, err });
+                return result;
+            };
+            Reward.grantItems(fs, conn, io, alloc, assets, inventory_comp, basic_comp, activity_id, items.items, save) catch |err| {
+                log.err("failed to commit scratch card task rewards for player {d}: {t}", .{ player_id, err });
+            };
+        }
     }
     return result;
 }

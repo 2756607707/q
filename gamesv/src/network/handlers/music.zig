@@ -19,21 +19,19 @@ fn appendUnlockedMusicIds(assets: *const Assets, arena: std.mem.Allocator) !std.
 fn appendAlbumTimeInfos(assets: *const Assets, arena: std.mem.Allocator) !std.ArrayList(pb.PhonographAlbumTimeInfo) {
     var albums: std.ArrayList(pb.PhonographAlbumTimeInfo) = .empty;
     for (assets.tables.phonograph_music.items) |music| {
-        for (music.Album) |album_id| {
-            var index: ?usize = null;
-            for (albums.items, 0..) |album, i| {
-                if (album.AlbumId == album_id) {
-                    index = i;
-                    break;
-                }
+        var index: ?usize = null;
+        for (albums.items, 0..) |album, i| {
+            if (album.AlbumId == music.AlbumId) {
+                index = i;
+                break;
             }
-
-            const album_index = index orelse blk: {
-                try albums.append(arena, .{ .AlbumId = album_id });
-                break :blk albums.items.len - 1;
-            };
-            try albums.items[album_index].MusicIds.append(arena, music.Id);
         }
+
+        const album_index = index orelse blk: {
+            try albums.append(arena, .{ .AlbumId = music.AlbumId });
+            break :blk albums.items.len - 1;
+        };
+        try albums.items[album_index].MusicIds.append(arena, music.Id);
     }
 
     for (assets.tables.phonograph_album.items) |album| {
@@ -87,16 +85,20 @@ pub fn onGetMusicInfoRequest(
     });
 }
 
-pub fn onFavoriteMusicMotorCycleUpdateRequest(
-    txn: *Transaction(pb.FavoriteMusicMotorCycleUpdateRequest),
+pub fn onPhantomMusicCollectUpdateRequest(
+    txn: *Transaction(pb.PhantomMusicCollectUpdateRequest),
     music_comp: *PlayerMusicComponent,
     assets: *const Assets,
     fs: *FileSystem,
     alloc: mem.Alloc,
 ) !void {
+    // 4.0 renamed FavoriteMusicMotorCycleUpdateRequest to
+    // PhantomMusicCollectUpdateRequest; FavoriteMusicList (#13) became
+    // CollectMusicIds at the same wire number.
     const music_ids = try appendUnlockedMusicIds(assets, alloc.arena);
     var favorites: std.ArrayList(i32) = .empty;
-    for (txn.message.FavoriteMusicList.items) |id| {
+    errdefer favorites.deinit(alloc.gpa);
+    for (txn.message.CollectMusicIds.items) |id| {
         if (!containsId(music_ids.items, id) or containsId(favorites.items, id)) continue;
         try favorites.append(alloc.gpa, id);
     }

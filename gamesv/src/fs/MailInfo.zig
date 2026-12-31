@@ -99,7 +99,7 @@ bind_is_bind: bool = false,
 bind_is_reward: bool = false,
 bind_close_time: i64 = 0,
 
-fn freeMail(gpa: Allocator, mail: Mail) void {
+pub fn freeMail(gpa: Allocator, mail: Mail) void {
     gpa.free(mail.id);
     gpa.free(mail.title);
     gpa.free(mail.content);
@@ -110,6 +110,14 @@ fn freeMail(gpa: Allocator, mail: Mail) void {
 pub fn find(info: *MailInfo, id: []const u8) ?*Mail {
     for (info.mails) |*mail| {
         if (std.mem.eql(u8, mail.id, id)) return mail;
+    }
+    return null;
+}
+
+pub fn findByConfigId(info: *const MailInfo, config_id: i32) ?*const Mail {
+    if (config_id <= 0) return null;
+    for (info.mails) |*mail| {
+        if (mail.config_id == config_id) return mail;
     }
     return null;
 }

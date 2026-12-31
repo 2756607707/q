@@ -1,0 +1,5 @@
+Id: i32,
+ActivityId: i32 = 0,
+LevelPlayId: i32 = 0,
+NeedScore: i32 = 0,
+Reward: i32 = 0,

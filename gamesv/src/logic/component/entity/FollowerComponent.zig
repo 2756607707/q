@@ -13,9 +13,12 @@ list: []Entry = &.{},
 
 pub fn toProto(comp: Component, alloc: mem.Alloc) !pb.FollowerComponentPb {
     var follower_list = std.ArrayList(pb.FollowerList).empty;
+    const FollowerType = @FieldType(pb.FollowerList, "Type");
+    const EnumType = if (@typeInfo(FollowerType) == .optional) @typeInfo(FollowerType).optional.child else FollowerType;
     for (comp.list) |item| {
+        const kind = std.enums.fromInt(EnumType, item.Type) orelse continue;
         try follower_list.append(alloc.arena, .{
-            .Type = @enumFromInt(item.Type),
+            .Type = kind,
             .EntityId = item.EntityId,
         });
     }

@@ -7,10 +7,23 @@ pub const Store = struct {
     qc: *PlayerQuestComponent,
     sibling: ?*PlayerQuestComponent = null,
     side: bool = false,
+    // LevelPlay / QuestNode tree id (LevelPlayNodeData 170000000, QuestNodeData
+    // 886000001, ...). Self-scoped variables are per-tree instincts in the
+    // client (BlackBoard vQt is one map per tree instance), and every tree
+    // authors its own "Value1"; without this id a write in one tree would be
+    // read back by another tree's CompareVar.
+    tree_id: i64 = 0,
 
     pub fn shared(self: Store) *PlayerQuestComponent {
         if (self.side) return self.sibling orelse self.qc;
         return self.qc;
+    }
+
+    // The ref_id slot a Self var belongs to: the owning tree when one is in
+    // context, else the plain quest-scope key (0) that the step machine has
+    // always used, so pre-existing player data keeps reading back unchanged.
+    pub fn selfScope(self: Store) i64 {
+        return self.tree_id;
     }
 };
 
@@ -35,7 +48,7 @@ pub fn asString(value: std.json.Value) ?[]const u8 {
 pub fn asInt(value: std.json.Value) ?i64 {
     return switch (value) {
         .integer => |number| number,
-        .float => |number| @intFromFloat(number),
+        .float => |number| if (std.math.isFinite(number) and number >= -9223372036854775808.0 and number < 9223372036854775808.0) @as(i64, @intFromFloat(number)) else null,
         .number_string => |text| std.fmt.parseInt(i64, text, 10) catch null,
         .string => |text| std.fmt.parseInt(i64, text, 10) catch null,
         else => null,
@@ -107,7 +120,7 @@ fn valueFromJson(raw: std.json.Value, wanted: ?[]const u8) VarValue {
         }
         return .{ .int = raw.integer };
     }
-    if (raw == .float) return .{ .int = @intFromFloat(raw.float) };
+    if (raw == .float) return .{ .int = if (std.math.isFinite(raw.float) and raw.float >= -9223372036854775808.0 and raw.float < 9223372036854775808.0) @as(i64, @intFromFloat(raw.float)) else 0 };
     if (raw == .string) return .{ .string = raw.string };
     if (raw == .number_string) return .{ .int = std.fmt.parseInt(i64, raw.number_string, 10) catch 0 };
     return .{ .int = 0 };
@@ -123,7 +136,9 @@ pub fn readVar(store: Store, var_json: std.json.Value) VarValue {
 
     if (std.mem.eql(u8, source, "Self")) {
         const name = stringField(var_json, "Name") orelse stringField(var_json, "Keyword") orelse return .{ .int = 0 };
-        if (store.qc.info.findVar(0, name, 0)) |entry| return valueFromEntry(entry);
+        // A tree context reads only its own slot (tree id); the bare quest
+        // scope (0) stays what the story step machine has always written there.
+        if (store.qc.info.findVar(0, name, store.selfScope())) |entry| return valueFromEntry(entry);
         return defaultForType(vtype);
     }
     if (std.mem.eql(u8, source, "Global")) {
@@ -135,10 +150,43 @@ pub fn readVar(store: Store, var_json: std.json.Value) VarValue {
         const name = stringField(var_json, "Name") orelse stringField(var_json, "Keyword") orelse return .{ .int = 0 };
         const ref_id = intField(var_json, "RefId", 0);
         if (store.shared().info.findVar(2, name, ref_id)) |entry| return valueFromEntry(entry);
+        // An entity-side option condition reads a variable the quest step wrote
+        // as Self (scope 0). Without this fallback the panel always reads 0
+        // while the quest believes it wrote something. RefType "LevelPlay"
+        // points at variables authored by a LevelPlay tree, which the client
+        // also writes through the same scope-0 store (交付1/2/3 on 1594).
+        if (stringField(var_json, "RefType")) |ref_type| {
+            if (std.mem.eql(u8, ref_type, "Quest") or std.mem.eql(u8, ref_type, "LevelPlay")) {
+                if (store.qc.info.findVar(0, name, 0)) |entry| return valueFromEntry(entry);
+            }
+        }
+        return defaultForType(vtype);
+    }
+    if (std.mem.eql(u8, source, "System")) {
+        // {Type:Int, Source:System, Var:{Type:QuestBranchPageId, QuestBranchPageId:N}}
+        // is the quest's view of which branch the player picked on that page.
+        // QuestUiInfo is a separate, disk-loaded struct the var store cannot
+        // reach, so the selection handler mirrors it into a Global var named
+        // branchVarName(page); reading that keeps one source of truth on disk.
+        const var_obj = field(var_json, "Var");
+        const sys_type = stringField(var_obj, "Type") orelse return defaultForType(vtype);
+        if (std.mem.eql(u8, sys_type, "QuestBranchPageId")) {
+            const page_id = intField(var_obj, "QuestBranchPageId", 0);
+            var key_buf: [48]u8 = undefined;
+            if (std.fmt.bufPrint(&key_buf, "quest_branch_page:{d}", .{page_id})) |key| {
+                if (store.shared().info.findVar(1, key, 0)) |entry| return valueFromEntry(entry);
+            } else |_| {}
+        }
         return defaultForType(vtype);
     }
 
     return defaultForType(vtype);
+}
+
+/// The Global var key the branch-select handler writes and CompareVar(System)
+/// reads for one branch page.
+pub fn branchVarName(buf: []u8, page_id: i32) ?[]const u8 {
+    return std.fmt.bufPrint(buf, "quest_branch_page:{d}", .{page_id}) catch null;
 }
 
 fn defaultForType(vtype: ?[]const u8) VarValue {
@@ -167,6 +215,8 @@ pub fn writeVar(
         stringField(var_json, "Keyword") orelse return;
     const ref_id: i64 = if (std.mem.eql(u8, source, "Other") or std.mem.eql(u8, source, "Entity"))
         intField(var_json, "RefId", 0)
+    else if (std.mem.eql(u8, source, "Self"))
+        store.selfScope()
     else
         0;
     const scope: u8 = if (std.mem.eql(u8, source, "Global"))
@@ -203,6 +253,16 @@ pub fn writeVar(
     defer if (kind == 2 and value != .string and str_value.len != 0) gpa.free(@constCast(str_value));
 
     try target.info.setVar(gpa, scope, name, ref_id, kind, int_value, bool_value, str_value);
+}
+
+pub fn writeGlobalInt(
+    store: Store,
+    gpa: std.mem.Allocator,
+    key: []const u8,
+    value: i64,
+) !void {
+    if (key.len == 0) return;
+    try store.shared().info.setVar(gpa, 1, key, 0, 0, value, value != 0, "");
 }
 
 pub fn compareValues(compare: []const u8, lhs: VarValue, rhs: VarValue) bool {
@@ -260,7 +320,15 @@ pub fn calculate(store: Store, gpa: std.mem.Allocator, params: std.json.Value) !
         const a = numericOf(v1);
         const b = numericOf(v2);
         var value: i64 = a;
-        if (std.mem.eql(u8, op, "Add")) value = a + b else if (std.mem.eql(u8, op, "Sub")) value = a - b else if (std.mem.eql(u8, op, "Mul")) value = a * b else value = if (b == 0) 0 else @divTrunc(a, b);
+        if (std.mem.eql(u8, op, "Add")) {
+            value = a +| b;
+        } else if (std.mem.eql(u8, op, "Sub")) {
+            value = a -| b;
+        } else if (std.mem.eql(u8, op, "Mul")) {
+            value = a *| b;
+        } else {
+            value = if (b == 0) 0 else if (a == std.math.minInt(i64) and b == -1) std.math.maxInt(i64) else @divTrunc(a, b);
+        }
         if (result_kind == 1) {
             try writeVar(store, gpa, result, .{ .boolean = value != 0 });
         } else if (result_kind == 2) {

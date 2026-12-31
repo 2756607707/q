@@ -1,7 +1,0 @@
-Id: i32,
-PayGiftId: i32 = 0,
-HelpGroupId: i32 = 0,
-Days: i32 = 15,
-ShowType: i32 = 1,
-Title: []const u8 = "",
-DiscountTexture: []const u8 = "",

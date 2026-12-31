@@ -3,6 +3,7 @@ const pb = @import("proto").pb;
 const mem = @import("../../mem.zig");
 const State = @import("../State.zig");
 const commands = @import("../../logic/commands.zig");
+const PlayerID = @import("../../logic/PlayerID.zig");
 const EventQueue = @import("../../logic/EventQueue.zig");
 const Transaction = @import("../handlers.zig").Transaction;
 
@@ -50,10 +51,6 @@ pub fn onPrivateChatHistoryRequest(
             .UtcTime = 0,
         } });
     }
-    // 20338 -> PrivateChatHistoryResponse {Q4n@3, R5n@1, ULs@2}
-    // ChatController compares Q4n === KRs before it clears IsInRequestHistory,
-    // so an omitted ErrorCode leaves that flag set forever and blocks every
-    // later private-chat history request.
     txn.respond(.{ .ErrorCode = .Success });
 }
 
@@ -61,15 +58,16 @@ pub fn onPrivateChatRequest(
     txn: *Transaction(pb.PrivateChatRequest),
     state: *State,
     events: *EventQueue,
+    player_id: PlayerID,
     alloc: mem.Alloc,
     io: std.Io,
 ) !void {
-    commands.dispatch(state, alloc.gpa, io, events, txn.message.Content) catch |err| {
-        try events.enqueue(.chat_command_response, .{ .content = @errorName(err) });
-    };
+    if (commands.isAdmin(player_id.id)) {
+        commands.dispatch(state, alloc.gpa, io, events, txn.message.Content) catch |err| {
+            try events.enqueue(.chat_command_response, .{ .content = @errorName(err) });
+        };
+    }
 
-    // ChatController returns early and opens an error tip on any Q4n !== KRs
-    // (it only special-cases ErrBanChatDefault), so every send would fail.
     txn.respond(.{
         .ErrorCode = .Success,
         .TargetUid = txn.message.TargetUid,

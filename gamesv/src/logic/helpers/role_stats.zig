@@ -20,14 +20,20 @@ pub fn buildSnapshot(
     role_id: i32,
 ) !Snapshot {
     const equipment = try role_comp.rebuildEquipment(gpa, assets, role_id, weapon_comp, echo_comp);
-    const snapshot = try equipment.snapshot(gpa);
-    const energy = @intFromEnum(pb.EAttributeType.Energy);
-    const max = @intFromEnum(pb.EAttributeType.EnergyMax);
-    if (role_comp.role_map.getPtr(role_id)) |role| {
-        snapshot.base_props[energy] = std.math.clamp(role.energy, 0, snapshot.base_props[max] + snapshot.add_props[max]);
-        snapshot.add_props[energy] = 0;
-    }
-    return snapshot;
+    return equipment.snapshot(gpa);
+}
+
+pub fn buildTransientSnapshot(
+    gpa: std.mem.Allocator,
+    assets: *const Assets,
+    role_id: i32,
+    role_info: *const RoleInfo,
+    weapon_comp: *PlayerWeaponComponent,
+    echo_comp: *PlayerEchoComponent,
+) !Snapshot {
+    var equipment = try RoleEquipment.build(gpa, assets, role_id, role_info, weapon_comp, echo_comp);
+    defer equipment.deinit(gpa);
+    return equipment.snapshot(gpa);
 }
 
 pub fn buildPhantomDisplayProps(
@@ -54,19 +60,35 @@ pub fn refreshAttributeComponent(
     const snapshot = try buildSnapshot(gpa, assets, role_comp, weapon_comp, echo_comp, role_id);
     defer snapshot.deinit(gpa);
 
-    // Equipment changes must preserve the live gauge, including a recently spent zero.
-    const energy = @intFromEnum(pb.EAttributeType.Energy);
-    const max = @intFromEnum(pb.EAttributeType.EnergyMax);
-    snapshot.base_props[energy] = std.math.clamp(attr_comp.attributes[energy].current, 0, snapshot.base_props[max] + snapshot.add_props[max]);
-    for (snapshot.base_props, 0..) |base, index| {
+    applyEquipmentProps(attr_comp, snapshot.base_props, snapshot.add_props);
+}
+
+fn applyEquipmentProps(attr_comp: *AttributeComponent, bases: []const i32, adds: []const i32) void {
+    const energy = &attr_comp.attributes[@intFromEnum(pb.EAttributeType.Energy)];
+    const stored = energy.current;
+    for (bases, 0..) |base, index| {
         if (index >= attr_comp.attributes.len) break;
-        const increment = if (index < snapshot.add_props.len) snapshot.add_props[index] else 0;
+        const increment = if (index < adds.len) adds[index] else 0;
         attr_comp.attributes[index] = .{
             .base = base,
             .increment = increment,
             .current = base + increment,
         };
     }
+    energy.current = std.math.clamp(stored, 0, attr_comp.attributes[@intFromEnum(pb.EAttributeType.EnergyMax)].current);
+}
+
+test "release28 equipment refresh preserves energy up to new cap" {
+    var comp: AttributeComponent = .{};
+    const energy = &comp.attributes[@intFromEnum(pb.EAttributeType.Energy)];
+    energy.current = 4321;
+    var props = [_]i32{0} ** (@intFromEnum(pb.EAttributeType.Energy) + 1);
+    props[@intFromEnum(pb.EAttributeType.EnergyMax)] = 12500;
+    applyEquipmentProps(&comp, &props, &.{});
+    try std.testing.expectEqual(4321, energy.current);
+    props[@intFromEnum(pb.EAttributeType.EnergyMax)] = 2000;
+    applyEquipmentProps(&comp, &props, &.{});
+    try std.testing.expectEqual(2000, energy.current);
 }
 
 pub fn toClientRoleInfo(

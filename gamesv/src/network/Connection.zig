@@ -7,8 +7,6 @@ const net_handlers = @import("handlers.zig");
 const logic_handlers = @import("../logic/handlers.zig");
 const time_handlers = @import("handlers/time.zig");
 
-const log = std.log.scoped(.connection);
-
 const Io = std.Io;
 const State = @import("State.zig");
 const Allocator = std.mem.Allocator;
@@ -27,7 +25,6 @@ outbound: *Io.Queue(OwnedFrame),
 transport_work: *Io.Event,
 session_key: ?[32]u8 = null,
 seq: u32 = 0,
-patches_sent: bool = false,
 
 pub const GameplayState = struct {
     connection: Connection,
@@ -47,11 +44,20 @@ pub const GameplayState = struct {
 const gameplay_event_limit = 64;
 const gameplay_time_limit_ns = 2 * std.time.ns_per_ms;
 
+const FallbackResponse = struct {
+    id: u16,
+    error_field: u32 = 0,
+
+    fn payload(self: FallbackResponse) proto.ErrorReply {
+        return .{ .field_number = self.error_field, .code = .InternalError };
+    }
+};
+
 const request_response_table = blk: {
-    @setEvalBranchQuota(100_000);
+    @setEvalBranchQuota(500_000);
 
     const request_suffix = "Request";
-    var table: [std.math.maxInt(u16)]?u16 = @splat(null);
+    var table: [@as(usize, std.math.maxInt(u16)) + 1]?FallbackResponse = @splat(null);
 
     for (std.meta.declarations(proto.pb_desc)) |decl| {
         if (@hasDecl(@field(proto.pb_desc, decl.name), "msg_id")) {
@@ -59,7 +65,18 @@ const request_response_table = blk: {
                 const response_name = decl.name[0 .. decl.name.len - request_suffix.len] ++ "Response";
                 if (@hasDecl(proto.pb_desc, response_name)) {
                     if (@hasDecl(@field(proto.pb_desc, response_name), "msg_id")) {
-                        table[@field(proto.pb_desc, decl.name).msg_id] = @field(proto.pb_desc, response_name).msg_id;
+                        const desc = @field(proto.pb_desc, response_name);
+                        var fallback: FallbackResponse = .{ .id = desc.msg_id };
+                        if (@hasDecl(proto.pb, response_name)) {
+                            const Response = @field(proto.pb, response_name);
+                            for (std.meta.fields(Response)) |field| {
+                                if (field.type != ?proto.pb.ErrorCode and field.type != proto.pb.ErrorCode) continue;
+                                const tag = field.name ++ "_field_number";
+                                if (@hasDecl(desc, tag)) fallback.error_field = @field(desc, tag);
+                                break;
+                            }
+                        }
+                        table[@field(proto.pb_desc, decl.name).msg_id] = fallback;
                     }
                 }
             }
@@ -72,7 +89,7 @@ const request_response_table = blk: {
 const msg_id_name_table = blk: {
     @setEvalBranchQuota(100_000);
 
-    var table: [std.math.maxInt(u16)]?[]const u8 = @splat(null);
+    var table: [@as(usize, std.math.maxInt(u16)) + 1]?[]const u8 = @splat(null);
 
     for (std.meta.declarations(proto.pb_desc)) |decl| {
         if (@hasDecl(@field(proto.pb_desc, decl.name), "msg_id")) {
@@ -295,13 +312,12 @@ fn drainGameplayDeadlines(state: *State, gpa: Allocator, io: Io, now_ms: i64) bo
             scheduled_changed = true;
         }
 
-        if (now_ms >= state.quest_next_tick_ms and
+        if (deadlineDue(scene.pendingUpdateWakeDelayMs()) and
             budget.canStart(clock.now(io).toNanoseconds()))
         {
-            state.quest_next_tick_ms = now_ms + 500;
             var event_queue: EventQueue = .{ .arena = state.arena.allocator() };
-            event_queue.enqueue(.quest_tick, .{ .now_ms = now_ms }) catch |err| {
-                std.log.scoped(.connection).err("failed to schedule quest tick: {t}", .{err});
+            event_queue.enqueue(.scene_pending_updates, .{ .now_ms = now_ms }) catch |err| {
+                std.log.scoped(.connection).err("failed to schedule scene pending updates: {t}", .{err});
                 _ = state.arena.reset(.free_all);
                 return scheduled_changed;
             };
@@ -310,31 +326,13 @@ fn drainGameplayDeadlines(state: *State, gpa: Allocator, io: Io, now_ms: i64) bo
             scheduled_changed = true;
         }
 
-        if (now_ms >= state.keepalive_next_ms and
+        if (now_ms >= state.quest_next_tick_ms and
             budget.canStart(clock.now(io).toNanoseconds()))
         {
-            state.keepalive_next_ms = now_ms + 10_000;
-            const rtc: Io.Clock = .real;
-            const real_now = rtc.now(io).toMilliseconds();
-            state.conn.push(gpa, io, proto.pb.TimeCheckNotify{
-                .ClientTime = 0,
-                .ServerTime = real_now,
-                .ServerCombatTime = real_now,
-                .ServerStopTime = real_now,
-                .ServerFlowTimestamp = scene.scene_time.currentFlowTimestamp(now_ms),
-            }) catch |err| {
-                std.log.scoped(.connection).err("failed to push keepalive: {t}", .{err});
-            };
-            budget.complete();
-            scheduled_changed = true;
-        }
-
-        if (deadlineDue(scene.pendingUpdateWakeDelayMs()) and
-            budget.canStart(clock.now(io).toNanoseconds()))
-        {
+            state.quest_next_tick_ms = now_ms + 500;
             var event_queue: EventQueue = .{ .arena = state.arena.allocator() };
-            event_queue.enqueue(.scene_pending_updates, .{ .now_ms = now_ms }) catch |err| {
-                std.log.scoped(.connection).err("failed to schedule scene pending updates: {t}", .{err});
+            event_queue.enqueue(.quest_tick, .{ .now_ms = now_ms }) catch |err| {
+                std.log.scoped(.connection).err("failed to schedule quest tick: {t}", .{err});
                 _ = state.arena.reset(.free_all);
                 return scheduled_changed;
             };
@@ -393,8 +391,6 @@ fn nextGameplayWakeDelayMs(state: ?*const State, now_ms: i64, real_now_ms: i64) 
     if (scene != null) {
         const quest_delay = @max(s.quest_next_tick_ms - now_ms, 0);
         delay = if (delay) |current| @min(current, quest_delay) else quest_delay;
-        const keepalive_delay = @max(s.keepalive_next_ms - now_ms, 0);
-        delay = if (delay) |current| @min(current, keepalive_delay) else keepalive_delay;
     }
     return delay;
 }
@@ -421,6 +417,8 @@ pub fn runGameplay(
     assets: *const Assets,
     gameplay: *GameplayState,
 ) void {
+    const log = std.log.scoped(.connection);
+
     var player_id: ?i32 = null;
     var enter: bool = false;
     var pending_reconnect: ?auth.PendingReconnect = null;
@@ -452,19 +450,22 @@ pub fn runGameplay(
                 log.err("failed to decode application message: {t}, disconnecting", .{err});
                 return;
             };
-            if (gameplay.connection.session_key) |key| ready_message.decrypt(key);
+            if (gameplay.connection.session_key) |key| ready_message.decrypt(key) catch |err| {
+                log.err("failed to decrypt application message: {t}, disconnecting", .{err});
+                return;
+            };
 
             if (gameplay.state) |*s| {
                 net_handlers.dispatchMessage(s, gpa, io, ready_message) catch |err| switch (err) {
                     error.HandlerNotFound => {
                         if (std.meta.activeTag(ready_message.header) == .request) {
-                            if (request_response_table[ready_message.header.getMessageId()]) |response_id| {
+                            if (request_response_table[ready_message.header.getMessageId()]) |fallback| {
                                 gameplay.connection.respondWithMessageId(
                                     gpa,
                                     io,
                                     ready_message.header.request.rpc_id,
-                                    response_id,
-                                    proto.pb.HeartbeatResponse{},
+                                    fallback.id,
+                                    fallback.payload(),
                                 ) catch |send_err| switch (send_err) {
                                     error.Closed, error.Canceled => return,
                                     else => {},
@@ -473,25 +474,13 @@ pub fn runGameplay(
                         }
 
                         const msg_id = ready_message.header.getMessageId();
-                        const tag = std.meta.activeTag(ready_message.header);
-                        const rpc = switch (ready_message.header) {
-                            .request => |r| r.rpc_id,
-                            .response => |r| r.rpc_id,
-                            else => 0,
-                        };
                         if (msg_id_name_table[msg_id]) |name| {
-                            log.warn("no handler for {s} (msg_id: {d}) kind {s} rpc {d}", .{ name, msg_id, @tagName(tag), rpc });
+                            log.warn("no handler for {s} (msg_id: {d})", .{ name, msg_id });
                         } else {
-                            var hex_buf: [1400]u8 = undefined;
-                            const hex = std.fmt.bufPrint(&hex_buf, "{x}", .{ready_message.payload}) catch "?";
-                            log.warn("no handler for unknown message (msg_id: {d}) kind {s} rpc {d} len {d} hex {s}", .{ msg_id, @tagName(tag), rpc, ready_message.payload.len, hex });
+                            log.warn("no handler for unknown message (msg_id: {d})", .{msg_id});
                         }
                     },
                     error.Closed, error.Canceled => return,
-                    else => {
-                        log.err("failed to dispatch application message: {t}, disconnecting", .{err});
-                        return;
-                    },
                 };
                 _ = s.arena.reset(.free_all);
             } else {
@@ -527,11 +516,6 @@ pub fn runGameplay(
                             return;
                         };
                         pending_reconnect = null;
-                        // The client process keeps its JS runtime across a network
-                        // reconnect, so the join-scene patches it already received
-                        // must not be pushed again (they are large enough to stall
-                        // the ordered KCP stream and delay heartbeat responses).
-                        gameplay.connection.patches_sent = true;
                     }
 
                     const player_components = PlayerComponentStorage.init(gpa, fs, assets, id) catch |err| {
@@ -585,19 +569,7 @@ fn enqueue(conn: *Connection, gpa: Allocator, io: Io, header: Message.Header, me
 
 pub fn push(conn: *Connection, gpa: Allocator, io: Io, message: anytype) !void {
     const name = @typeName(@TypeOf(message))[3..];
-    if (!@hasDecl(proto.pb_desc, name)) {
-        // Verified 2026-12-21: on every EXISTING call site this branch is
-        // comptime-eliminated (the generic's `name` is a comptime constant and
-        // the declaration is present) - an unconditional std.debug.print placed
-        // here still produced no string in the artifact. But do not read that as
-        // "a mismatch is a compile error": with the real proto module and
-        // ReleaseSafe, a NAME pb_desc lacks COMPILES and silently no-ops here
-        // (proven by probe), while a name it has but whose type lacks `msg_id`
-        // is a compile error at the `@field` below. Case A has no runtime signal,
-        // so the only guard is the compile-time list in
-        // tests/connection_types.zig - add every new pushed type there.
-        return;
-    }
+    if (!@hasDecl(proto.pb_desc, name)) return;
 
     const header: Message.Header.Push = .{
         .seq_no = conn.nextSeqNo(),
@@ -609,19 +581,7 @@ pub fn push(conn: *Connection, gpa: Allocator, io: Io, message: anytype) !void {
 
 pub fn respond(conn: *Connection, gpa: Allocator, io: Io, rpc_id: u16, response: anytype) !void {
     const name = @typeName(@TypeOf(response))[3..];
-    if (!@hasDecl(proto.pb_desc, name)) {
-        // Verified 2026-12-21 with the real proto module and ReleaseSafe:
-        //   A) a NAME pb_desc lacks  -> COMPILES and silently no-ops at runtime
-        //      (`@hasDecl` is false, early return, no log, no frame). There is
-        //      no runtime signal at all for this case.
-        //   B) a name pb_desc HAS but whose type lacks `msg_id` -> COMPILE ERROR
-        //      at the `@field(...).msg_id` below (proven: ActPb_DGs, a nested
-        //      payload type that is declared but has no msg_id).
-        // So case A can only be caught by a compile-time assertion listing every
-        // pushed/responded type: tests/connection_types.zig. Add a new type there
-        // when you add a call site, or a typo will ship silently.
-        return;
-    }
+    if (!@hasDecl(proto.pb_desc, name)) return;
     try conn.respondWithMessageId(gpa, io, rpc_id, @field(proto.pb_desc, name).msg_id, response);
 }
 
@@ -634,22 +594,10 @@ fn respondWithMessageId(conn: *Connection, gpa: Allocator, io: Io, rpc_id: u16, 
     try conn.enqueue(gpa, io, .{ .response = header }, response);
 }
 
-pub fn respondRaw(conn: *Connection, gpa: Allocator, io: Io, rpc_id: u16, message_id: u16, payload: []const u8) !void {
-    const header: Message.Header.Response = .{
-        .rpc_id = rpc_id,
-        .seq_no = conn.nextSeqNo(),
-        .msg_id = message_id,
-    };
-    const bytes = try Message.encodeRawAlloc(.{ .response = header }, payload, gpa, conn.session_key);
-    errdefer gpa.free(bytes);
-    try conn.outbound.putOne(io, .{ .bytes = bytes });
-    conn.transport_work.set(io);
-}
-
 fn decodeOwnedFrame(frame: OwnedFrame, key: ?[32]u8) !Message {
     var reader = Io.Reader.fixed(frame.bytes[3..]);
     var message = try Message.decode(&reader);
-    if (key) |session_key| message.decrypt(session_key);
+    if (key) |session_key| try message.decrypt(session_key);
     return message;
 }
 
@@ -828,4 +776,26 @@ test "gameplay wake selects the earliest exact deadline" {
     try std.testing.expectEqual(@as(?i64, 50), gameplayWakeDelayMs(50, 100, 1_000, null));
     try std.testing.expectEqual(@as(?i64, 1_000), gameplayWakeDelayMs(null, null, 1_000, 30_000));
     try std.testing.expect(gameplayWakeDelayMs(null, null, null, null) == null);
+}
+
+test "missing RPCs return the declared error field and preserve fieldless responses" {
+    inline for (.{ "Summon", "RobotRoleProp", "AdventureManual", "HandInItem", "Heartbeat" }) |name| {
+        const req = @field(proto.pb_desc, name ++ "Request").msg_id;
+        const fallback = request_response_table[req].?;
+        try std.testing.expectEqual(@field(proto.pb_desc, name ++ "Response").msg_id, fallback.id);
+        var buf: [16]u8 = undefined;
+        var writer = Io.Writer.fixed(&buf);
+        try proto.encodeMessage(&writer, fallback.payload(), proto.pb_desc);
+        if (comptime std.mem.eql(u8, name, "Heartbeat")) {
+            try std.testing.expectEqual(@as(usize, 0), writer.buffered().len);
+        } else {
+            const Response = @field(proto.pb, name ++ "Response");
+            var reader = Io.Reader.fixed(writer.buffered());
+            const decoded = try proto.decodeMessage(&reader, std.testing.allocator, Response, proto.pb_desc);
+            inline for (std.meta.fields(Response)) |field| {
+                if (field.type == ?proto.pb.ErrorCode)
+                    try std.testing.expectEqual(proto.pb.ErrorCode.InternalError, @field(decoded, field.name).?);
+            }
+        }
+    }
 }

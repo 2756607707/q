@@ -35,6 +35,18 @@ fn playerPosition(scene: *const Scene) ?pb.Vector {
     return null;
 }
 
+fn configPosition(scene: *const Scene, config_id: i64) ?pb.Vector {
+    const slice = scene.entities.slice();
+    const configs = slice.items(.config);
+    const positions = slice.items(.position);
+    for (configs, 0..) |config, i| {
+        if (@as(i64, config.config_id) != config_id) continue;
+        const pos = positions[i] orelse continue;
+        return .{ .X = pos.location[0], .Y = pos.location[1], .Z = pos.location[2] };
+    }
+    return null;
+}
+
 pub fn onBlackScreenStatePush(
     txn: *Transaction(pb.BlackScreenStatePush),
     io: Io,
@@ -78,6 +90,22 @@ pub fn onFlowEndRequest(
     events: *EventQueue,
 ) !void {
     const inc = txn.message.FlowIncId;
+    const run_main = (quest_comp.finish_flow_pending and inc == quest_comp.finish_flow_inc) or
+        (quest_comp.waiting_flow and inc == quest_comp.pending_flow_inc);
+    const run_side = (side_quest.quest.finish_flow_pending and inc == side_quest.quest.finish_flow_inc) or
+        (side_quest.quest.waiting_flow and inc == side_quest.quest.pending_flow_inc);
+    if (inc <= 0 or maybe_scene.* == null or
+        (run_main and quest_comp.scene_flow != null) or (run_side and side_quest.quest.scene_flow != null))
+    {
+        txn.respond(.{ .ErrorCode = .Success });
+        return;
+    }
+    const owner = if (run_side) &side_quest.quest else quest_comp;
+    if ((run_main or run_side) and txn.message.ClientError) {
+        try quest_runner.retryFailedClip(owner, conn, fs, alloc, io);
+        txn.respond(.{ .ErrorCode = .Success });
+        return;
+    }
     var option_count: i32 = 0;
     for (txn.message.OptionInfos.items) |entry| {
         option_count += @intCast(entry.value.OptionIndexList.items.len);
@@ -90,6 +118,11 @@ pub fn onFlowEndRequest(
             break :blk FlowInfo{};
         };
         defer info.deinit(alloc.gpa);
+
+        if (!run_main and !run_side and info.active_inc != inc) {
+            txn.respond(.{ .ErrorCode = .Success });
+            return;
+        }
 
         // Out-of-order repeats must not erase an earlier choice or close the next subtitle.
         const already_ended = if (info.findIndex(inc)) |idx| info.entries[idx].ended else false;
@@ -115,40 +148,12 @@ pub fn onFlowEndRequest(
         }
     }
 
-    // Closing PlotSubtitleView asynchronously can close the next story scene.
-    // Keep the legacy cleanup for non-quest flows only.
-    if (!duplicate and !quest_comp.flowBusy() and !side_quest.quest.flowBusy()) {
-        const js = try Io.Dir.readFileAlloc(Io.Dir.cwd(), fs.io, "assets/scripts/misc_patches/flow_ender.js", alloc.gpa, Io.Limit.unlimited);
-        defer alloc.gpa.free(js);
-        try conn.push(alloc.gpa, io, pb.JSPatchNotify{ .Content = js });
-    }
-
-    // Release the client's flow context before any plot fade notification.
-    try txn.respondNow(alloc.gpa, io, .{ .ErrorCode = .Success });
+    // 4.0 dropped FlowEndNotify and the old flow_ender.js JS patch. The response
+    // is what releases the client's flow context, so it is set last: the
+    // engine's own pushes and plot-fade rows must go out before the client
+    // sees the flow as ended.
     if (!duplicate) {
         if (maybe_scene.*) |*scene| {
-            const main_match = (quest_comp.finish_flow_pending and inc == quest_comp.finish_flow_inc) or
-                (quest_comp.waiting_flow and inc == quest_comp.pending_flow_inc);
-            const side_match = (side_quest.quest.finish_flow_pending and inc == side_quest.quest.finish_flow_inc) or
-                (side_quest.quest.waiting_flow and inc == side_quest.quest.pending_flow_inc);
-
-            // Story flow incs stay far below the side engine's 1,000,000 base.
-            const side_inc_base: i64 = 1_000_000;
-            const run_main = inc == 0 or main_match or inc < side_inc_base;
-            const run_side = side_match;
-            if (!run_main and !run_side) {
-                log.warn(
-                    "ignoring flow end inc {d}: main pending {d}/{d}, side pending {d}/{d}",
-                    .{
-                        inc,
-                        quest_comp.pending_flow_inc,
-                        quest_comp.finish_flow_inc,
-                        side_quest.quest.pending_flow_inc,
-                        side_quest.quest.finish_flow_inc,
-                    },
-                );
-            }
-
             if (run_main) {
                 const ctx: quest_runner.Ctx = .{
                     .qc = quest_comp,
@@ -166,7 +171,7 @@ pub fn onFlowEndRequest(
                     .world_comp = world_comp,
                     .sibling = &side_quest.quest,
                 };
-                quest_runner.onFlowEnd(ctx, inc) catch |err| {
+                quest_runner.onFlowEndRequest(ctx, txn.message) catch |err| {
                     log.err("failed to handle flow end: {t}", .{err});
                 };
             }
@@ -189,12 +194,13 @@ pub fn onFlowEndRequest(
                     .side = true,
                     .sibling = quest_comp,
                 };
-                quest_runner.onFlowEnd(side_ctx, inc) catch |err| {
+                quest_runner.onFlowEndRequest(side_ctx, txn.message) catch |err| {
                     log.err("failed to handle side flow end: {t}", .{err});
                 };
             }
         }
     }
+    txn.respond(.{ .ErrorCode = .Success });
 }
 
 pub fn onFlowActionRequest(
@@ -238,8 +244,14 @@ pub fn onFlowActionRequest(
     if (maybe_scene.*) |*scene| {
         if (FlowServerActionTable.find(flow_name, flow_id, state_id, txn.message.ActionId)) |entry| {
             if (entry.teleport_type == 0 or entry.teleport_type == 1) {
-                const target = if (entry.has_pos)
+                // Type 1 places the player at an entity's spot; that entity has
+                // to exist in this scene (and the spawn engine must have placed
+                // it). Fall back to the current position rather than 0,0,0.
+                const target = if (entry.teleport_type == 0 and entry.has_pos)
                     pb.Vector{ .X = entry.x, .Y = entry.y, .Z = entry.z }
+                else if (entry.teleport_type == 1)
+                    configPosition(scene, entry.entity_id) orelse
+                        playerPosition(scene) orelse pb.Vector{ .X = 0, .Y = 0, .Z = 0 }
                 else
                     playerPosition(scene) orelse pb.Vector{ .X = 0, .Y = 0, .Z = 0 };
                 conn.push(alloc.gpa, io, pb.TeleportNotify{
@@ -277,114 +289,5 @@ pub fn onFlowActionRequest(
             });
         }
     }
-    txn.respond(.{ .ErrorCode = .Success });
-}
-
-pub fn onFlowRestartRequest(
-    txn: *Transaction(pb.FlowRestartRequest),
-    fs: *FileSystem,
-    alloc: mem.Alloc,
-    scene_comp: *PlayerSceneComponent,
-) !void {
-    const inc = txn.message.FlowIncId;
-    if (inc == 0) {
-        txn.respond(.{ .ErrorCode = .ErrFlowNotExist });
-        return;
-    }
-    var info = quest_flow.loadFlow(alloc.gpa, alloc.arena, fs, scene_comp.player_id) catch blk: {
-        break :blk FlowInfo{};
-    };
-    defer info.deinit(alloc.gpa);
-    const idx = FlowInfo.ensureEntry(&info, alloc.gpa, inc) catch {
-        txn.respond(.{ .ErrorCode = .ErrFinishFlowFail });
-        return;
-    };
-    var entry = &info.entries[idx];
-    entry.restart_count += 1;
-    entry.ended = false;
-    entry.ended_ms = 0;
-    entry.client_error = false;
-    entry.is_skip = false;
-    if (info.last_end_inc == inc) info.last_end_inc = 0;
-    quest_flow.saveFlow(fs, info, alloc.arena, scene_comp.player_id) catch |err| {
-        log.warn("failed to save flow restart: {t}", .{err});
-        txn.respond(.{ .ErrorCode = .ErrFinishFlowFail });
-        return;
-    };
-    txn.respond(.{ .ErrorCode = .Success });
-}
-
-pub fn onFlowSeqEndPositionRequest(
-    txn: *Transaction(pb.FlowSeqEndPositionRequest),
-    fs: *FileSystem,
-    alloc: mem.Alloc,
-    scene_comp: *PlayerSceneComponent,
-) !void {
-    const inc = txn.message.FlowIncId;
-    if (inc != 0) {
-        var info = quest_flow.loadFlow(alloc.gpa, alloc.arena, fs, scene_comp.player_id) catch blk: {
-            break :blk FlowInfo{};
-        };
-        defer info.deinit(alloc.gpa);
-        if (FlowInfo.ensureEntry(&info, alloc.gpa, inc)) |idx| {
-            var entry = &info.entries[idx];
-            entry.has_end_pos = true;
-            entry.end_pos_x = txn.message.PosX;
-            entry.end_pos_y = txn.message.PosY;
-            entry.end_pos_z = txn.message.PosZ;
-            entry.end_yaw = txn.message.Yaw;
-            entry.talk_id = txn.message.TalkId;
-            entry.talk_action_id = txn.message.TalkActionId;
-            quest_flow.saveFlow(fs, info, alloc.arena, scene_comp.player_id) catch |err| {
-                log.warn("failed to save flow end position: {t}", .{err});
-            };
-        } else |_| {}
-    }
-    txn.respond(.{ .ErrorCode = .Success });
-}
-
-pub fn onFlowSafeTeleportRequest(
-    txn: *Transaction(pb.FlowSafeTeleportRequest),
-    fs: *FileSystem,
-    alloc: mem.Alloc,
-    io: Io,
-    conn: *Connection,
-    maybe_scene: *?Scene,
-    scene_comp: *PlayerSceneComponent,
-) !void {
-    const inc = txn.message.FlowIncId;
-    const scene = if (maybe_scene.*) |*s| s else {
-        txn.respond(.{ .ErrorCode = .ErrFlowNotExist });
-        return;
-    };
-    if (inc == 0) {
-        txn.respond(.{ .ErrorCode = .ErrFlowNotExist });
-        return;
-    }
-
-    var info = quest_flow.loadFlow(alloc.gpa, alloc.arena, fs, scene_comp.player_id) catch blk: {
-        break :blk FlowInfo{};
-    };
-    defer info.deinit(alloc.gpa);
-    var target: ?pb.Vector = null;
-    var yaw: f32 = 0;
-    if (FlowInfo.findIndex(&info, inc)) |idx| {
-        var entry = &info.entries[idx];
-        entry.safe_teleport_count += 1;
-        if (entry.has_end_pos) {
-            target = .{ .X = entry.end_pos_x, .Y = entry.end_pos_y, .Z = entry.end_pos_z };
-            yaw = entry.end_yaw;
-        }
-    }
-    if (target == null) target = playerPosition(scene) orelse .{ .X = 0, .Y = 0, .Z = 0 };
-    quest_flow.saveFlow(fs, info, alloc.arena, scene_comp.player_id) catch |err| {
-        log.warn("failed to save flow safe teleport: {t}", .{err});
-    };
-
-    try conn.push(alloc.gpa, io, pb.TeleportNotify{
-        .MapId = scene.instance_id,
-        .Pos = target.?,
-        .Rot = .{ .Yaw = yaw },
-    });
     txn.respond(.{ .ErrorCode = .Success });
 }

@@ -1,0 +1,6 @@
+Id: i32,
+LinkId: i32 = 0,
+SyncLevel: i32 = 0,
+RoleBuffIds: []const []const u8 = &.{},
+MechaBuffIds: []const []const u8 = &.{},
+ScoreWindowMs: i32 = 0,

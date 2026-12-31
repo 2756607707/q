@@ -1,0 +1,6 @@
+Id: i32,
+ActivityId: i32 = 0,
+Group: i32 = 0,
+Level: i32 = 0,
+PersistSecond: i32 = 0,
+MonsterEnhanceLevel: i32 = 0,

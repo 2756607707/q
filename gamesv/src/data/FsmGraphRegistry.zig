@@ -105,23 +105,6 @@ fn initFromConfigs(gpa: Allocator, configs: []const AiStateMachineConfig) !Regis
     const common_config = for (configs) |*config| {
         if (std.mem.eql(u8, config.Id, "SM_Common")) break config;
     } else return registry;
-
-    // Register SM_Common itself, merged with itself. Every other graph is built
-    // against it as the shared base, so a monster whose AiBase points at
-    // SM_Common directly (or whose own graph failed to build) must be able to
-    // resolve it here. Skipping it left fsm_graphs.get("SM_Common") == null and
-    // made ConfigLoader.getCommonFsm a dead end, which is why spawns with a
-    // common-only state machine came up with no AI and stood still.
-    if (try buildGraph(
-        registry.arena.allocator(),
-        common_config.StateMachineJson,
-        common_config.StateMachineJson,
-    )) |graph| {
-        const graph_ptr = try registry.arena.allocator().create(Graph);
-        graph_ptr.* = graph;
-        try registry.graphs.put(registry.arena.allocator(), common_config.Id, graph_ptr);
-    }
-
     for (configs) |*config| {
         if (std.mem.eql(u8, config.Id, "SM_Common")) continue;
         const graph = try buildGraph(

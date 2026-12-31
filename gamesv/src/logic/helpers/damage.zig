@@ -46,12 +46,51 @@ fn storyLifeFloor(scene: *const Scene, assets: *const Assets, entity: Entity, ma
     return @intCast(@max(1, @divTrunc(@as(i64, max_hp) * lock.ExtraEffectParametersGrow1[0], RATE_DENOMINATOR)));
 }
 
+fn energyGain(rates: []const i32, level: i32, efficiency: i32) i32 {
+    const scaled = @divTrunc(@as(i64, rateAtLevel(rates, level)) * efficiency, RATE_DENOMINATOR);
+    return @intCast(std.math.clamp(scaled, std.math.minInt(i32), std.math.maxInt(i32)));
+}
+
+fn energyGrantKey(attacker_id: i64, request: pb.DamageExecuteRequest) ?u64 {
+    const ctx = request.DamageContext orelse return null;
+    var kind: u64 = 0;
+    var id: i64 = 0;
+    if (ctx.SkillMessage) |skill_message| switch (skill_message) {
+        .SkillMessageId => |value| {
+            kind = 1;
+            id = value;
+        },
+    };
+    if (id == 0) {
+        if (ctx.Bullet) |bullet| switch (bullet) {
+            .BulletId => |value| {
+                kind = 2;
+                id = value;
+            },
+        };
+    }
+    if (id == 0) return null;
+
+    var hash = std.hash.Wyhash.init(0);
+    hash.update(std.mem.asBytes(&attacker_id));
+    hash.update(std.mem.asBytes(&kind));
+    hash.update(std.mem.asBytes(&id));
+    const key = hash.final();
+    return if (key == 0) 1 else key;
+}
+
+test "levelled energy scales before narrowing" {
+    try std.testing.expectEqual(20, energyGain(&.{ 10, 20 }, 2, 10000));
+    try std.testing.expectEqual(10, energyGain(&.{ 10, 20 }, std.math.minInt(i32), 10000));
+    try std.testing.expectEqual(300000, energyGain(&.{100000}, 1, 30000));
+}
+
 fn rateAtLevel(rates: []const i32, skill_level: i32) i32 {
     if (rates.len == 0) return 0;
     if (rates.len == 1) return rates[0];
 
     const max_idx: i32 = @intCast(rates.len - 1);
-    const idx = std.math.clamp(skill_level - 1, 0, max_idx);
+    const idx = @min(@max(skill_level, 1) - 1, max_idx);
     return rates[@intCast(idx)];
 }
 
@@ -170,9 +209,8 @@ fn snapshotAttr(
     attr_id: i32,
     use_target: i32,
 ) i32 {
-    const max_attr: i32 = @intCast(@intFromEnum(pb.EAttributeType.MAX));
-    if (attr_id <= 0 or attr_id >= max_attr) return 0;
-    const attr_type: pb.EAttributeType = @enumFromInt(attr_id);
+    const attr_type = std.enums.fromInt(pb.EAttributeType, attr_id) orelse return 0;
+    if (attr_type == .None or attr_type == .MAX) return 0;
     if (use_target != 0) {
         if (target_attr) |target| return attrValue(target, attr_type);
         return 0;
@@ -268,65 +306,54 @@ pub fn damageEntity(
     alloc: mem.Alloc,
 ) !pb.DamageExecuteNotify {
     const log = std.log.scoped(.damage_math);
-    const attacker_entity: Entity, _, const attacker_attr: *Entity.AttributeComponent = blk: {
-        if (query.byNetId(request.AttackerEntityId)) |comps| {
-            break :blk comps;
-        } else {
-            log.debug("couldnt find attacker entity {d}", .{request.AttackerEntityId});
-            return pb.DamageExecuteNotify{
-                .DamageId = request.DamageId,
-                .AttackerEntityId = request.AttackerEntityId,
-                .TargetEntityId = request.TargetEntityId,
-                .Damage = if (damage.CalculateType != 0) 0 else 1,
-                .PartIndex = request.PartIndex,
-                .SkillLevel = request.SkillLevel,
-                .ElementType = damage.Element,
-            };
-        }
-    };
-
-    const concerto: i32 = blk: {
-        const base = if (damage.ElementPower.len > 0) damage.ElementPower[0] else break :blk 0;
-        const eff_idx = @intFromEnum(pb.EAttributeType.ElementEfficiency);
-        if (attacker_attr.attributes.len > eff_idx) {
-            const concerto_eff = attacker_attr.attributes[eff_idx].current;
-            break :blk @divTrunc(base * concerto_eff, 10000);
-        }
-        break :blk 0;
-    };
-
-    const change = try attributes_helper.change_attr(
-        attacker_attr,
-        .ElementEnergy,
-        .Delta,
-        .Current,
-        concerto,
-        alloc,
-    );
-
-    try attributes_helper.generate_attr_messages(
-        combat_receive_pack,
-        request.AttackerEntityId,
-        attacker_attr,
-        &change,
-        alloc,
-        io,
-    );
-
+    const attacker_entity: Entity, _, const attacker_attr: *Entity.AttributeComponent =
+        query.byNetId(request.AttackerEntityId) orelse return error.InvalidDamageEntity;
     const target = query.byNetId(request.TargetEntityId);
-    const target_attr: ?*Entity.AttributeComponent = if (target) |comps| comps[2] else null;
-    const target_alive = if (target_attr) |target_attributes| attrValue(target_attributes, .Life) > 0 else false;
+    const target_attr: ?*Entity.AttributeComponent = if (target) |comps| comps[2] else return error.InvalidDamageEntity;
+    if (attrValue(target_attr.?, .Life) <= 0 or scene.dead_entities.contains(request.TargetEntityId)) return error.InvalidDamageEntity;
 
-    const energy_rate = rateAtLevel(damage.Energy, request.SkillLevel);
-    const energy_efficiency = attrValue(attacker_attr, .EnergyEfficiency);
-    const energy_gain: i32 = @intCast(@divTrunc(
-        @as(i64, energy_rate) * @as(i64, energy_efficiency),
-        RATE_DENOMINATOR,
-    ));
+    const target_is_monster = if (scene.net_id_map.get(request.TargetEntityId)) |target_index|
+        scene.entities.items(.config)[target_index].entity_type == .monster
+    else
+        false;
+    var grant_allowed = request.IsAddEnergy and target_is_monster;
+    const now_ms = std.Io.Clock.awake.now(io).toMilliseconds();
+    const grant_key = if (grant_allowed) energyGrantKey(request.AttackerEntityId, request) else null;
+    if (grant_key) |key| {
+        if (scene.energyAlreadyGranted(key, now_ms)) grant_allowed = false;
+    }
 
+    const concerto = if (grant_allowed)
+        energyGain(damage.ElementPower, request.SkillLevel, attrValue(attacker_attr, .ElementEfficiency))
+    else
+        0;
+    if (concerto != 0) {
+        const change = try attributes_helper.change_attr(
+            attacker_attr,
+            .ElementEnergy,
+            .Delta,
+            .Current,
+            concerto,
+            alloc,
+        );
+
+        try attributes_helper.generate_attr_messages(
+            combat_receive_pack,
+            request.AttackerEntityId,
+            attacker_attr,
+            &change,
+            alloc,
+            io,
+        );
+    }
+
+    const energy_gain = if (grant_allowed)
+        energyGain(damage.Energy, request.SkillLevel, attrValue(attacker_attr, .EnergyEfficiency))
+    else
+        0;
     var e_change: std.ArrayList(pb.EAttributeType) = .empty;
     var energy_applied = false;
-    if (request.IsAddEnergy and target_alive and energy_gain > 0) {
+    if (grant_allowed and energy_gain > 0) {
         e_change = try attributes_helper.change_attr(
             attacker_attr,
             .Energy,
@@ -338,6 +365,7 @@ pub fn damageEntity(
         energy_applied = true;
     }
     if (concerto != 0 or energy_applied) {
+        if (grant_key) |key| scene.rememberEnergyGrant(key, now_ms);
         try scene.markFsmDirty(
             alloc.gpa,
             attacker_entity.net_id,
@@ -366,12 +394,11 @@ pub fn damageEntity(
             if (life_before > 0) {
                 if (damage.FormulaType == 0) {
                     const base: i64 = rateAtLevel(damage.CureBaseValue, request.SkillLevel);
-                    var related_property: i32 = damage.RelatedProperty;
-                    const max_attr: i32 = @intCast(@intFromEnum(pb.EAttributeType.MAX));
-                    if (related_property <= 0 or related_property >= max_attr) {
-                        related_property = @intFromEnum(pb.EAttributeType.Atk);
-                    }
-                    const stat: i64 = attrValue(attacker_attr, @enumFromInt(related_property));
+                    const related_attr: pb.EAttributeType = blk: {
+                        const parsed = std.enums.fromInt(pb.EAttributeType, damage.RelatedProperty) orelse break :blk .Atk;
+                        break :blk if (parsed == .None or parsed == .MAX) .Atk else parsed;
+                    };
+                    const stat: i64 = attrValue(attacker_attr, related_attr);
                     const rate: i64 = rateAtLevel(damage.RateLv, request.SkillLevel);
 
                     var value: i64 = base + @divTrunc(stat * rate, RATE_DENOMINATOR);
@@ -436,13 +463,12 @@ pub fn damageEntity(
         };
     }
 
-    var related_property: i32 = damage.RelatedProperty;
-    const max_attr: i32 = @intCast(@intFromEnum(pb.EAttributeType.MAX));
-    if (related_property <= 0 or related_property >= max_attr) {
-        related_property = @intFromEnum(pb.EAttributeType.Atk);
-    }
+    const related_attr: pb.EAttributeType = blk: {
+        const parsed = std.enums.fromInt(pb.EAttributeType, damage.RelatedProperty) orelse break :blk .Atk;
+        break :blk if (parsed == .None or parsed == .MAX) .Atk else parsed;
+    };
 
-    const stat: i64 = attrValue(attacker_attr, @enumFromInt(related_property));
+    const stat: i64 = attrValue(attacker_attr, related_attr);
     const rate: i64 = rateAtLevel(damage.RateLv, request.SkillLevel);
 
     const is_crit = rollCrit(request, attrValue(attacker_attr, .Crit));
@@ -570,11 +596,6 @@ pub fn damageEntity(
                 ) catch {};
             }
         }
-    } else {
-        log.warn("damage {d}: target entity {d} not found in scene; no life change applied", .{
-            request.DamageId, request.TargetEntityId,
-        });
-        damage_value = @max(damage_value, 1);
     }
 
     const final_damage: i32 = @intCast(@min(damage_value, @as(i64, std.math.maxInt(i32))));

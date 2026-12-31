@@ -85,6 +85,12 @@ pub const TagCount = struct {
     count: i32,
 };
 
+pub const TagDelta = struct {
+    id: i64,
+    old_count: i32,
+    new_count: i32,
+};
+
 pub const EvalContext = struct {
     attribute: ?*const AttributeComponent = null,
     buffs: ?*const FightBuffComponent = null,

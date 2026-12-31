@@ -7,7 +7,7 @@ pub const pkcsv1_5_padded_size: usize = 256;
 
 pub fn rsaEncrypt(public_key_der: []const u8, plaintext: []const u8, output: []u8, io: Io) !void {
     const key = try PublicKey.fromDer(public_key_der);
-    _ = key.encryptPkcsv1_5(plaintext, output, io) catch unreachable;
+    _ = key.encryptPkcsv1_5(plaintext, output, io) catch return error.EncryptionFailed;
 }
 
 const block_size: usize = 16;
@@ -98,8 +98,12 @@ pub const EcbWriter = struct {
     }
 };
 
-pub fn aesDecrypt(data: []const u8, key: [32]u8, output: []u8) usize {
-    std.debug.assert(output.len == data.len);
+pub fn aesDecrypt(data: []const u8, key: [32]u8, output: []u8) !usize {
+    if (data.len == 0) {
+        if (output.len != 0) return error.InvalidCiphertext;
+        return 0;
+    }
+    if (data.len % block_size != 0 or output.len != data.len) return error.InvalidCiphertext;
     var ctx = std.crypto.core.aes.Aes256.initDec(key);
     var i: usize = 0;
 
@@ -107,7 +111,13 @@ pub fn aesDecrypt(data: []const u8, key: [32]u8, output: []u8) usize {
         ctx.decrypt(output[i..][0..block_size], data[i..][0..block_size]);
     }
 
-    return if (data.len != 0) data.len - data[data.len - 1] else 0;
+    const pad = output[data.len - 1];
+    if (pad == 0 or pad > block_size or pad > data.len) return error.InvalidCiphertext;
+    var pad_index = data.len - pad;
+    while (pad_index < data.len) : (pad_index += 1) {
+        if (output[pad_index] != pad) return error.InvalidCiphertext;
+    }
+    return data.len - pad;
 }
 
 const max_modulus_bits = 4096;

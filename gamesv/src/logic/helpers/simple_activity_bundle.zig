@@ -4,13 +4,20 @@ const common = @import("common");
 const mem = @import("../../mem.zig");
 const Assets = @import("../../data/Assets.zig");
 const ActivityProgressInfo = @import("../../fs/ActivityProgressInfo.zig");
+const InventoryInfo = @import("../../fs/InventoryInfo.zig");
 const activity_progress = @import("activity_progress.zig");
 const Reward = @import("reward.zig");
 const Connection = @import("../../network/Connection.zig");
+const quest_reward = @import("quest_reward.zig");
+const EventQueue = @import("../EventQueue.zig");
+const file_util = @import("../../fs/file_util.zig");
 const PlayerBasicComponent = @import("../component/player/PlayerBasicComponent.zig");
 const PlayerInventoryComponent = @import("../component/player/PlayerInventoryComponent.zig");
 const PlayerQuestComponent = @import("../component/player/PlayerQuestComponent.zig");
 const PlayerSideQuestComponent = @import("../component/player/PlayerSideQuestComponent.zig");
+const PlayerRoleComponent = @import("../component/player/PlayerRoleComponent.zig");
+const PlayerWeaponComponent = @import("../component/player/PlayerWeaponComponent.zig");
+const PlayerEchoComponent = @import("../component/player/PlayerEchoComponent.zig");
 const LinkageReward = @import("../../data/tables/LinkageReward.zig");
 const NewbieCourseV2 = @import("../../data/tables/NewbieCourseV2.zig");
 const NewbieMainActTab = @import("../../data/tables/NewbieMainActTab.zig");
@@ -301,8 +308,12 @@ pub fn claimRoleGive(
     assets: *const Assets,
     conn: *Connection,
     io: std.Io,
+    events: *EventQueue,
     basic_comp: *PlayerBasicComponent,
     inventory_comp: *PlayerInventoryComponent,
+    role_comp: *PlayerRoleComponent,
+    weapon_comp: *PlayerWeaponComponent,
+    echo_comp: *PlayerEchoComponent,
     player_id: i32,
     activity_id: i32,
 ) !pb.ErrorCode {
@@ -313,12 +324,16 @@ pub fn claimRoleGive(
         return .TrackMoonPhaseActivityNoOpen;
     }
     if (row.DropId <= 0) return .TrackMoonPhaseDataNoConfig;
+    // HD-06: PopularityNeed is a threshold check and is never deducted.
+    if (row.PopularityNeed > 0 and InventoryInfo.normalItemCount(inventory_comp.info, 17) < row.PopularityNeed) {
+        return .TrackMoonPhaseNoPolulary;
+    }
 
-    var info = loadInfo(fs, alloc.arena, player_id);
+    const info = loadInfo(fs, alloc.arena, player_id);
     if (ActivityProgressInfo.get(info, activity_id, group_role_give, activity_id, 0) > 0) {
         return .TrackMoonPhaseRewarded;
     }
-    info = try activity_progress.set(
+    const next_info = try activity_progress.set(
         alloc.arena,
         info,
         activity_id,
@@ -326,11 +341,66 @@ pub fn claimRoleGive(
         activity_id,
         1,
     );
-    if (!saveInfo(fs, alloc.arena, player_id, info)) return .InternalError;
-    _ = conn;
-    _ = io;
-    _ = basic_comp;
-    _ = inventory_comp;
+
+    const package = assets.tables.drop_package.getDataById(row.DropId) orelse {
+        return .TrackMoonPhaseDataNoConfig;
+    };
+    var stage = try quest_reward.initStaged(alloc.gpa, inventory_comp, basic_comp);
+    defer quest_reward.deinitStage(&stage, alloc.gpa);
+
+    var granted = false;
+    var iterator = package.DropPreview.map.iterator();
+    while (iterator.next()) |entry| {
+        const item_id = entry.key_ptr.*;
+        if (item_id <= 0) continue;
+        const raw = entry.value_ptr.*;
+        const is_role = assets.tables.role_info.getDataById(item_id) != null;
+        if (!is_role and raw <= 0) continue;
+        const count: i32 = if (raw > 0) raw else 1;
+        try quest_reward.grantStagedItem(
+            alloc,
+            fs,
+            assets,
+            events,
+            role_comp,
+            weapon_comp,
+            &stage,
+            item_id,
+            count,
+        );
+        granted = true;
+    }
+    if (!granted) {
+        return .TrackMoonPhaseDataNoConfig;
+    }
+
+    const save = FileSystem.Save{
+        .path = try std.fmt.allocPrint(alloc.arena, "player/{d}/{s}", .{ player_id, ActivityProgressInfo.data_path }),
+        .content = try file_util.serializeZon(alloc.arena, next_info),
+    };
+    try quest_reward.commitStage(
+        alloc,
+        fs,
+        assets,
+        events,
+        inventory_comp,
+        basic_comp,
+        role_comp,
+        weapon_comp,
+        &stage,
+        &.{save},
+    );
+    try quest_reward.pushOutcome(&stage.out, conn, alloc, io, basic_comp);
+    quest_reward.pushNewRoles(
+        alloc,
+        conn,
+        io,
+        assets,
+        role_comp,
+        weapon_comp,
+        echo_comp,
+        stage.out.new_roles.items,
+    );
     return .Success;
 }
 
@@ -376,6 +446,7 @@ pub fn claimLinkageCheckIn(
         try rows.append(alloc.arena, row);
     }
 
+    var items: std.ArrayList(Reward.Item) = .empty;
     for (rows.items) |row| {
         info = try activity_progress.set(
             alloc.arena,
@@ -385,24 +456,22 @@ pub fn claimLinkageCheckIn(
             row.Id,
             1,
         );
-    }
-    if (!saveInfo(fs, alloc.arena, player_id, info)) return .InternalError;
-
-    for (rows.items) |row| {
         const drop_id = if (check_in_type == 1) row.KeepDropId else row.DropId;
-        Reward.grantReward(
-            fs,
-            conn,
-            io,
-            alloc,
-            assets,
-            inventory_comp,
-            basic_comp,
-            drop_id,
-        ) catch |err| {
-            log.err("failed to grant linkage check-in reward {d}: {t}", .{ drop_id, err });
-        };
+        var resolved: std.ArrayList(Reward.Item) = .empty;
+        try Reward.resolveRewardAtWorldLevel(assets, drop_id, basic_comp.info.attributes.cur_world_level, &resolved, alloc.arena);
+        for (resolved.items) |it| {
+            if (it.id > 0 and it.count > 0) try items.append(alloc.arena, it);
+        }
     }
+    if (items.items.len == 0) {
+        if (!saveInfo(fs, alloc.arena, player_id, info)) return .InternalError;
+        return .Success;
+    }
+    const save = activity_progress.prepareSave(alloc.arena, player_id, info) catch return .InternalError;
+    Reward.grantItems(fs, conn, io, alloc, assets, inventory_comp, basic_comp, activity_id, items.items, save) catch |err| {
+        log.err("failed to commit linkage check-in rewards: {t}", .{err});
+        return .InternalError;
+    };
     return .Success;
 }
 
@@ -436,19 +505,20 @@ pub fn claimNewBieCourse(
         level,
         1,
     );
-    if (!saveInfo(fs, alloc.arena, player_id, info)) return .InternalError;
-
-    Reward.grantReward(
-        fs,
-        conn,
-        io,
-        alloc,
-        assets,
-        inventory_comp,
-        basic_comp,
-        row.Reward,
-    ) catch |err| {
-        log.err("failed to grant newbie course reward {d}: {t}", .{ row.Reward, err });
+    var items: std.ArrayList(Reward.Item) = .empty;
+    var resolved: std.ArrayList(Reward.Item) = .empty;
+    try Reward.resolveRewardAtWorldLevel(assets, row.Reward, basic_comp.info.attributes.cur_world_level, &resolved, alloc.arena);
+    for (resolved.items) |it| {
+        if (it.id > 0 and it.count > 0) try items.append(alloc.arena, it);
+    }
+    if (items.items.len == 0) {
+        if (!saveInfo(fs, alloc.arena, player_id, info)) return .InternalError;
+        return .Success;
+    }
+    const save = activity_progress.prepareSave(alloc.arena, player_id, info) catch return .InternalError;
+    Reward.grantItems(fs, conn, io, alloc, assets, inventory_comp, basic_comp, row.Reward, items.items, save) catch |err| {
+        log.err("failed to commit newbie course reward {d}: {t}", .{ row.Reward, err });
+        return .InternalError;
     };
     return .Success;
 }
@@ -500,6 +570,7 @@ pub fn claimNewbieCourseV2(
         try rows.append(alloc.arena, row);
     }
 
+    var items: std.ArrayList(Reward.Item) = .empty;
     for (rows.items) |row| {
         info = try activity_progress.set(
             alloc.arena,
@@ -509,23 +580,21 @@ pub fn claimNewbieCourseV2(
             row.TargetLevel,
             1,
         );
+        var resolved: std.ArrayList(Reward.Item) = .empty;
+        try Reward.resolveRewardAtWorldLevel(assets, row.Reward, basic_comp.info.attributes.cur_world_level, &resolved, alloc.arena);
+        for (resolved.items) |it| {
+            if (it.id > 0 and it.count > 0) try items.append(alloc.arena, it);
+        }
     }
-    if (!saveInfo(fs, alloc.arena, player_id, info)) return .InternalError;
-
-    for (rows.items) |row| {
-        Reward.grantReward(
-            fs,
-            conn,
-            io,
-            alloc,
-            assets,
-            inventory_comp,
-            basic_comp,
-            row.Reward,
-        ) catch |err| {
-            log.err("failed to grant newbie course v2 reward {d}: {t}", .{ row.Reward, err });
-        };
+    if (items.items.len == 0) {
+        if (!saveInfo(fs, alloc.arena, player_id, info)) return .InternalError;
+        return .Success;
     }
+    const save = activity_progress.prepareSave(alloc.arena, player_id, info) catch return .InternalError;
+    Reward.grantItems(fs, conn, io, alloc, assets, inventory_comp, basic_comp, activity_id, items.items, save) catch |err| {
+        log.err("failed to commit newbie course v2 rewards: {t}", .{err});
+        return .InternalError;
+    };
     return .Success;
 }
 
@@ -578,6 +647,7 @@ pub fn claimNewbieMainScore(
         try rows.append(alloc.arena, row);
     }
 
+    var items: std.ArrayList(Reward.Item) = .empty;
     for (rows.items) |row| {
         info = try activity_progress.set(
             alloc.arena,
@@ -587,23 +657,20 @@ pub fn claimNewbieMainScore(
             row.Id,
             1,
         );
+        var resolved: std.ArrayList(Reward.Item) = .empty;
+        try Reward.resolveRewardAtWorldLevel(assets, row.DropId, basic_comp.info.attributes.cur_world_level, &resolved, alloc.arena);
+        for (resolved.items) |it| {
+            if (it.id > 0 and it.count > 0) try items.append(alloc.arena, it);
+        }
     }
-    if (!saveInfo(fs, alloc.arena, player_id, info)) return .InternalError;
-
-    for (rows.items) |row| {
-        Reward.grantReward(
-            fs,
-            conn,
-            io,
-            alloc,
-            assets,
-            inventory_comp,
-            basic_comp,
-            row.DropId,
-        ) catch |err| {
-            log.err("failed to grant newbie main score reward {d}: {t}", .{ row.DropId, err });
-            return .NewBieMainlineRewardDropFail;
-        };
+    if (items.items.len == 0) {
+        if (!saveInfo(fs, alloc.arena, player_id, info)) return .InternalError;
+        return .Success;
     }
+    const save = activity_progress.prepareSave(alloc.arena, player_id, info) catch return .InternalError;
+    Reward.grantItems(fs, conn, io, alloc, assets, inventory_comp, basic_comp, activity_id, items.items, save) catch |err| {
+        log.err("failed to commit newbie main score rewards: {t}", .{err});
+        return .NewBieMainlineRewardDropFail;
+    };
     return .Success;
 }

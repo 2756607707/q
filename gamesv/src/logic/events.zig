@@ -122,6 +122,8 @@ pub const GameplayTagChange = struct {
 
 pub const ChatCommandResponse = struct { content: []const u8 };
 
+// Quest engine events. The 3.8 tree carried these too; the 4.0 baseline had
+// them removed with the whole quest engine, so they come back with the port.
 pub const QuestTick = struct {
     now_ms: i64,
 };

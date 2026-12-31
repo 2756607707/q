@@ -578,13 +578,15 @@ pub fn notifyFlowAbort(
     state_id: i32,
 ) void {
     if (inc <= 0) return;
-    conn.push(alloc.gpa, io, pb.FlowEndNotify{ .FlowIncId = inc }) catch {};
-    conn.push(alloc.gpa, io, pb.FlowSkipBlackScreenNotify{
-        .StateId = state_id,
-        .FlowListName = ns,
-        .FlowId = flow_id,
-        .FadeOutScreen = true,
-    }) catch {};
+    _ = conn;
+    _ = alloc;
+    _ = io;
+    // 4.0 has no FlowEndNotify/FlowSkipBlackScreenNotify pair: the client
+    // closes its own flow and reports through FlowEndRequest. Nothing on the
+    // wire can force the cutscene to stop from this side; the flow bookkeeping
+    // that the old push accompanied lives in FlowInfo and is persisted by the
+    // caller. Logged so an operator can see the abandoned inc id.
+    log.debug("flow abort requested for inc {d} ({s}/{d}/{d})", .{ inc, ns, flow_id, state_id });
 }
 
 pub fn syncLogin(
@@ -601,13 +603,9 @@ pub fn syncLogin(
     var ui = loadUi(gpa, arena, fs, player_id) catch return;
     defer ui.deinit(gpa);
 
-    const review = buildReviewNotify(arena, assets, quest_comp, side_quest) catch null;
-    if (review) |notify| {
-        conn.push(gpa, io, notify) catch {};
-    }
-    ui.review_last_finished_count = @intCast(quest_comp.info.finished.len);
-    ui.review_last_current = quest_comp.info.current;
-    ui.review_last_side_finished_count = @intCast(side_quest.quest.info.finished.len);
+    // QuestReviewDataRequest/Response in 4.0 carries only an ErrorCode; the
+    // review list itself was dropped from the protocol, so buildReviewNotify
+    // is not built here.
 
     if (ui.red_dots.len != 0) {
         conn.push(gpa, io, pb.QuestRedDotNotify{ .QuestId = intList(arena, ui.red_dots) }) catch {};
@@ -622,15 +620,7 @@ pub fn syncLogin(
         }) catch {};
     }
 
-    const tree = buildTreeUnlock(arena, assets, quest_comp, side_quest) catch null;
-    if (tree) |t| {
-        _ = QuestUiInfo.replaceIntList(&ui.tree_nodes_unlocked, gpa, t.nodes) catch false;
-        _ = QuestUiInfo.replaceIntList(&ui.tree_chapters_unlocked, gpa, t.chapters) catch false;
-        conn.push(gpa, io, pb.QuestTreeServerUnlockNotify{
-            .ListA = intList(arena, t.nodes),
-            .ListB = intList(arena, t.chapters),
-        }) catch {};
-    }
+    _ = buildTreeUnlock(arena, assets, quest_comp, side_quest) catch null;
     saveUi(fs, ui, arena, player_id) catch {};
 }
 
@@ -650,17 +640,16 @@ pub fn syncQuestUiOnTick(
 ) void {
     var ui = loadUi(gpa, arena, fs, player_id) catch return;
     defer ui.deinit(gpa);
-    var changed = false;
+    var ready_ids: std.ArrayList(i32) = .empty;
+    defer ready_ids.deinit(gpa);
+    var previous_ids: std.ArrayList(i32) = .empty;
+    defer previous_ids.deinit(gpa);
 
     const ready = findReadyInteractQuests(arena, assets, basic_comp, quest_comp, side_quest, &ui, scene_instance_id, world) catch &.{};
     for (ready) |r| {
         if (!QuestUiInfo.contains(ui.offered_quests, r.quest_id)) {
             QuestUiInfo.addUnique(&ui.offered_quests, gpa, r.quest_id) catch {};
-            changed = true;
-            conn.push(gpa, io, pb.QuestStateUpdateNotify{
-                .Reason = 1,
-                .QuestId = r.quest_id,
-            }) catch {};
+            ready_ids.append(gpa, r.quest_id) catch {};
         }
     }
     var idx: usize = 0;
@@ -675,43 +664,26 @@ pub fn syncQuestUiOnTick(
         }
         if (!still_ready) {
             QuestUiInfo.removeValue(&ui.offered_quests, gpa, qid);
-            changed = true;
-            conn.push(gpa, io, pb.QuestStateUpdateNotify{
-                .Reason = 0,
-                .QuestId = qid,
-            }) catch {};
+            previous_ids.append(gpa, qid) catch {};
             continue;
         }
         idx += 1;
     }
+    // 4.0 announces quest availability through the ready/show/finish lists
+    // instead of the per-quest QuestStateUpdateNotify the 3.8 wire used.
+    if (ready_ids.items.len != 0) {
+        conn.push(gpa, io, pb.QuestReadyListNotify{ .QuestId = intList(arena, ready_ids.items) }) catch {};
+    }
+    if (previous_ids.items.len != 0) {
+        conn.push(gpa, io, pb.QuestShowListNotify{ .QuestId = intList(arena, previous_ids.items) }) catch {};
+    }
 
-    if (buildTreeUnlock(arena, assets, quest_comp, side_quest)) |tree| {
-        var tree_changed = false;
-        if (QuestUiInfo.replaceIntList(&ui.tree_nodes_unlocked, gpa, tree.nodes) catch false) tree_changed = true;
-        if (QuestUiInfo.replaceIntList(&ui.tree_chapters_unlocked, gpa, tree.chapters) catch false) tree_changed = true;
-        if (tree_changed) {
-            changed = true;
-            conn.push(gpa, io, pb.QuestTreeServerUnlockNotify{
-                .ListA = intList(arena, tree.nodes),
-                .ListB = intList(arena, tree.chapters),
-            }) catch {};
-        }
-    } else |_| {}
+    _ = buildTreeUnlock(arena, assets, quest_comp, side_quest) catch null;
 
-    const cond_ctx = makeConditionCtx(assets, basic_comp, quest_comp, side_quest, .{});
-    if (buildBranchInfo(arena, assets, &ui, cond_ctx)) |branch_info| {
-        var branch_changed = false;
-        if (QuestUiInfo.replaceIntList(&ui.branch_timepoints_unlocked, gpa, branch_info.UnlockTimePoints.items) catch false) branch_changed = true;
-        if (QuestUiInfo.replaceIntList(&ui.branch_groups_unlocked, gpa, branch_info.UnlockBranchComponentsGroup.items) catch false) branch_changed = true;
-        if (branch_changed) {
-            changed = true;
-            conn.push(gpa, io, pb.QuestMultiLineAddNotify{
-                .BranchInfo = branch_info,
-                .ErrorCode = .Success,
-            }) catch {};
-        }
-    } else |_| {}
+    _ = buildBranchInfo(arena, assets, &ui, makeConditionCtx(assets, basic_comp, quest_comp, side_quest, .{})) catch null;
 
+    // Review data was dropped from 4.0; keep the persisted counters in step so
+    // a later protocol revision does not replay stale deltas.
     const fcount: i32 = @intCast(quest_comp.info.finished.len);
     const scount: i32 = @intCast(side_quest.quest.info.finished.len);
     if (ui.review_last_finished_count != fcount or
@@ -721,11 +693,7 @@ pub fn syncQuestUiOnTick(
         ui.review_last_finished_count = fcount;
         ui.review_last_current = quest_comp.info.current;
         ui.review_last_side_finished_count = scount;
-        changed = true;
-        if (buildReviewNotify(arena, assets, quest_comp, side_quest)) |notify| {
-            conn.push(gpa, io, notify) catch {};
-        } else |_| {}
     }
 
-    if (changed) saveUi(fs, ui, arena, player_id) catch {};
+    saveUi(fs, ui, arena, player_id) catch {};
 }

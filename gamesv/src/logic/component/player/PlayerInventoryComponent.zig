@@ -17,16 +17,17 @@ pub fn init(gpa: Allocator, fs: *FileSystem, assets: *const Assets, player_id: i
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    var info = try file_util.loadZon(
+    const loaded = try file_util.loadZon(
         InventoryInfo,
         gpa,
         arena,
         fs,
         "player/{}/{s}",
         .{ player_id, InventoryInfo.data_path },
-    ) orelse InventoryInfo{};
+    );
+    var info = loaded orelse InventoryInfo{};
 
-    if (info.isEmpty()) {
+    if (loaded == null) {
         try InventoryHelper.addDefaultProgressionItems(&info, gpa, assets);
         const path = try std.fmt.allocPrint(arena, "player/{}/{s}", .{ player_id, InventoryInfo.data_path });
         const serialized = try file_util.serializeZon(arena, info);

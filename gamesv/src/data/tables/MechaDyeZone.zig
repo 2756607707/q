@@ -1,0 +1,3 @@
+Id: i32,
+Name: []const u8,
+Icon: []const u8,

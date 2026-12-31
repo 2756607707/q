@@ -54,6 +54,9 @@ equipped_stickers: []i32 = &.{},
 equipped_decorations: []i32 = &.{},
 presets: []Preset = &.{},
 next_preset_id: i32 = 1,
+// One-key level rewards are recorded here before their drop packages are
+// handed out; entries survive a failed payout so the next claim retries them.
+pending_level_grants: []i32 = &.{},
 
 pub fn defaultSceneId(assets: *const Assets) i32 {
     for (assets.tables.motor_scene.items) |scene| {
@@ -181,6 +184,28 @@ pub fn addDefaults(info: *MotorInfo, gpa: Allocator, assets: *const Assets) !voi
     info.owned_frames = try owned_frames.toOwnedSlice(gpa);
     info.equipped_stickers = try zeroList(gpa, assets.tables.motor_sticker_part.items.len);
     info.equipped_decorations = try zeroList(gpa, assets.tables.motor_decorations_part.items.len);
+}
+
+pub fn removePendingLevelGrant(info: *MotorInfo, gpa: Allocator, level_id: i32) !void {
+    var index: ?usize = null;
+    for (info.pending_level_grants, 0..) |pending, i| {
+        if (pending == level_id) {
+            index = i;
+            break;
+        }
+    }
+    const i = index orelse return;
+    const rest_len = info.pending_level_grants.len - 1;
+    if (rest_len == 0) {
+        gpa.free(info.pending_level_grants);
+        info.pending_level_grants = &.{};
+        return;
+    }
+    const next = try gpa.alloc(i32, rest_len);
+    @memcpy(next[0..i], info.pending_level_grants[0..i]);
+    @memcpy(next[i..], info.pending_level_grants[i + 1 ..]);
+    gpa.free(info.pending_level_grants);
+    info.pending_level_grants = next;
 }
 
 pub fn maxLevel(assets: *const Assets) i32 {

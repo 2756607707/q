@@ -670,7 +670,7 @@ fn runActions(
 
         if (action.ActionRemoveTagCount) |tag| {
             if (tag.Count == -1) {
-                clearTag(comp, tag.TagId);
+                try clearTag(comp, gpa, tag.TagId);
             } else if (tag.Count > 0) {
                 try updateTagCount(comp, gpa, tag.TagId, -tag.Count);
             }
@@ -781,9 +781,12 @@ fn appendLifecycleEffect(comp: anytype, gpa: mem.Allocator, effect: Types.Lifecy
 fn updateTagCount(comp: anytype, gpa: mem.Allocator, tag_id: i64, delta: i32) !void {
     for (comp.tags) |*tag| {
         if (tag.id != tag_id) continue;
-        const count = @as(i64, tag.count) + delta;
+        const old_count = tag.count;
+        const count = @as(i64, old_count) + delta;
         if (count > std.math.maxInt(i32)) return error.FsmTagCountOverflow;
-        tag.count = if (count > 0) @intCast(count) else 0;
+        const new_count: i32 = if (count > 0) @intCast(count) else 0;
+        tag.count = new_count;
+        try comp.recordTagDelta(gpa, tag_id, old_count, new_count);
         return;
     }
 
@@ -795,12 +798,15 @@ fn updateTagCount(comp: anytype, gpa: mem.Allocator, tag_id: i64, delta: i32) !v
     tags[old_tags.len] = .{ .id = tag_id, .count = delta };
     gpa.free(old_tags);
     comp.tags = tags;
+    try comp.recordTagDelta(gpa, tag_id, 0, delta);
 }
 
-fn clearTag(comp: anytype, tag_id: i64) void {
+fn clearTag(comp: anytype, gpa: mem.Allocator, tag_id: i64) !void {
     for (comp.tags) |*tag| {
         if (tag.id == tag_id) {
+            const old_count = tag.count;
             tag.count = 0;
+            try comp.recordTagDelta(gpa, tag_id, old_count, 0);
             return;
         }
     }
@@ -966,8 +972,9 @@ fn removePass(comp: anytype, gpa: mem.Allocator, key: Types.ConditionKey) !void 
         try pass_pool.append(gpa, entry);
     }
 
+    const next = try pass_pool.toOwnedSlice(gpa);
     gpa.free(comp.pass_pool);
-    comp.pass_pool = try pass_pool.toOwnedSlice(gpa);
+    comp.pass_pool = next;
 }
 
 fn removePassesForExitedPath(

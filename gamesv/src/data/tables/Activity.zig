@@ -1,13 +1,10 @@
 Id: i32,
 Type: i32,
 OpenType: i32,
-Sort: i32 = 0,
-PermanentSort: i32 = 0,
-PreConditionGroupId: i64 = 0,
-PreOpenCondition: i32 = 0,
 HideActivity: bool = false,
-ShowTabTime: bool = true,
-TimeShowId: i32 = 0,
-Name: []const u8 = "",
-Title: []const u8 = "",
-Desc: []const u8 = "",
+PreConditionGroupId: i32 = 0,
+PreOpenCondition: i32 = 0,
+// Quest ids that must be finished before the activity tab shows as open
+// (drives CheckActivityState's status ladder; see ActivityBaseData.js
+// GetActivityOpenStatus in the client).
+PreShowGuideQuest: []const i32 = &.{},

@@ -107,8 +107,9 @@ pub fn ensureDefaultPhantomSkins(info: *CosmeticInfo, gpa: Allocator, assets: *c
         return false;
     }
 
+    const next = try phantom_skins.toOwnedSlice(gpa);
     if (info.phantom_skins.len != 0) gpa.free(info.phantom_skins);
-    info.phantom_skins = try phantom_skins.toOwnedSlice(gpa);
+    info.phantom_skins = next;
     return true;
 }
 

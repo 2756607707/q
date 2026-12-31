@@ -11,7 +11,9 @@ const Connection = @import("../../network/Connection.zig");
 const attributes = @import("../helpers/attributes.zig");
 const buff_handlers = @import("buff.zig");
 const BuffTimerScheduler = @import("../schedulers/BuffTimerScheduler.zig");
+const fsm_tags = @import("../helpers/fsm_tags.zig");
 
+const refill_retry_ms: i64 = 1000;
 const FsmQuery = Scene.Query(&.{
     Entity,
     *Entity.FsmComponent,
@@ -22,7 +24,7 @@ const FsmQuery = Scene.Query(&.{
     ?*Entity.PartComponent,
 });
 
-fn recoverBrokenBar(scene: *Scene, id: i64, rage: bool, conn: *Connection, fs: *FileSystem, alloc: mem.Alloc, io: std.Io) !void {
+fn recoverBrokenBar(scene: *Scene, id: i64, rage: bool, conn: *Connection, fs: *FileSystem, alloc: mem.Alloc, io: std.Io, now_ms: i64) !void {
     const index = scene.net_id_map.get(id) orelse return;
     const config = scene.entities.items(.config)[index];
     if (config.entity_type != .monster) return;
@@ -36,7 +38,15 @@ fn recoverBrokenBar(scene: *Scene, id: i64, rage: bool, conn: *Connection, fs: *
     if (config.config_id == 310000014 and rage) {
         if (scene.entities.items(.fsm)[index]) |*fsm| {
             const state = fsm.currentState(35) orelse 0;
-            if (state >= 38 and state <= 48) return;
+            if (state >= 38 and state <= 48) {
+                const retry_due = std.math.add(i64, now_ms, refill_retry_ms) catch std.math.maxInt(i64);
+                try scene.fsm_wakes.upsert(alloc.gpa, .{
+                    .entity_id = id,
+                    .kind = .rage_refill,
+                    .due_ms = retry_due,
+                });
+                return;
+            }
         }
     }
     const changed = try attributes.change_attr(attr, bar, .Override, .Current, full, alloc);
@@ -61,7 +71,7 @@ pub fn handleFsmWake(
 
     while (scene.fsm_wakes.popDue(now_ms)) |due| {
         switch (due.kind) {
-            .hardness_refill, .rage_refill => try recoverBrokenBar(scene, due.entity_id, due.kind == .rage_refill, conn, fs, alloc, io),
+            .hardness_refill, .rage_refill => try recoverBrokenBar(scene, due.entity_id, due.kind == .rage_refill, conn, fs, alloc, io, now_ms),
             .root_timer => try scene.markFsmRootDirty(
                 alloc.gpa,
                 due.entity_id,
@@ -71,11 +81,24 @@ pub fn handleFsmWake(
             .pending_timeout, .paralysis => try scene.queueFsmSync(alloc.gpa, due.entity_id),
             .delayed_suicide => {
                 const item = query.byNetId(due.entity_id) orelse continue;
-                const entity, const fsm, _, _, _, _, _ = item;
+                const entity, const fsm, const attribute, _, _, _, _ = item;
                 try fsm.initRuntime(alloc.gpa, now_ms);
                 if (!fsm.consumeDelayedSuicide(due.fsm_id, due.due_ms)) continue;
+                try scene.syncFsmDeadlines(alloc.gpa, entity.net_id, fsm);
+                try events.deque.ensureUnusedCapacity(events.arena, 1);
+                if (!try scene.markEntityDead(alloc.gpa, entity.net_id)) continue;
 
+                const config_id = scene.entities.items(.config)[entity.index].config_id;
+                try events.enqueue(.quest_entity_dead, .{
+                    .config_id = config_id,
+                    .net_id = entity.net_id,
+                });
                 var death_data: std.ArrayList(pb.CombatReceiveData) = .empty;
+                if (attribute) |attr| {
+                    const changes = try attributes.change_attr(attr, .Life, .Override, .Current, 0, alloc);
+                    try attributes.generate_attr_messages(&death_data, entity.net_id, attr, &changes, alloc, io);
+                    try scene.saveComponents(fs, alloc.gpa, entity, &.{Entity.AttributeComponent});
+                }
                 try death_data.append(alloc.arena, .{ .Message = .{ .CombatNotifyData = .{
                     .CombatCommon = .{ .EntityId = entity.net_id },
                     .Message = .{ .EntityLivingStatusNotify = .{
@@ -86,12 +109,6 @@ pub fn handleFsmWake(
                 try scene.setBattleEntityActive(alloc.gpa, entity.net_id, false);
                 _ = try scene.appendBattleStateNotify(alloc.arena, &death_data);
                 try conn.push(alloc.gpa, io, pb.CombatReceivePackNotify{ .Data = death_data });
-                try scene.syncFsmDeadlines(alloc.gpa, entity.net_id, fsm);
-                const config_id = scene.entities.items(.config)[entity.index].config_id;
-                events.enqueue(.quest_entity_dead, .{
-                    .config_id = config_id,
-                    .net_id = entity.net_id,
-                }) catch {};
             },
             .delayed_destroy => {
                 const item = query.byNetId(due.entity_id) orelse continue;
@@ -135,6 +152,7 @@ pub fn handleFsmWake(
             fsm.finishTick(now_ms);
         }
         try scene.syncFsmDeadlines(alloc.gpa, entity.net_id, fsm);
+        try fsm_tags.flushBindTagNotifies(entity.net_id, fsm, tags, conn, alloc, io);
     }
 
     if (data.items.len != 0) {
@@ -150,8 +168,8 @@ pub fn handleFsmServerAction(
     buff_timers: *BuffTimerScheduler,
     alloc: mem.Alloc,
     io: std.Io,
+    quest_comp: *@import("../component/player/PlayerQuestComponent.zig"),
     query: FsmQuery,
-    assets: *const Assets,
 ) !void {
     const item = query.byNetId(event.data.entity.net_id) orelse return;
     const entity, const fsm, const attribute, const buffs, _, const tags, const parts = item;
@@ -166,16 +184,6 @@ pub fn handleFsmServerAction(
         },
         .cue_paralysis => {
             const now_ms = std.Io.Clock.awake.now(io).toMilliseconds();
-            // Bound buff 70051 is persistent, so the instant-effect path never
-            // installs its recovery speed. The timer resets the rate on expiry.
-            if (attribute) |attr| {
-                const recovery = assets.tables.buff.getDataById(70051) orelse return;
-                const rate = attr.attributes[@intFromEnum(pb.EAttributeType.ParalysisTimeRecover)].current;
-                if (rate == 0 and recovery.ModifierMagnitude.len != 0) {
-                    const changed = try attributes.change_attr(attr, .ParalysisTimeRecover, .Override, .Current, recovery.ModifierMagnitude[0], alloc);
-                    try pushAttributeChanges(entity.net_id, attr, &changed, conn, alloc, io);
-                }
-            }
             fsm.activateParalysis(now_ms);
             try scene.queueFsmSync(alloc.gpa, entity.net_id);
         },
@@ -184,7 +192,7 @@ pub fn handleFsmServerAction(
             if (buffs) |buff_comp| {
                 const handles = try alloc.arena.alloc(i32, buff_comp.fight_buff_infos.len);
                 for (buff_comp.fight_buff_infos, 0..) |buff, index| handles[index] = buff.HandleId;
-                try buff_handlers.removeBuffHandles(entity, handles, buff_comp, conn, events, alloc, buff_timers, io);
+                try buff_handlers.removeBuffHandles(entity, handles, buff_comp, conn, events, alloc, buff_timers, scene, quest_comp, io);
             }
             try scene.markFsmDirty(
                 alloc.gpa,
@@ -289,6 +297,11 @@ fn applyInstanceState(
         if (old_tag == tag_id) return;
     }
     fsm.instance_state_tag = tag_id;
+    std.log.scoped(.route_trace).info("tag_change source=fsm_state entity={d} old_tag={d} new_tag={d}", .{
+        entity.net_id,
+        if (previous) |old_tag| old_tag else 0,
+        tag_id,
+    });
 
     if (tags) |tag_comp| {
         if (previous) |old_tag| try tag_comp.removeGameplayTag(alloc.gpa, old_tag);

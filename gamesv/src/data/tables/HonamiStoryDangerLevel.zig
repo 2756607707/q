@@ -1,0 +1,15 @@
+const IntMap = @import("int_map.zig").IntMap;
+
+Id: i32,
+ActivityId: i32 = 0,
+Level: i32 = 0,
+MonsterEnhanceLevel: i32 = 0,
+ConsumeItems: IntMap(i32, i32) = .{},
+SafeLeavePrice: i32 = 0,
+AddDropLevel: i32 = 0,
+DangerLv: i32 = 0,
+PollutionGroup: i32 = 0,
+LvShow: i32 = 0,
+FallQuaId: []const u8 = "",
+HightQuality: i32 = 0,
+BoZaiTalk: i32 = 0,

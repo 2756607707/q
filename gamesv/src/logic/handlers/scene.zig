@@ -13,52 +13,28 @@ const SceneInstance = @import("../../fs/SceneInstance.zig");
 const Connection = @import("../../network/Connection.zig");
 const BuffTimerScheduler = @import("../schedulers/BuffTimerScheduler.zig");
 const DirtySaveQueue = @import("../schedulers/DirtySaveQueue.zig");
-const energy_persist = @import("../helpers/energy_persist.zig");
 const PlayerBasicComponent = @import("../component/player/PlayerBasicComponent.zig");
 const PlayerSceneComponent = @import("../component/player/PlayerSceneComponent.zig");
 const PlayerRoleComponent = @import("../component/player/PlayerRoleComponent.zig");
 const PlayerWeaponComponent = @import("../component/player/PlayerWeaponComponent.zig");
 const PlayerMotorComponent = @import("../component/player/PlayerMotorComponent.zig");
 const PlayerEchoComponent = @import("../component/player/PlayerEchoComponent.zig");
-const PlayerQuestComponent = @import("../component/player/PlayerQuestComponent.zig");
-const PlayerSideQuestComponent = @import("../component/player/PlayerSideQuestComponent.zig");
-const PlayerInventoryComponent = @import("../component/player/PlayerInventoryComponent.zig");
-const PlayerWorldComponent = @import("../component/player/PlayerWorldComponent.zig");
-const PlayerDungeonComponent = @import("../component/player/PlayerDungeonComponent.zig");
-const quest_runner = @import("../quest_runner.zig");
+const PlayerMechaComponent = @import("../component/player/PlayerMechaComponent.zig");
 const file_util = @import("../../fs/file_util.zig");
 const FormationInfo = @import("../../fs/FormationInfo.zig");
 const RoleInfo = @import("../../fs/RoleInfo.zig");
 const autopilot = @import("../helpers/autopilot.zig");
 const Entity = Scene.Entity;
 const Io = std.Io;
+const quest_runner = @import("../quest_runner.zig");
+const PlayerQuestComponent = @import("../component/player/PlayerQuestComponent.zig");
+const PlayerSideQuestComponent = @import("../component/player/PlayerSideQuestComponent.zig");
+const PlayerInventoryComponent = @import("../component/player/PlayerInventoryComponent.zig");
+const PlayerWorldComponent = @import("../component/player/PlayerWorldComponent.zig");
+const PlayerDungeonComponent = @import("../component/player/PlayerDungeonComponent.zig");
 const lahai_roi_dungeon_id = 906;
 const roulette_slot_count = 8;
-
-fn ensureValidFormation(formation_info: *FormationInfo, sex: i32) void {
-    const first = &formation_info.formations[0];
-    const is_empty = for (first.roles) |maybe_role| {
-        if (maybe_role != null) break false;
-    } else true;
-
-    if (is_empty) {
-        const main_role_id: i32 = if (sex == 1) 1501 else 1502;
-        const starter_roles = [_]i32{ main_role_id, 1402, 1202 };
-        first.cur_role = main_role_id;
-        for (starter_roles, 0..) |role_id, i| {
-            first.roles[i] = .{
-                .role_id = role_id,
-                .entity_id = -1,
-                .on_stage_without_control = false,
-            };
-        }
-        formation_info.cur_formation = 0;
-    } else if (formation_info.cur_formation < 0 or
-        formation_info.cur_formation >= 20)
-    {
-        formation_info.cur_formation = 0;
-    }
-}
+const fresh_player = @import("../helpers/fresh_player.zig");
 
 fn rouletteSkillIds(arena: std.mem.Allocator, ids: []const i32) !std.ArrayList(i32) {
     const items = try arena.alloc(i32, roulette_slot_count);
@@ -175,6 +151,11 @@ pub fn exploreSkillNotify(alloc: mem.Alloc, scene: *Scene, conn: *Connection, io
         .ExtraItemId = scene.explore_tools_info.motorcycle_extra_item_id,
         .ExploreSkill = scene.explore_tools_info.active_motorcycle_skill,
     });
+    try roulette_info.append(alloc.gpa, .{
+        .SkillIds = try rouletteSkillIds(alloc.arena, scene.explore_tools_info.mecha_roulette),
+        .ExtraItemId = scene.explore_tools_info.mecha_extra_item_id,
+        .ExploreSkill = scene.explore_tools_info.active_mecha_skill,
+    });
 
     const vision_explore_notify: pb.VisionExploreSkillNotify = .{
         .ExploreSkill = scene.explore_tools_info.active_explore_skill,
@@ -190,8 +171,8 @@ pub fn exploreSkillNotify(alloc: mem.Alloc, scene: *Scene, conn: *Connection, io
 }
 
 fn has_scene_data(fs: *FileSystem, arena: std.mem.Allocator, player_id: i32) bool {
-    const path = std.fmt.allocPrint(arena, "state/player/{d}/scene", .{player_id}) catch return false;
-    const dir = std.Io.Dir.cwd().openDir(fs.io, path, .{ .iterate = true }) catch return false;
+    const path = std.fmt.allocPrint(arena, "player/{d}/scene", .{player_id}) catch return false;
+    const dir = fs.root_dir.openDir(fs.io, path, .{ .iterate = true }) catch return false;
     defer dir.close(fs.io);
     var it = dir.iterate();
     while (it.next(fs.io) catch return false) |entry| {
@@ -209,8 +190,8 @@ pub fn onInitialSceneJoin(
     assets: *const Assets,
     scene_comp: *PlayerSceneComponent,
     role_comp: *PlayerRoleComponent,
-    basic_comp: *const PlayerBasicComponent,
     weapon_comp: *PlayerWeaponComponent,
+    basic_comp: *PlayerBasicComponent,
     cur_scene: *?Scene,
     buff_timers: *BuffTimerScheduler,
     dirty_saves: *DirtySaveQueue,
@@ -221,7 +202,7 @@ pub fn onInitialSceneJoin(
     const now_ms = (Io.Clock.awake).now(io).toMilliseconds();
 
     if (cur_scene.*) |*active_scene| {
-        try energy_persist.persistTeam(role_comp, active_scene, dirty_saves, alloc.gpa, now_ms);
+        try dirty_saves.captureWorldEnergy(alloc.gpa, active_scene, assets, role_comp, now_ms);
         try DirtySaveQueue.saveAllBuffs(
             alloc.gpa,
             fs,
@@ -291,9 +272,8 @@ pub fn onInitialSceneJoin(
         };
     }
 
-    if (no_scene_data) {
+    if (no_scene_data and scene.explore_tools_info.unlocked_explore_skills.len == 0) {
         // The first Scene. Basic data should be initialized.
-
         scene.explore_tools_info.unlocked_explore_skills = blk: {
             var list: std.ArrayList(i32) = .empty;
             for (assets.tables.explore_tools.items) |tool| {
@@ -303,30 +283,15 @@ pub fn onInitialSceneJoin(
             }
             break :blk try list.toOwnedSlice(alloc.gpa);
         };
-
-        scene.explore_tools_info.roulette = blk: {
-            const default_roulette: []const i32 = &.{ 6002, 1001, 1007 };
-            const additional_roulette: []const i32 = &.{ 1015, 1029, 1009 };
-
-            var list: std.ArrayList(i32) = .empty;
-            for (default_roulette) |skill_id| {
-                try list.append(alloc.gpa, skill_id);
-            }
-            for (assets.tables.explore_tools.items) |tool| {
-                if (std.mem.indexOfScalar(i32, additional_roulette, tool.PhantomSkillId) != null) {
-                    try list.append(alloc.gpa, tool.PhantomSkillId);
-                }
-            }
-            while (list.items.len < roulette_slot_count) {
-                try list.append(alloc.gpa, 0);
-            }
-            break :blk try list.toOwnedSlice(alloc.gpa);
-        };
-
-        scene.explore_tools_info.motorcycle_roulette = try alloc.gpa.dupe(i32, &[_]i32{ 6001, 6003, 6007, 6011, 6012, 6020, 0, 0 });
+        if (scene.explore_tools_info.roulette.len == 0)
+            scene.explore_tools_info.roulette = try alloc.gpa.dupe(i32, &[_]i32{ 6002, 1001, 1007, 1015, 1029, 1009, 7013, 0 });
+        if (scene.explore_tools_info.motorcycle_roulette.len == 0)
+            scene.explore_tools_info.motorcycle_roulette = try alloc.gpa.dupe(i32, &[_]i32{ 6001, 6003, 6007, 6011, 6012, 6020, 1029, 0 });
+        if (scene.explore_tools_info.mecha_roulette.len == 0)
+            scene.explore_tools_info.mecha_roulette = try alloc.gpa.dupe(i32, &[_]i32{ 7007, 7009, 7011, 6003, 0, 0, 1029, 0 });
     }
 
-    ensureValidFormation(&scene.formation_info, basic_comp.info.attributes.sex);
+    fresh_player.ensureValidFormation(&scene.formation_info, assets, basic_comp.info.attributes.sex);
 
     const new_scene_now_ms = (Io.Clock.awake).now(io).toMilliseconds();
     try buff_timers.ensureAllRegistered(alloc.gpa, &scene, assets, new_scene_now_ms);
@@ -338,22 +303,11 @@ pub fn onInitialSceneJoin(
     cur_scene.* = scene;
 }
 
-fn mainlineUsesScene(assets: *const Assets, alloc: mem.Alloc, quest: *const Assets.StoryPlan.Quest, scene_id: i32) bool {
-    for (quest.steps) |step| {
-        if (step.scene_id == scene_id) return true;
-        inline for (.{ step.flows, step.enter_flows, step.finish_flows }) |flows| {
-            for (flows) |flow| {
-                const key = std.fmt.allocPrint(alloc.arena, "{s}_{d}", .{ flow.ns, flow.id }) catch return false;
-                const row = assets.tables.flow.getDataById(key) orelse continue;
-                if (row.DungeonId == scene_id) return true;
-            }
-        }
-    }
-    return false;
-}
-
 pub fn notifyJoinScene(
     event: EventQueue.Dequeue(.scene_switch),
+    dungeon_comp: *PlayerDungeonComponent,
+    quest_comp: *PlayerQuestComponent,
+    side_quest: *PlayerSideQuestComponent,
     events: *EventQueue,
     fs: *FileSystem,
     assets: *const Assets,
@@ -366,25 +320,12 @@ pub fn notifyJoinScene(
     weapon_comp: *PlayerWeaponComponent,
     motor_comp: *PlayerMotorComponent,
     echo_comp: *PlayerEchoComponent,
+    mecha_comp: *PlayerMechaComponent,
     scene: *Scene,
     buff_timers: *BuffTimerScheduler,
-    quest_comp: *PlayerQuestComponent,
     io: Io,
 ) !void {
     const log = std.log.scoped(.scene_join);
-    // A mainline quest that is currently running owns the cast of every scene
-    // it visits, not only the two rooms that were patched for one quest. The
-    // ambient spawner must stay out of NPC slots that the story stages, or the
-    // same speaker reappears at each alternate position it was authored for.
-    scene.story_interior = false;
-    if (quest_comp.active) {
-        if (assets.story.get(quest_comp.info.current)) |quest| {
-            if (!quest.side) {
-                scene.story_interior = quest.dungeon == scene.instance_id or mainlineUsesScene(assets, alloc, quest, scene.instance_id);
-            }
-        }
-    }
-    scene.plot_party = .{ .roles = role_comp, .weapons = weapon_comp, .echoes = echo_comp };
     try exploreSkillNotify(alloc, scene, conn, io);
     var scene_info: pb.SceneInformation = .{
         .InstanceId = scene.instance_id,
@@ -394,22 +335,10 @@ pub fn notifyJoinScene(
         .SceneBulletOwnerId = 2, // todo: unhardcode this
     };
 
-    const map_time = scene.instance.map_time;
-    var default_init_minutes: i32 = 9 * 60;
-    if (assets.tables.time_of_day.getDataById(1)) |row| {
-        if (row.InitTime >= 0) default_init_minutes = row.InitTime;
-    }
-    const bounded_init = @mod(@max(default_init_minutes, 0), 24 * 60);
-    const use_reported_time = map_time.owner_clock_time_span > 0;
-    if (!use_reported_time) scene.instance.map_time = .{
-        .hour = @divTrunc(bounded_init, 60),
-        .minute = @mod(bounded_init, 60),
-        .owner_clock_time_span = std.Io.Clock.real.now(io).toMilliseconds(),
-    };
     scene_info.TimeInfo = .{
-        .Hour = if (use_reported_time) map_time.hour else @divTrunc(bounded_init, 60),
-        .Minute = if (use_reported_time) map_time.minute else @mod(bounded_init, 60),
-        .OwnerTimeClockTimeSpan = map_time.owner_clock_time_span,
+        .Hour = scene.instance.map_time.hour,
+        .Minute = scene.instance.map_time.minute,
+        .OwnerTimeClockTimeSpan = scene.instance.map_time.owner_clock_time_span,
     };
 
     const instance_dungeon = assets.tables.instance_dungeon.getDataById(scene_comp.last_scene_info.instance_id) orelse {
@@ -428,13 +357,22 @@ pub fn notifyJoinScene(
         if (scene_player.id == player_id.id) {
             var fight_role_groups: std.ArrayList(pb.FightRoleInfos) = .empty;
 
-            const formation = &scene.formation_info.formations[@intCast(scene.formation_info.cur_formation)];
+            const cur_idx = std.math.cast(usize, scene.formation_info.cur_formation) orelse 0;
+            const formation = &scene.formation_info.formations[if (cur_idx < scene.formation_info.formations.len) cur_idx else 0];
             var infos: pb.FightRoleInfos = .{
                 .GroupType = scene_player.group_type,
                 .CurRole = formation.cur_role,
                 .LivingStatus = .Alive, // TODO: keep track of this
             };
 
+            const player_scene_entity = try PlayerEntityTemplates.createPlayerSceneEntity(
+                fs,
+                scene,
+                alloc,
+                player_id.id,
+                assets,
+            );
+            _ = try PlayerEntityTemplates.createSceneBattleEntity(fs, scene, alloc, player_id.id, assets);
             const motorcycle_entity = try PlayerEntityTemplates.createMotorcycleEntity(
                 fs,
                 scene,
@@ -443,7 +381,6 @@ pub fn notifyJoinScene(
                 assets,
                 motor_comp,
             );
-            const player_scene_entity = try PlayerEntityTemplates.createPlayerSceneEntity(fs, scene, alloc, player_id.id, assets, motorcycle_entity.net_id);
             _ = try PlayerEntityTemplates.ensureMotorcycleCompanionEntity(
                 fs,
                 scene,
@@ -453,7 +390,47 @@ pub fn notifyJoinScene(
                 motorcycle_entity,
                 player_scene_entity,
             );
-            _ = try PlayerEntityTemplates.createSceneBattleEntity(fs, scene, alloc, player_id.id, assets);
+            const MechaJoin = struct { Entity, i32 };
+            const mecha_result: ?MechaJoin = blk: {
+                if (mecha_comp.info.equipped_model == 0) break :blk null;
+                const created = RoleEntityTemplates.createMechaEntity(
+                    fs,
+                    scene,
+                    alloc,
+                    player_id.id,
+                    assets,
+                    role_comp,
+                    weapon_comp,
+                    echo_comp,
+                    mecha_comp,
+                    instance_dungeon,
+                ) catch |err| switch (err) {
+                    error.MechaModelNotFound,
+                    error.MechaSuitNotFound,
+                    error.MechaRoleNotOwned,
+                    error.MechaWeaponNotFound,
+                    => break :blk null,
+                    else => return err,
+                };
+                break :blk created;
+            };
+
+            const slice = scene.entities.slice();
+            var followers_buf: std.ArrayList(Entity.FollowerComponent.Entry) = .empty;
+            try followers_buf.ensureTotalCapacity(alloc.gpa, 8);
+            followers_buf.appendAssumeCapacity(.{ .Type = @intFromEnum(pb.FollowerType.EPlayerFollowerDefault) });
+            followers_buf.appendAssumeCapacity(.{ .Type = @intFromEnum(pb.FollowerType.EPlayerFollowerExploreSkill) });
+            followers_buf.appendAssumeCapacity(.{ .Type = @intFromEnum(pb.FollowerType.EPlayerFollowerAuxiliary) });
+            followers_buf.appendAssumeCapacity(.{ .Type = @intFromEnum(pb.FollowerType.EPlayerFollowerSpecialItem) });
+            followers_buf.appendAssumeCapacity(.{ .Type = @intFromEnum(pb.FollowerType.EPlayerFollowerMax) });
+            followers_buf.appendAssumeCapacity(.{ .Type = @intFromEnum(pb.FollowerType.EPlayerFollowerMotor), .EntityId = motorcycle_entity.net_id });
+            if (mecha_result) |mecha| {
+                followers_buf.appendAssumeCapacity(.{ .Type = @intFromEnum(pb.FollowerType.EPlayerFollowerMecha), .EntityId = mecha[0].net_id });
+            }
+            const followers = try followers_buf.toOwnedSlice(alloc.gpa);
+            slice.items(.follower)[player_scene_entity.index].?.list = followers;
+            const storage = scene.entities.get(player_scene_entity.index);
+            try storage.save(alloc.arena, fs, player_id.id, scene.instance_id);
 
             for (&formation.roles) |*maybe_role| if (maybe_role.*) |*role| {
                 const entity = try RoleEntityTemplates.createRoleEntity(
@@ -475,6 +452,14 @@ pub fn notifyJoinScene(
                     .OnStageWithoutControl = role.on_stage_without_control,
                 });
             };
+
+            if (mecha_result) |mecha| {
+                try infos.FightRoleInfos.append(alloc.arena, .{
+                    .RoleId = mecha[1],
+                    .EntityId = mecha[0].net_id,
+                    .OnStageWithoutControl = false,
+                });
+            }
 
             try fight_role_groups.append(alloc.arena, infos);
 
@@ -524,6 +509,10 @@ pub fn notifyJoinScene(
     }
 
     scene_info.AoiData = aoi;
+    const sent_layer = if (scene_info.InstanceId == 1541)
+        try quest_runner.applyVaultLayers(&scene_info, alloc.arena, quest_runner.returningToVault(dungeon_comp), quest_comp.info.hasFinished(122000010) or side_quest.quest.info.hasFinished(122000010))
+    else
+        try quest_runner.applyRouteLayers(&scene_info, alloc.arena);
 
     try conn.push(alloc.gpa, io, pb.JoinSceneNotify{
         .MaxEntityId = 0,
@@ -531,6 +520,7 @@ pub fn notifyJoinScene(
         .TransitionOption = .{},
     });
 
+    scene.sent_route_layer = sent_layer;
     try events.enqueue(.after_scene_join, .{
         .pending_flow = event.data.pending_flow,
     });
@@ -588,6 +578,7 @@ pub fn formationUpdateNotify(
                         .MaxHp = attribute_comp.attributes[@intFromEnum(pb.EAttributeType.LifeMax)].current,
                         .CurHp = attribute_comp.attributes[@intFromEnum(pb.EAttributeType.Life)].current,
                         .Level = attribute_comp.attributes[@intFromEnum(pb.EAttributeType.Lv)].current,
+                        .SkillBranchId = role_info.skill_branch,
                         .RoleSkinId = role_info.role_skin_id,
                         .WeaponBreachLevel = weapon_info.breach,
                         .WeaponId = weapon_info.id,
@@ -656,7 +647,16 @@ pub fn afterSceneJoin(
     inventory_comp: *PlayerInventoryComponent,
     world_comp: *PlayerWorldComponent,
     dungeon_comp: *PlayerDungeonComponent,
+    role_comp: *PlayerRoleComponent,
+    weapon_comp: *PlayerWeaponComponent,
+    echo_comp: *PlayerEchoComponent,
 ) !void {
+    if (assets.tables.instance_dungeon.getDataById(scene.instance_id)) |inst|
+        try dungeon_comp.joinScene(fs, alloc.arena, scene.instance_id, inst.InstType);
+    // The client's LevelPlayModel drops its whole processing set ($pi) on every
+    // scene (re)join, so the server's mirror must start empty too; otherwise a
+    // play entered before this join would never be re-announced.
+    world_comp.level_play_inside_now.clearRetainingCapacity();
     try conn.push(alloc.gpa, io, pb.AfterJoinSceneNotify{});
     try conn.push(alloc.gpa, io, pb.SwitchBattleModeNotify{});
     try notifyTransportRoadways(fs, alloc, scene, conn, assets, io);
@@ -677,54 +677,30 @@ pub fn afterSceneJoin(
     });
     try events.enqueue(.update_formations, .{});
 
+    // The client's FormationAttributeModel.OnInit seeds every attribute from
+    // db_formationproperty (InitValue/InitMax/InitRecoveryRate) and then
+    // Time-advances Value by Speed = InitRecoveryRate.  Sending the table
+    // rows is what keeps the stamina gauge and the ascent bar in step; the
+    // previous hand-written trio had a fake Max (24000) for Id 1 whose real
+    // InitMax is 14000, so the bar could never fill correctly.
     var formation_attrs: std.ArrayList(pb.FormationAttr) = .empty;
-    try formation_attrs.appendSlice(alloc.arena, &.{
-        .{ .AttrId = 1, .Ratio = 2400, .BaseMaxValue = 24000, .MaxValue = 24000, .CurrentValue = 22000 },
-        .{ .AttrId = 10, .Ratio = 2400, .BaseMaxValue = 7000, .MaxValue = 15000, .CurrentValue = 7000 },
-        .{ .AttrId = 14, .Ratio = 0, .BaseMaxValue = 10000, .MaxValue = 10000, .CurrentValue = 10000 },
-    });
+    for (assets.tables.formation_property.items) |row| {
+        try formation_attrs.append(alloc.arena, .{
+            .AttrId = row.Id,
+            .Ratio = row.InitRecoveryRate,
+            .BaseMaxValue = row.InitMax,
+            .MaxValue = row.InitMax,
+            .CurrentValue = row.InitValue,
+        });
+    }
     const formation_attr_notify: pb.FormationAttrNotify = .{
         .Duration = 1534854458,
         .FormationAttrs = formation_attrs,
     };
     try conn.push(alloc.gpa, io, formation_attr_notify);
 
-    if (!conn.patches_sent) {
-    const no_uid_watermark = try Io.Dir.readFileAlloc(Io.Dir.cwd(), fs.io, "assets/scripts/join_scene_patches/uid_watermark.js", alloc.gpa, Io.Limit.unlimited);
-    defer alloc.gpa.free(no_uid_watermark);
-
-    const uid_str = try std.fmt.allocPrint(alloc.gpa, "{d}", .{player_id.id});
-    defer alloc.gpa.free(uid_str);
-
-    const watermark_js = try std.mem.replaceOwned(u8, alloc.gpa, no_uid_watermark, "{PLR_UID}", uid_str);
-    defer alloc.gpa.free(watermark_js);
-    try conn.push(alloc.gpa, io, pb.JSPatchNotify{ .Content = watermark_js });
-
-    const patch_files = [_][]const u8{
-        "assets/scripts/join_scene_patches/goon_camera.js",
-        "assets/scripts/join_scene_patches/camera_bindata.js",
-        // "assets/scripts/join_scene_patches/focus_frame.js", // camera patch v2
-        "assets/scripts/join_scene_patches/censorshipfix.js",
-        "assets/scripts/join_scene_patches/debug_disable.js",
-        "assets/scripts/join_scene_patches/main_watermask_disable.js",
-        "assets/scripts/join_scene_patches/flight_fix.js",
-        "assets/scripts/join_scene_patches/motorcycle.js",
-        "assets/scripts/join_scene_patches/global_spawn.js",
-        "assets/scripts/join_scene_patches/red_dot_remover.js",
-        "assets/scripts/join_scene_patches/chat_limit.js",
-        "assets/scripts/join_scene_patches/lily_is_cute.js",
-        "assets/scripts/join_scene_patches/net_probe.js",
-    };
-
-    for (patch_files) |path| {
-        const content = try Io.Dir.readFileAlloc(Io.Dir.cwd(), fs.io, path, alloc.gpa, Io.Limit.unlimited);
-        defer alloc.gpa.free(content);
-        try conn.push(alloc.gpa, io, pb.JSPatchNotify{ .Content = content });
-    }
-    conn.patches_sent = true;
-    }
-
-    // shitty solution for a shitty problem...
+    // Keep stock client presentation. No optional join-time JS patches.
+    _ = player_id;
     if (event.data.pending_flow) |flow| {
         try conn.push(alloc.gpa, io, pb.FlowStartNotify{
             .FlowIncId = flow.inc_id,
@@ -733,6 +709,10 @@ pub fn afterSceneJoin(
             .StateId = flow.state,
         });
     }
+
+    // The story engine stages its own cast, so it needs the player components
+    // the plot party swaps between.
+    scene.plot_party = .{ .roles = role_comp, .weapons = weapon_comp, .echoes = echo_comp };
 
     if (assets.story.quests.len != 0) {
         const quest_ctx: quest_runner.Ctx = .{

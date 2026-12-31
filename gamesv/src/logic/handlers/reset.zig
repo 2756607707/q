@@ -123,7 +123,7 @@ fn pushDungeonEnterInfos(
             .ChallengedTimes = dungeonEnterEffectiveCount(info, assets, row.Id, now),
         });
     }
-    try conn.push(alloc.gpa, io, pb.InstDataUpdateNotify{ .EnterInfos = list });
+    try conn.push(alloc.gpa, io, pb.InstDataNotify{ .EnterInfos = list });
 }
 
 pub fn onDailyResetDue(

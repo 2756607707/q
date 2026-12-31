@@ -1,5 +1,0 @@
-Id: i32,
-ActivityId: i32 = 0,
-Reward: i32 = 0,
-NeedMoonNum: i32 = 0,
-ItemId: i32 = 0,

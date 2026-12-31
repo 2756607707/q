@@ -1,4 +1,3 @@
-const std = @import("std");
 Id: i32,
 EntityConfigId: i32 = 0,
 NpcEntityConfigId: i32 = 0,

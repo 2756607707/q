@@ -108,6 +108,7 @@ pub fn claimRewards(
         try rows.append(alloc.arena, row);
     }
 
+    var items: std.ArrayList(Reward.Item) = .empty;
     for (rows.items) |row| {
         info = try activity_progress.set(
             alloc.arena,
@@ -117,33 +118,36 @@ pub fn claimRewards(
             row.Id,
             1,
         );
-    }
-    activity_progress.save(fs, alloc.arena, player_id, info) catch |err| {
-        log.err("failed to save time point reward state for player {d}: {t}", .{ player_id, err });
-        return .InternalError;
-    };
-
-    for (rows.items) |row| {
         for (row.Rewards) |entry| {
             if (entry.Item1 <= 0 or entry.Item2 <= 0) continue;
-            Reward.grantItem(
-                fs,
-                conn,
-                io,
-                alloc,
-                assets,
-                inventory_comp,
-                basic_comp,
-                entry.Item1,
-                entry.Item2,
-            ) catch |err| {
-                log.err("failed to grant time point reward item {d}x{d}: {t}", .{
-                    entry.Item1,
-                    entry.Item2,
-                    err,
-                });
-            };
+            try items.append(alloc.arena, .{ .id = entry.Item1, .count = entry.Item2 });
         }
     }
+    if (items.items.len == 0) {
+        activity_progress.save(fs, alloc.arena, player_id, info) catch |err| {
+            log.err("failed to save time point reward state for player {d}: {t}", .{ player_id, err });
+            return .InternalError;
+        };
+        return .Success;
+    }
+    const save = activity_progress.prepareSave(alloc.arena, player_id, info) catch |err| {
+        log.err("failed to prepare time point reward state for player {d}: {t}", .{ player_id, err });
+        return .InternalError;
+    };
+    Reward.grantItems(
+        fs,
+        conn,
+        io,
+        alloc,
+        assets,
+        inventory_comp,
+        basic_comp,
+        activity_id,
+        items.items,
+        save,
+    ) catch |err| {
+        log.err("failed to commit time point reward for player {d}: {t}", .{ player_id, err });
+        return .InternalError;
+    };
     return .Success;
 }

@@ -1,0 +1,15 @@
+const IntMap = @import("int_map.zig").IntMap;
+
+Id: i32,
+ActivityId: i32 = 0,
+PreId: []const i32 = &.{},
+EffectIds: []const i32 = &.{},
+Area: i32 = 0,
+Type: i32 = 0,
+IndexId: i32 = 0,
+IndexSortId: i32 = 0,
+ConsumeItems: IntMap(i32, i32) = .{},
+Icon: []const u8 = "",
+GreyIcon: []const u8 = "",
+Name: []const u8 = "",
+Desc: []const u8 = "",

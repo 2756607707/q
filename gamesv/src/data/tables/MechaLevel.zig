@@ -1,0 +1,18 @@
+const MechaProp = @import("MechaProp.zig");
+
+Id: i32,
+ModelId: i32,
+Level: i32,
+Exp: i32,
+RewardId: i32,
+GrowthProp: []const MechaProp,
+SprintSpeed: f32,
+FlightSpeed: f32,
+SuspensionSpeed: f32,
+KineticEnergyReserves: f32,
+SprintKineticEnergyConsumptionRate: f32,
+FlightKineticEnergyConsumptionRate: f32,
+SuspensionKineticEnergyConsumptionRate: f32,
+KineticEnergyRecoveryRate: f32,
+KineticEnergyRecoveryCooldownTime: f32,
+LevelCap: i32,

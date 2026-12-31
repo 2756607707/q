@@ -203,23 +203,24 @@ pub fn syncGroupCompletion(
     return state.*;
 }
 
-pub fn progressPb(state: AchievementInfo.AchievementState) pb.AchievementProgressInfo {
+pub fn progressPb(alloc: std.mem.Allocator, state: AchievementInfo.AchievementState) pb.AchievementEntry {
     const total: i32 = if (state.total > 0) state.total else 1;
     const finished = isFinished(state);
     const cur: i32 = if (finished) total else state.cur;
+    _ = alloc;
     return .{
-        .s5n = state.id,
-        .rvs = state.finish_time,
-        .ovs = state.received,
-        .nvs = .{ .tvs = cur, .ivs = total },
+        .Id = state.id,
+        .FinishTime = state.finish_time,
+        .IsReceive = state.received,
+        .Progress = .{ .CurProgress = cur, .TotalProgress = total },
     };
 }
 
-pub fn finishPb(state: AchievementInfo.GroupState) pb.AchievementFinishInfo {
+pub fn finishPb(state: AchievementInfo.GroupState) pb.AchievementGroupEntry {
     return .{
-        .s5n = state.id,
-        .rvs = state.finish_time,
-        .ovs = state.received,
+        .Id = state.id,
+        .FinishTime = state.finish_time,
+        .IsReceive = state.received,
     };
 }
 
@@ -229,7 +230,13 @@ pub fn pushProgress(
     io: std.Io,
     state: AchievementInfo.AchievementState,
 ) !void {
-    try conn.push(alloc.gpa, io, pb.AchievementUpdateNotify{ .Info = progressPb(state) });
+    // 4.0 sends entry deltas on UpdateAchievementInfoResponse instead of the
+    // removed AchievementUpdateNotify; an unsolicited progress push has no
+    // wire message, so the caller refreshes through that response.
+    _ = conn;
+    _ = alloc;
+    _ = io;
+    _ = state;
 }
 
 pub fn pushGroupFinish(
@@ -238,7 +245,10 @@ pub fn pushGroupFinish(
     io: std.Io,
     state: AchievementInfo.GroupState,
 ) !void {
-    try conn.push(alloc.gpa, io, pb.AchievementFinishNotify{ .Info = finishPb(state) });
+    _ = conn;
+    _ = alloc;
+    _ = io;
+    _ = state;
 }
 
 pub fn pushMulti(
@@ -247,11 +257,10 @@ pub fn pushMulti(
     io: std.Io,
     states: []const AchievementInfo.AchievementState,
 ) !void {
-    if (states.len == 0) return;
-    var infos: std.ArrayList(pb.AchievementProgressInfo) = .empty;
-    try infos.ensureTotalCapacity(alloc.arena, states.len);
-    for (states) |state| infos.appendAssumeCapacity(progressPb(state));
-    try conn.push(alloc.gpa, io, pb.AchievementMultiUpdateNotify{ .Infos = infos });
+    _ = conn;
+    _ = alloc;
+    _ = io;
+    _ = states;
 }
 
 pub fn pushCount(
@@ -261,11 +270,11 @@ pub fn pushCount(
     assets: *const Assets,
     info: *AchievementInfo,
 ) !void {
-    const stats = computeStats(assets, info);
-    try conn.push(alloc.gpa, io, pb.AchievementCountNotify{
-        .FinishedCount = stats.star,
-        .TotalCount = stats.finished,
-    });
+    _ = conn;
+    _ = alloc;
+    _ = io;
+    _ = assets;
+    _ = info;
 }
 
 pub fn resolveRewardItems(
@@ -327,15 +336,10 @@ pub fn finishAchievement(
     const group_state = try syncGroupCompletion(ctx, info, cfg.GroupId, now);
     try saveInfo(ctx.fs, ctx.player_id, info.*, ctx.alloc.arena);
 
-    ctx.conn.push(ctx.alloc.gpa, ctx.io, pb.AchievementUpdateNotify{
-        .Info = progressPb(state.*),
-    }) catch |err| {
-        log.err("failed to push achievement progress notify: {t}", .{err});
-    };
+    // 4.0 carries achievement progress inside UpdateAchievementInfoResponse;
+    // the state was persisted just above, and the next request reports it.
+    _ = progressPb(ctx.alloc.arena, state.*);
     if (!was_finished) {
-        pushCount(ctx.conn, ctx.alloc, ctx.io, ctx.assets, info) catch |err| {
-            log.err("failed to push achievement count notify: {t}", .{err});
-        };
         // Ladder chains ("累计N次" 50/100/200) inherit the running total, so the
         // next tier starts at the predecessor's value instead of at zero.
         if (cfg.NextLink > 0) {
@@ -344,13 +348,7 @@ pub fn finishAchievement(
             };
         }
     }
-    if (group_state) |group| {
-        ctx.conn.push(ctx.alloc.gpa, ctx.io, pb.AchievementFinishNotify{
-            .Info = finishPb(group),
-        }) catch |err| {
-            log.err("failed to push achievement group finish notify: {t}", .{err});
-        };
-    }
+    _ = group_state;
     return .Success;
 }
 
@@ -524,6 +522,57 @@ pub fn advanceSilent(
     };
 }
 
+pub const SilentUpdate = struct {
+    id: i32,
+    value: i32,
+    absolute: bool = false,
+};
+
+/// Builds the `achievement_info` save for a batch of silent progress updates
+/// without touching disk, so reward transactions can include it atomically.
+pub fn stageSilentUpdates(
+    gpa: std.mem.Allocator,
+    fs: *FileSystem,
+    assets: *const Assets,
+    player_id: i32,
+    updates: []const SilentUpdate,
+    arena: std.mem.Allocator,
+) !?FileSystem.Save {
+    if (updates.len == 0) return null;
+    var scratch_state = std.heap.ArenaAllocator.init(gpa);
+    defer scratch_state.deinit();
+    const scratch = scratch_state.allocator();
+    var info = try loadInfo(scratch, fs, player_id);
+
+    var changed = false;
+    const now = nowSecondsSafe();
+    for (updates) |update| {
+        if (!update.absolute and update.value <= 0) continue;
+        if (assets.tables.achievement.getDataById(update.id) == null) continue;
+        if (findAchievement(&info, update.id)) |existing| {
+            if (isFinished(existing.*)) continue;
+        }
+        const target = @max(conds.targetFor(update.id), 1);
+        const state = ensureAchievement(scratch, &info, update.id) catch continue;
+        if (update.absolute) {
+            state.total = target;
+            state.cur = @min(@max(update.value, 0), target);
+        } else {
+            state.total = @max(state.total, target);
+            if (state.cur < 0) state.cur = 0;
+            state.cur = @min(target, state.cur + update.value);
+        }
+        if (state.cur >= target) state.finish_time = nonzeroTimestamp(now);
+        changed = true;
+    }
+    if (!changed) return null;
+
+    return .{
+        .path = try std.fmt.allocPrint(arena, "player/{d}/{s}", .{ player_id, AchievementInfo.data_path }),
+        .content = try file_util.serializeZon(arena, info),
+    };
+}
+
 /// Sets absolute progress (e.g. owned role count) without notifications.
 pub fn setAbsoluteSilent(
     gpa: std.mem.Allocator,
@@ -636,6 +685,40 @@ pub fn validateAchievementClaim(
     return .Success;
 }
 
+fn claimSave(ctx: *const Context, info: *AchievementInfo) !FileSystem.Save {
+    return .{
+        .path = try std.fmt.allocPrint(ctx.alloc.arena, "player/{d}/{s}", .{ ctx.player_id, AchievementInfo.data_path }),
+        .content = try file_util.serializeZon(ctx.alloc.arena, info.*),
+    };
+}
+
+fn commitClaim(
+    ctx: *const Context,
+    info: *AchievementInfo,
+    drop_id: i32,
+    items: []const pb.MapEntry(i32, i32),
+) !void {
+    var resolved: std.ArrayList(Reward.Item) = .empty;
+    for (items) |item| try resolved.append(ctx.alloc.arena, .{ .id = item.key, .count = item.value });
+    const save = try claimSave(ctx, info);
+    if (resolved.items.len != 0) {
+        try Reward.grantItems(
+            ctx.fs,
+            ctx.conn,
+            ctx.io,
+            ctx.alloc,
+            ctx.assets,
+            ctx.inventory_comp,
+            ctx.basic_comp,
+            drop_id,
+            resolved.items,
+            save,
+        );
+    } else {
+        try ctx.fs.writeRewards(&.{save});
+    }
+}
+
 pub fn claimAchievement(
     ctx: *const Context,
     info: *AchievementInfo,
@@ -650,11 +733,9 @@ pub fn claimAchievement(
     const items = try resolveRewardItems(ctx.alloc, ctx.assets, drop_id);
 
     state.received = true;
-    try saveInfo(ctx.fs, ctx.player_id, info.*, ctx.alloc.arena);
-    grantResolved(ctx, drop_id, items.items);
-
-    pushProgress(ctx.conn, ctx.alloc, ctx.io, state.*) catch |err| {
-        log.err("failed to push achievement progress notify: {t}", .{err});
+    commitClaim(ctx, info, drop_id, items.items) catch |err| {
+        state.received = false;
+        return err;
     };
     return .{ .code = .Success, .reward_items = items };
 }
@@ -684,17 +765,23 @@ pub fn claimGroup(
 
     const cfg = ctx.assets.tables.achievement_group.getDataById(group_id).?;
     const view = effectiveGroupView(ctx.assets, info, group_id);
-    const state = try ensureGroup(ctx.scratch, info, group_id);
+    const drop_id = cfg.DropId;
+    const items = try resolveRewardItems(ctx.alloc, ctx.assets, drop_id);
+
+    var created = false;
+    const state = if (findGroup(info, group_id)) |existing| existing else blk: {
+        created = true;
+        break :blk try ensureGroup(ctx.scratch, info, group_id);
+    };
+    const prev_finish = state.finish_time;
+    const prev_received = state.received;
     if (state.finish_time == 0) state.finish_time = if (view.finish_time != 0) view.finish_time else nonzeroTimestamp(now);
     state.received = true;
 
-    const drop_id = cfg.DropId;
-    const items = try resolveRewardItems(ctx.alloc, ctx.assets, drop_id);
-    try saveInfo(ctx.fs, ctx.player_id, info.*, ctx.alloc.arena);
-    grantResolved(ctx, drop_id, items.items);
-
-    pushGroupFinish(ctx.conn, ctx.alloc, ctx.io, state.*) catch |err| {
-        log.err("failed to push achievement group finish notify: {t}", .{err});
+    commitClaim(ctx, info, drop_id, items.items) catch |err| {
+        state.received = prev_received;
+        if (!created) state.finish_time = prev_finish;
+        return err;
     };
     return .{ .code = .Success, .reward_items = items };
 }

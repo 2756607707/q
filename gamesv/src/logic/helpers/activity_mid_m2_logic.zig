@@ -9,6 +9,11 @@ const activity_progress = @import("activity_progress.zig");
 const activity_reward = @import("activity_reward.zig");
 const simple_activity2 = @import("simple_activity2.zig");
 const condition_eval = @import("condition_eval.zig");
+const moon_building = @import("moon_building.zig");
+const moon_team = @import("moon_team.zig");
+const MoonTeamInfo = @import("../../fs/MoonTeamInfo.zig");
+const PlayerWorldComponent = @import("../component/player/PlayerWorldComponent.zig");
+const BuildingInfo = @import("../../fs/BuildingInfo.zig");
 
 const log = std.log.scoped(.activity_mid_m2);
 
@@ -37,12 +42,15 @@ pub const group_trackmoon_target_claimed: i32 = 2211;
 pub const group_trackmoon_handbook_claimed: i32 = 2212;
 pub const group_trackmoon_memory: i32 = 2213;
 pub const group_trackmoon_progress: i32 = 2214;
-pub const group_trackmoon_ladder_claimed: i32 = 2217;
 // Memory panel record slots (15206 cases 7/8/9): a {s5n, D8n} pair per slot.
 pub const group_trackmoon_memory_delegation: i32 = 2218;
 pub const group_trackmoon_memory_edit_team: i32 = 2219;
 pub const group_trackmoon_memory_trained_role: i32 = 2220;
 pub const group_trackmoon_delegation_done: i32 = 2221;
+// One-shot invest bit per delegation id. Without it a successful invest refunds
+// the whole stake (Gold=invest) and can be repeated for +EV infinite money; the
+// client only invests once per accepted trip, so a per-row bit matches it.
+pub const group_trackmoon_invested: i32 = 2222;
 pub const group_blackcoast_task_claimed: i32 = 2215;
 pub const group_blackcoast_progress_claimed: i32 = 2216;
 
@@ -247,12 +255,16 @@ pub fn claimAnniversaryRewards(ctx: simple_activity2.Ctx, world: bool, reward_id
     for (seen.items) |rid| {
         info = try activity_progress.set(ctx.alloc.arena, info, activity_id, group, rid, 1);
     }
-    if (!simple_activity2.saveInfo(ctx.fs, ctx.alloc.arena, ctx.player_id, info)) return .InternalError;
-
+    var drop_ids: std.ArrayList(i32) = .empty;
     for (seen.items) |rid| {
         const drop_id = anniversaryDropId(ctx.assets, world, rid);
-        activity_reward.grantDropOrLog(ctx.reward(), drop_id, "anniversary reward");
+        if (drop_id > 0) try drop_ids.append(ctx.alloc.arena, drop_id);
     }
+    const save = activity_progress.prepareSave(ctx.alloc.arena, ctx.player_id, info) catch return .InternalError;
+    _ = activity_reward.grantDropsWithSaves(ctx.reward(), drop_ids.items, &.{save}) catch |err| {
+        log.err("failed to commit anniversary reward: {t}", .{err});
+        return .InternalError;
+    };
     return .Success;
 }
 
@@ -728,9 +740,8 @@ pub fn claimLongShanTasks(ctx: simple_activity2.Ctx, task_ids: []const i32) !pb.
         const stage = ctx.assets.tables.long_shan_stage.getDataById(task.StageId) orelse continue;
         info = try activity_progress.set(ctx.alloc.arena, info, stage.ActivityId, group_longshan_claimed, task_id, 1);
     }
-    if (!simple_activity2.saveInfo(ctx.fs, ctx.alloc.arena, ctx.player_id, info)) return .InternalError;
-
     var affected: std.ArrayList(i32) = .empty;
+    var items: std.ArrayList(activity_reward.ItemGrant) = .empty;
     for (seen.items) |task_id| {
         const task = ctx.assets.tables.long_shan_task.getDataById(task_id) orelse continue;
         const stage = ctx.assets.tables.long_shan_stage.getDataById(task.StageId) orelse continue;
@@ -743,7 +754,6 @@ pub fn claimLongShanTasks(ctx: simple_activity2.Ctx, task_ids: []const i32) !pb.
         }
         if (!present) try affected.append(ctx.alloc.arena, stage.ActivityId);
 
-        var items: std.ArrayList(activity_reward.ItemGrant) = .empty;
         var it = task.TaskReward.map.iterator();
         while (it.next()) |entry| {
             if (entry.key_ptr.* <= 0 or entry.value_ptr.* <= 0) continue;
@@ -752,13 +762,12 @@ pub fn claimLongShanTasks(ctx: simple_activity2.Ctx, task_ids: []const i32) !pb.
                 .count = entry.value_ptr.*,
             });
         }
-        if (items.items.len != 0) {
-            _ = activity_reward.grantItems(ctx.reward(), items.items) catch |err| blk: {
-                log.err("failed to grant longshan task {d} reward: {t}", .{ task_id, err });
-                break :blk false;
-            };
-        }
     }
+    const save = activity_progress.prepareSave(ctx.alloc.arena, ctx.player_id, info) catch return .InternalError;
+    _ = activity_reward.grantItemsWithSaves(ctx.reward(), items.items, &.{save}) catch |err| {
+        log.err("failed to commit longshan task rewards: {t}", .{err});
+        return .InternalError;
+    };
     for (affected.items) |act_id| pushLongShanNotify(ctx, act_id);
     return .Success;
 }
@@ -799,16 +808,20 @@ pub fn claimLongShanScoreRewards(
     for (seen.items) |rid| {
         info = try activity_progress.set(ctx.alloc.arena, info, activity_id, group_longshan_score_claimed, rid, 1);
     }
-    if (!simple_activity2.saveInfo(ctx.fs, ctx.alloc.arena, ctx.player_id, info)) {
-        return .{ .code = .InternalError };
-    }
-
+    var drop_ids: std.ArrayList(i32) = .empty;
     var result: LongShanScoreResult = .{ .code = .Success };
     for (seen.items) |rid| {
         const row = ctx.assets.tables.long_shan_score_reward.getDataById(rid) orelse continue;
-        activity_reward.grantDropOrLog(ctx.reward(), row.DropId, "longshan score reward");
+        if (row.DropId > 0) try drop_ids.append(ctx.alloc.arena, row.DropId);
         try result.claimed_ids.append(ctx.alloc.arena, rid);
     }
+    const save = activity_progress.prepareSave(ctx.alloc.arena, ctx.player_id, info) catch {
+        return .{ .code = .InternalError };
+    };
+    _ = activity_reward.grantDropsWithSaves(ctx.reward(), drop_ids.items, &.{save}) catch |err| {
+        log.err("failed to commit longshan score reward: {t}", .{err});
+        return .{ .code = .InternalError };
+    };
     return result;
 }
 
@@ -816,20 +829,83 @@ pub fn claimLongShanScoreRewards(
 // 2.25 TrackMoonActivity (target / handbook / memory)
 // ---------------------------------------------------------------------------
 
-fn trackMoonCanonicalId(assets: *const Assets) i32 {
+/// Finished TrackMoon entrust ids, the ledger CheckMoonEntrust reads. Mirrors
+/// the delegation-done scan in `queryTrackMoonMemory` / the settle handler.
+pub fn trackMoonEntrustDone(
+    assets: *const Assets,
+    info: ActivityProgressInfo,
+    arena: std.mem.Allocator,
+    canonical: i32,
+) []const i32 {
+    var done: std.ArrayList(i32) = .empty;
+    for (assets.tables.track_moon_entrust.items) |row| {
+        if (simple_activity2.isClaimed(info, canonical, group_trackmoon_delegation_done, row.Id)) {
+            done.append(arena, row.Id) catch return done.items;
+        }
+    }
+    return done.items;
+}
+pub fn trackMoonCanonicalId(assets: *const Assets) i32 {
     return findActivityIdByType(assets, .TrackMoonActivity, 101700001);
 }
 
 fn buildTrackMoon(ctx: simple_activity2.BuildContext) !pb.ActivityTaskData {
     const info = loadBuildInfo(ctx);
     const canonical = trackMoonCanonicalId(ctx.assets);
+    // The panel must agree with the claim gate: an unclaimed target shows
+    // Finish only when its ConditionGroup evaluates, else Running. The
+    // previous "unclaimed means Finish" painted every button blue while the
+    // claim answered ErrMoonActivityReward.
+    var cond = simple_activity2.buildConditionCtx(
+        ctx.assets,
+        ctx.basic_comp orelse return error.MissingBasic,
+        ctx.inventory_comp,
+        ctx.quest_comp,
+        ctx.side_quest_comp,
+        ctx.echo_comp,
+    );
+    cond.dungeon_comp = ctx.dungeon_comp;
+    cond.building_info = if (moon_building.readInfo(ctx.allocator, ctx.fs, ctx.player_id)) |bld|
+        blk: {
+            const slot = ctx.allocator.create(BuildingInfo) catch break :blk null;
+            slot.* = bld;
+            break :blk slot;
+        }
+    else
+        null;
+    cond.moon_team_info = if (moon_team.readInfo(ctx.allocator, ctx.fs, ctx.player_id)) |team|
+        blk: {
+            const slot = ctx.allocator.create(MoonTeamInfo) catch break :blk null;
+            slot.* = team;
+            break :blk slot;
+        }
+    else
+        null;
+    cond.entrust_done = trackMoonEntrustDone(ctx.assets, info, ctx.allocator, canonical);
+    cond.world_comp = blk: {
+        const comp = PlayerWorldComponent.init(ctx.allocator, ctx.fs, ctx.player_id) catch break :blk null;
+        const slot = ctx.allocator.create(PlayerWorldComponent) catch break :blk null;
+        slot.* = comp;
+        break :blk slot;
+    };
     var data: pb.ActivityTaskData = .{};
     for (ctx.assets.tables.track_moon_target.items) |row| {
         const claimed = simple_activity2.isClaimed(info, canonical, group_trackmoon_target_claimed, row.Id);
-        const status: pb.ActivityTaskState = if (claimed) .ActivityTaskTaken else .ActivityTaskFinish;
+        const done = if (claimed)
+            true
+        else if (trackMoonTargetConditionGroup(row)) |cg_id|
+            condition_eval.evaluateGroup(cond, cg_id)
+        else
+            false;
+        const status: pb.ActivityTaskState = if (claimed)
+            .ActivityTaskTaken
+        else if (done)
+            .ActivityTaskFinish
+        else
+            .ActivityTaskRunning;
         try data.ActivityTasks.append(ctx.allocator, .{
             .Id = row.Id,
-            .Current = 1,
+            .Current = if (done) 1 else 0,
             .Target = 1,
             .Status = status,
         });
@@ -840,22 +916,35 @@ fn buildTrackMoon(ctx: simple_activity2.BuildContext) !pb.ActivityTaskData {
 fn pushTrackMoonTargets(ctx: simple_activity2.Ctx) void {
     const info = loadCtxInfo(ctx);
     const canonical = trackMoonCanonicalId(ctx.assets);
-    var list: std.ArrayList(pb.ActPb_j8s) = .empty;
+    var list: std.ArrayList(pb.TrackMoonTarget) = .empty;
     var claimed_count: i32 = 0;
     for (ctx.assets.tables.track_moon_target.items) |row| {
         const claimed = simple_activity2.isClaimed(info, canonical, group_trackmoon_target_claimed, row.Id);
         if (claimed) claimed_count += 1;
+        // Reflect the real condition group so a locked target shows as running
+        // (progress 0/1) instead of Finish; the claim gate above uses the same
+        // predicate, keeping the panel and the server in lockstep.
+        const done = if (trackMoonTargetConditionGroup(row)) |cg_id|
+            condition_eval.evaluateGroup(ctx.conditionCtx(), cg_id)
+        else
+            false;
+        const status: pb.TrackMoonTargetState = if (claimed)
+            .TrackMoonTargetTaken
+        else if (done)
+            .TrackMoonTargetFinish
+        else
+            .TrackMoonTargetRunning;
         list.append(ctx.alloc.arena, .{
-            .F1 = row.Id,
-            .F2 = 1,
-            .F3 = 1,
-            .F4 = if (claimed) 2 else 1,
+            .Id = row.Id,
+            .Current = if (claimed or done) 1 else 0,
+            .Target = 1,
+            .Status = status,
         }) catch |err| {
             log.warn("failed to build trackmoon target list: {t}", .{err});
             return;
         };
     }
-    ctx.conn.push(ctx.alloc.gpa, ctx.io, pb.Act20094Notify{ .F12 = list }) catch |err| {
+    ctx.conn.push(ctx.alloc.gpa, ctx.io, pb.TrackMoonTargetUpdateNotify{ .TrackMoonTargets = list }) catch |err| {
         log.warn("failed to push trackmoon target notify: {t}", .{err});
     };
     ctx.conn.push(ctx.alloc.gpa, ctx.io, pb.MoonChasingTargetGetCountNotify{
@@ -870,17 +959,48 @@ fn claimTrackMoonTargetCore(ctx: simple_activity2.Ctx, target_id: i32, require_a
     if (require_activity > 0 and !activityExistsType(ctx.assets, require_activity, .TrackMoonActivity)) {
         return .ErrMoonActivityOpen;
     }
+    // TrackMoonTarget.TargetName is "ConditionGroup_<id>" and each row resolves
+    // to a real ConditionGroup whose members are all IsClient=false, i.e.
+    // server-owned. Every type those 53 groups use now has an evaluator
+    // (quest state, item ownership, moon buildings, moon team level/attrs,
+    // finished entrusts, popularity band, LevelPlayComplete), so the group is
+    // the completion gate for both the claim and the panel status below.
+    if (trackMoonTargetConditionGroup(row)) |cg_id| {
+        if (!condition_eval.evaluateGroup(ctx.conditionCtx(), cg_id)) return .ErrMoonActivityReward;
+    }
     const canonical = trackMoonCanonicalId(ctx.assets);
     var info = loadCtxInfo(ctx);
     if (simple_activity2.isClaimed(info, canonical, group_trackmoon_target_claimed, target_id)) {
         return .ErrMoonActivityReward;
     }
     info = try activity_progress.set(ctx.alloc.arena, info, canonical, group_trackmoon_target_claimed, target_id, 1);
-    if (!simple_activity2.saveInfo(ctx.fs, ctx.alloc.arena, ctx.player_id, info)) return .InternalError;
-
-    activity_reward.grantDropOrLog(ctx.reward(), row.TargetReward, "trackmoon target reward");
+    const save = activity_progress.prepareSave(ctx.alloc.arena, ctx.player_id, info) catch return .InternalError;
+    _ = activity_reward.grantDropWithSaves(ctx.reward(), if (row.TargetReward > 0) row.TargetReward else 0, &.{save}) catch |err| {
+        log.err("failed to commit trackmoon target reward: {t}", .{err});
+        return .InternalError;
+    };
     pushTrackMoonTargets(ctx);
     return .Success;
+}
+
+/// Parse "ConditionGroup_<id>_<free>" (TargetName) into the ConditionGroup id,
+/// or null when the name is not in that form.
+fn trackMoonTargetConditionGroup(row: Assets.DataTables.TrackMoonTarget) ?i32 {
+    const name = row.TargetName;
+    const prefix = "ConditionGroup_";
+    if (!std.mem.startsWith(u8, name, prefix)) return null;
+    var idx: usize = prefix.len;
+    var value: i64 = 0;
+    var any = false;
+    while (idx < name.len) : (idx += 1) {
+        const c = name[idx];
+        if (c < '0' or c > '9') break;
+        any = true;
+        value = value * 10 + @as(i64, c - '0');
+        if (value > std.math.maxInt(i32)) return null;
+    }
+    if (!any) return null;
+    return std.math.cast(i32, value);
 }
 
 pub fn claimTrackMoonTarget(ctx: simple_activity2.Ctx, target_id: i32) !pb.ErrorCode {
@@ -925,14 +1045,20 @@ pub fn claimTrackMoonHandbook(
         try result.claimed.append(ctx.alloc.arena, rid);
     }
     if (seen.items.len == 0) return result;
-    if (!simple_activity2.saveInfo(ctx.fs, ctx.alloc.arena, ctx.player_id, info)) {
-        result.claimed = .empty;
-        return result;
-    }
+    var drop_ids: std.ArrayList(i32) = .empty;
     for (seen.items) |rid| {
         const row = ctx.assets.tables.track_moon_handbook_reward.getDataById(rid) orelse continue;
-        activity_reward.grantDropOrLog(ctx.reward(), row.RewardInfo, "trackmoon handbook reward");
+        if (row.RewardInfo > 0) try drop_ids.append(ctx.alloc.arena, row.RewardInfo);
     }
+    const save = activity_progress.prepareSave(ctx.alloc.arena, ctx.player_id, info) catch {
+        result.claimed = .empty;
+        return result;
+    };
+    _ = activity_reward.grantDropsWithSaves(ctx.reward(), drop_ids.items, &.{save}) catch |err| {
+        log.err("failed to commit trackmoon handbook reward: {t}", .{err});
+        result.claimed = .empty;
+        return result;
+    };
     ctx.conn.push(ctx.alloc.gpa, ctx.io, pb.MoonChasingTrackMoonHandbookRewardNotify{
         .Ids = result.claimed,
     }) catch |err| {
@@ -993,101 +1119,6 @@ fn recordAt(info: ActivityProgressInfo, canonical: i32, group: i32) ?pb.ActPb_eD
     if (id == 0) return null;
     return .{ .F1 = clampI32(id), .F2 = clampI32(value) };
 }
-
-// ---------------------------------------------------------------------------
-// 2.25b TrackMoonActivityReward (doc item 13: the table ships 0 rows)
-// ---------------------------------------------------------------------------
-//
-// Five stages pay 星声 x160 + 贝币 x50000 + 特级三色经验书 x5 each, 800 星声 in
-// total. Since TrackMoonActivityReward.json is empty, the ladder is synthesised
-// here; the three item ids are the ones the doc names, mapped onto the 3.8
-// table (item 3 星声, item 2 贝币, 36000004 特级密音筒 as the premium exp
-// material — the game has no dedicated "三色经验书" row).
-pub const trackmoon_activity_reward_stage_count: i32 = 5;
-pub const trackmoon_reward_star_item: i32 = 3;
-pub const trackmoon_reward_star_count: i32 = 160;
-pub const trackmoon_reward_coin_item: i32 = 2;
-pub const trackmoon_reward_coin_count: i32 = 50_000;
-pub const trackmoon_reward_book_item: i32 = 36000004;
-pub const trackmoon_reward_book_count: i32 = 5;
-
-pub fn trackMoonActivityRewardItems(stage: i32, out: *[3]struct { item_id: i32, count: i32 }) bool {
-    if (stage <= 0 or stage > trackmoon_activity_reward_stage_count) return false;
-    out[0] = .{ .item_id = trackmoon_reward_star_item, .count = trackmoon_reward_star_count };
-    out[1] = .{ .item_id = trackmoon_reward_coin_item, .count = trackmoon_reward_coin_count };
-    out[2] = .{ .item_id = trackmoon_reward_book_item, .count = trackmoon_reward_book_count };
-    return true;
-}
-
-pub const TrackMoonLadderResult = struct {
-    code: pb.ErrorCode = .Success,
-    claimed: std.ArrayList(i32) = .empty,
-};
-
-/// Claims one ladder stage. Stage unlock follows the doc schedule: stage N is
-/// claimable when the player has finished at least 2(N-1) handbook targets,
-/// so long as every earlier stage has already been taken.
-pub fn claimTrackMoonActivityStage(
-    ctx: simple_activity2.Ctx,
-    stage: i32,
-) !TrackMoonLadderResult {
-    var result: TrackMoonLadderResult = .{};
-    if (stage <= 0 or stage > trackmoon_activity_reward_stage_count) {
-        result.code = .ErrMoonActivityReward;
-        return result;
-    }
-    const canonical = trackMoonCanonicalId(ctx.assets);
-    if (canonical <= 0) {
-        result.code = .ErrMoonActivityOpen;
-        return result;
-    }
-    var info = loadCtxInfo(ctx);
-    if (simple_activity2.isClaimed(info, canonical, group_trackmoon_ladder_claimed, stage)) {
-        result.code = .ErrMoonActivityReward;
-        return result;
-    }
-    for (1..stage) |prior| {
-        if (!simple_activity2.isClaimed(info, canonical, group_trackmoon_ladder_claimed, @intCast(prior))) {
-            result.code = .ErrMoonActivityReward;
-            return result;
-        }
-    }
-    const needed_targets: i32 = @max((stage - 1) * 2, 0);
-    var claimed_targets: i32 = 0;
-    for (ctx.assets.tables.track_moon_target.items) |row| {
-        if (simple_activity2.isClaimed(info, canonical, group_trackmoon_target_claimed, row.Id)) {
-            claimed_targets += 1;
-        }
-    }
-    if (claimed_targets < needed_targets) {
-        result.code = .ErrMoonActivityReward;
-        return result;
-    }
-
-    info = try activity_progress.set(ctx.alloc.arena, info, canonical, group_trackmoon_ladder_claimed, stage, 1);
-    if (!simple_activity2.saveInfo(ctx.fs, ctx.alloc.arena, ctx.player_id, info)) {
-        result.code = .InternalError;
-        return result;
-    }
-
-    var items: [3]struct { item_id: i32, count: i32 } = undefined;
-    if (trackMoonActivityRewardItems(stage, &items)) {
-        for (items) |item| {
-            rewardItemOrLog(ctx, item.item_id, item.count);
-        }
-    }
-    try result.claimed.append(ctx.alloc.arena, stage);
-    return result;
-}
-
-fn rewardItemOrLog(ctx: simple_activity2.Ctx, item_id: i32, count: i32) void {
-    if (item_id <= 0 or count <= 0) return;
-    const grants = [_]activity_reward.ItemGrant{.{ .id = item_id, .count = count }};
-    _ = activity_reward.grantItems(ctx.reward(), &grants) catch |err| {
-        log.warn("failed to grant trackmoon ladder item {d}x{d}: {t}", .{ item_id, count, err });
-    };
-}
-
 
 // ---------------------------------------------------------------------------
 // 2.3 BlackCoastTheme
@@ -1204,9 +1235,11 @@ pub fn claimBlackCoastTask(ctx: simple_activity2.Ctx, task_id: i32) !pb.ErrorCod
     if (progress < target) return .BctrewardNoComplete;
 
     info = try activity_progress.set(ctx.alloc.arena, info, activity_id, group_blackcoast_task_claimed, task_id, 1);
-    if (!simple_activity2.saveInfo(ctx.fs, ctx.alloc.arena, ctx.player_id, info)) return .InternalError;
-
-    activity_reward.grantDropOrLog(ctx.reward(), task.DropId, "blackcoast task reward");
+    const save = activity_progress.prepareSave(ctx.alloc.arena, ctx.player_id, info) catch return .InternalError;
+    _ = activity_reward.grantDropWithSaves(ctx.reward(), if (task.DropId > 0) task.DropId else 0, &.{save}) catch |err| {
+        log.err("failed to commit blackcoast task reward: {t}", .{err});
+        return .InternalError;
+    };
     pushBlackCoastStages(ctx, activity_id);
     return .Success;
 }
@@ -1247,16 +1280,20 @@ pub fn claimBlackCoastRewards(
     for (seen.items) |rid| {
         info = try activity_progress.set(ctx.alloc.arena, info, activity_id, group_blackcoast_progress_claimed, rid, 1);
     }
-    if (!simple_activity2.saveInfo(ctx.fs, ctx.alloc.arena, ctx.player_id, info)) {
-        return .{ .code = .InternalError };
-    }
-
+    var drop_ids: std.ArrayList(i32) = .empty;
     var result: BlackCoastRewardResult = .{ .code = .Success };
     for (seen.items) |rid| {
         const row = ctx.assets.tables.black_coast_theme_reward_re.getDataById(rid) orelse continue;
-        activity_reward.grantDropOrLog(ctx.reward(), row.DropId, "blackcoast progress reward");
+        if (row.DropId > 0) try drop_ids.append(ctx.alloc.arena, row.DropId);
         try result.claimed_ids.append(ctx.alloc.arena, rid);
     }
+    const save = activity_progress.prepareSave(ctx.alloc.arena, ctx.player_id, info) catch {
+        return .{ .code = .InternalError };
+    };
+    _ = activity_reward.grantDropsWithSaves(ctx.reward(), drop_ids.items, &.{save}) catch |err| {
+        log.err("failed to commit blackcoast progress reward: {t}", .{err});
+        return .{ .code = .InternalError };
+    };
     pushBlackCoastStages(ctx, activity_id);
     return result;
 }

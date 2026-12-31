@@ -1,0 +1,5 @@
+Id: i32,
+UnlockConditionGroup: i32 = 0,
+QuestTreeNodeIds: []const i32 = &.{},
+ListSort: i32 = 0,
+Name: []const u8 = "",

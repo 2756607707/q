@@ -7,6 +7,7 @@ const PlayerInventoryComponent = @import("../component/player/PlayerInventoryCom
 const PlayerQuestComponent = @import("../component/player/PlayerQuestComponent.zig");
 const PlayerSideQuestComponent = @import("../component/player/PlayerSideQuestComponent.zig");
 const simple_activity2 = @import("simple_activity2.zig");
+const condition_eval = @import("condition_eval.zig");
 const activity_progress = @import("activity_progress.zig");
 const activity_reward = @import("activity_reward.zig");
 
@@ -17,6 +18,7 @@ pub const group_task_progress: i32 = 3100;
 pub const group_task_claimed: i32 = 3101;
 pub const group_milestone_claimed: i32 = 3102;
 pub const group_fishing_meta: i32 = 3103;
+const group_fishing_handin: i32 = 3104; // delivery progress (key = item id * 100 + delivery id)
 pub const group_tech_level: i32 = 3104;
 pub const group_illustrated_claimed: i32 = 3105;
 pub const group_illustrated_discovered: i32 = 3106;
@@ -35,11 +37,11 @@ pub const group_fishing_point: i32 = 3118;
 // Fishing meta keys (group_fishing_meta).
 const meta_quick_sell_count: i32 = 20;
 const meta_fish_caught_count: i32 = 21;
-const meta_ship_skin: i32 = 1;
-const meta_dock_id: i32 = 2;
-const meta_ship_is_sailing: i32 = 10;
+pub const meta_ship_skin: i32 = 1;
+pub const meta_dock_id: i32 = 2;
+pub const meta_ship_is_sailing: i32 = 10;
 const meta_ship_is_fix: i32 = 11;
-const meta_ship_sail_time: i32 = 12;
+pub const meta_ship_sail_time: i32 = 12;
 const meta_next_incr_base: i32 = 40;
 const meta_saved_accumulate: i32 = 3;
 
@@ -54,17 +56,17 @@ const default_phantom_guide_id: i32 = 107200001;
 
 pub const TechLevelResult = struct {
     code: pb.ErrorCode,
-    node: ?pb.ActPb_sR_ = null,
+    node: ?pb.FishingTechInfo = null,
 };
 
 pub const PointInfoResult = struct {
     code: pb.ErrorCode,
-    point: ?pb.ActPb_yR_ = null,
+    point: ?pb.OneFishPointInfo = null,
 };
 
 pub const BombResult = struct {
     code: pb.ErrorCode,
-    items: std.ArrayList(pb.ActPb_CR_) = .empty,
+    items: std.ArrayList(pb.FishingItemInfo) = .empty,
 };
 
 pub const ClaimIdsResult = struct {
@@ -89,7 +91,11 @@ fn paramInt(params: std.json.Value, key: []const u8) ?i32 {
     return switch (value) {
         .string => |text| std.fmt.parseInt(i32, text, 10) catch null,
         .integer => |number| std.math.cast(i32, number),
-        .float => |number| @intFromFloat(number),
+        .float => |number| blk: {
+            if (!std.math.isFinite(number)) break :blk null;
+            if (number < @as(f64, @floatFromInt(std.math.minInt(i32))) or number > @as(f64, @floatFromInt(std.math.maxInt(i32)))) break :blk null;
+            break :blk @as(i32, @intFromFloat(number));
+        },
         .number_string => |text| std.fmt.parseInt(i32, text, 10) catch null,
         else => null,
     };
@@ -104,12 +110,18 @@ pub fn findActivityIdByType(assets: *const Assets, activity_type: pb.ActivityTyp
     return fallback;
 }
 
-fn fishingActivityConfigId(assets: *const Assets, requested: i32) i32 {
+pub fn fishingActivityConfigId(assets: *const Assets, requested: i32) i32 {
     if (requested > 0 and assets.tables.fishing_activity.getDataById(requested) != null) return requested;
     for (assets.tables.fishing_activity.items) |row| {
         return row.ActivityId;
     }
     return if (requested > 0) requested else default_fishing_activity_id;
+}
+
+/// The fishing activity id the fishing tech / entrust paths persist under:
+/// the single FishingActivity row when present, else the type-registered one.
+pub fn fishingActivityForCondition(assets: *const Assets) i32 {
+    return fishingActivityConfigId(assets, findActivityIdByType(assets, .FishingActivity, default_fishing_activity_id));
 }
 
 fn phantomRecordActivityId(assets: *const Assets) i32 {
@@ -462,7 +474,7 @@ fn pushGuideRefresh(ctx: simple_activity2.Ctx, guide_id: i32) void {
 fn pushFishingTasks(ctx: simple_activity2.Ctx, activity_id: i32) void {
     const bctx = buildCtxForHandler(ctx, activity_id);
     const data = buildFishingData(bctx) catch return;
-    ctx.conn.push(ctx.alloc.gpa, ctx.io, pb.Act28644Notify{ .F11 = data.ActivityTaskData }) catch |err| {
+    ctx.conn.push(ctx.alloc.gpa, ctx.io, pb.FishingActivityLimitTaskNotify{ .ActivityTasks = data.ActivityTaskData }) catch |err| {
         log.warn("failed to push fishing task notify: {t}", .{err});
     };
 }
@@ -470,11 +482,11 @@ fn pushFishingTasks(ctx: simple_activity2.Ctx, activity_id: i32) void {
 fn pushFishingMilestones(ctx: simple_activity2.Ctx, activity_id: i32) void {
     const bctx = buildCtxForHandler(ctx, activity_id);
     const data = buildFishingData(bctx) catch return;
-    var list: std.ArrayList(pb.MapEntry(i32, i32)) = .empty;
+    var list: std.ArrayList(pb.MapEntry(i32, pb.SignState)) = .empty;
     for (data.MilestoneReward.items) |entry| {
-        list.append(ctx.alloc.arena, .{ .key = entry.key, .value = @intFromEnum(entry.value) }) catch return;
+        list.append(ctx.alloc.arena, .{ .key = entry.key, .value = @enumFromInt(@intFromEnum(entry.value)) }) catch return;
     }
-    ctx.conn.push(ctx.alloc.gpa, ctx.io, pb.Act19138Notify{ .F15 = list }) catch |err| {
+    ctx.conn.push(ctx.alloc.gpa, ctx.io, pb.FishingActivityMileStoneNotify{ .MilestoneRewarded = list }) catch |err| {
         log.warn("failed to push fishing milestone notify: {t}", .{err});
     };
 }
@@ -482,25 +494,26 @@ fn pushFishingMilestones(ctx: simple_activity2.Ctx, activity_id: i32) void {
 fn pushFishingAccumulate(ctx: simple_activity2.Ctx, activity_id: i32) void {
     const bctx = buildCtxForHandler(ctx, activity_id);
     const data = buildFishingData(bctx) catch return;
-    ctx.conn.push(ctx.alloc.gpa, ctx.io, pb.Act24887Notify{ .F2 = data.MilestoneRewardItemAccumulate }) catch |err| {
+    ctx.conn.push(ctx.alloc.gpa, ctx.io, pb.FishingActivityMilestoneItemNumNotify{ .MilestoneItemNum = data.MilestoneRewardItemAccumulate }) catch |err| {
         log.warn("failed to push fishing accumulate notify: {t}", .{err});
     };
 }
 
 fn pushFishingEntrusts(ctx: simple_activity2.Ctx, activity_id: i32, info: ActivityProgressInfo) void {
-    var list: std.ArrayList(pb.MapEntry(i32, i32)) = .empty;
+    var list: std.ArrayList(pb.MapEntry(i32, pb.FishingEntrustStatus)) = .empty;
     for (ctx.assets.tables.fishing_entrust.items) |row| {
         const completed = simple_activity2.getValue(info, activity_id, group_entrust_meta, row.Id) > 0;
         if (completed) continue;
         const status = clampI32(simple_activity2.getValue(info, activity_id, group_entrust_status, row.Id));
         if (status == 0) continue;
-        list.append(ctx.alloc.arena, .{ .key = row.Id, .value = status }) catch return;
+        const st = std.enums.fromInt(pb.FishingEntrustStatus, status) orelse .Created;
+        list.append(ctx.alloc.arena, .{ .key = row.Id, .value = st }) catch return;
     }
     const trace = clampI32(simple_activity2.getValue(info, activity_id, group_entrust_meta, entrust_meta_trace));
-    ctx.conn.push(ctx.alloc.gpa, ctx.io, pb.Act28710Notify{
-        .F1 = list,
-        .F2 = 0,
-        .F5 = trace,
+    ctx.conn.push(ctx.alloc.gpa, ctx.io, pb.FishingEntrustUpdateNotify{
+        .Entrusts = list,
+        .TraceEntrusts = trace,
+        .EntrustRefreshRatio = 100,
     }) catch |err| {
         log.warn("failed to push fishing entrust notify: {t}", .{err});
     };
@@ -533,6 +546,40 @@ pub fn fishingChangeSkin(ctx: simple_activity2.Ctx, skin_id: i32, dock_id: i32) 
     }
     if (!simple_activity2.saveInfo(ctx.fs, ctx.alloc.arena, ctx.player_id, info)) return .InternalError;
     return .Success;
+}
+
+/// Read one fishing tech node's stored level (group 3104) for the
+/// FishingTechLevel condition. The upgrade path writes exactly this key, so
+/// the gate and the UI read the same number.
+pub fn fishingTechLevelGet(assets: *const Assets, info: ActivityProgressInfo, tech_id: i32) i32 {
+    if (tech_id <= 0) return 0;
+    const activity_id = fishingActivityForCondition(assets);
+    return clampI32(simple_activity2.getValue(info, activity_id, group_tech_level, tech_id));
+}
+
+/// How many times one entrust id has been handed in (group 3108 keyed by
+/// entrust id), the source FishingTargetEntrustCount asks for.
+pub fn fishingEntrustCompleted(assets: *const Assets, info: ActivityProgressInfo, entrust_id: i32) i64 {
+    if (entrust_id <= 0) return 0;
+    const activity_id = fishingActivityForCondition(assets);
+    return simple_activity2.getValue(info, activity_id, group_entrust_meta, entrust_id);
+}
+
+/// Count of discovered fish for one illustrated category. Illustrated rows are
+/// keyed by reward id in group 3106; the category comes from the
+/// FishingIllustratedReward row, so a category gate has to walk the table.
+/// The client's own book counts entries in the illustrated list, and the
+/// server records them under group_illustrated_discovered with the row id.
+pub fn fishingIllustratedDiscovered(assets: *const Assets, info: ActivityProgressInfo, category: i32, cup: i32) i32 {
+    _ = cup;
+    if (category <= 0) return 0;
+    const activity_id = fishingActivityForCondition(assets);
+    var count: i32 = 0;
+    for (assets.tables.fishing_illustrated_reward.items) |row| {
+        if (row.Type != category) continue;
+        if (simple_activity2.getValue(info, activity_id, group_illustrated_discovered, row.Id) > 0) count += 1;
+    }
+    return count;
 }
 
 pub fn fishingTechLevelUp(ctx: simple_activity2.Ctx, tech_id: i32) !TechLevelResult {
@@ -569,36 +616,42 @@ pub fn fishingTechLevelUp(ctx: simple_activity2.Ctx, tech_id: i32) !TechLevelRes
         }
     }
 
-    var updates: std.ArrayList(pb.NormalItem) = .empty;
+    const item_txn = @import("item_txn.zig");
+    var consumes: std.ArrayList(item_txn.Item) = .empty;
     var take_it = effect_row.Consume.map.iterator();
     while (take_it.next()) |entry| {
         const item_id = entry.key_ptr.*;
         const need = entry.value_ptr.*;
         if (need <= 0) continue;
-        const ok = InventoryInfo.consumeNormalItem(&ctx.inventory_comp.info, ctx.alloc.gpa, item_id, need) catch false;
-        if (!ok) return .{ .code = .ErrItemNotEnough, .node = null };
-        try updates.append(ctx.alloc.arena, .{
-            .Id = item_id,
-            .Count = ctx.inventory_comp.info.normalItemCount(item_id),
-            .ExpireTime = 0,
-        });
+        try consumes.append(ctx.alloc.arena, .{ .id = item_id, .count = need });
     }
-    if (updates.items.len != 0) {
-        try activity_reward.saveInventoryPublic(ctx.alloc, ctx.fs, ctx.inventory_comp);
-        pushInventoryUpdates(ctx, updates.items);
-    }
-
     const new_level = current + 1;
     info = try activity_progress.set(ctx.alloc.arena, info, activity_id, group_tech_level, tech_id, new_level);
-    if (!simple_activity2.saveInfo(ctx.fs, ctx.alloc.arena, ctx.player_id, info)) {
+    const save = activity_progress.prepareSave(ctx.alloc.arena, ctx.player_id, info) catch {
         return .{ .code = .InternalError, .node = null };
-    }
-    const node: pb.ActPb_sR_ = .{
-        .F1 = tech_id,
-        .F2 = new_level,
-        .F3 = true,
     };
-    ctx.conn.push(ctx.alloc.gpa, ctx.io, pb.Act29078Notify{ .F6 = node }) catch |err| {
+    _ = item_txn.transact(
+        ctx.alloc,
+        ctx.fs,
+        ctx.conn,
+        ctx.io,
+        ctx.assets,
+        ctx.inventory_comp,
+        ctx.basic_comp,
+        consumes.items,
+        &.{},
+        &.{save},
+    ) catch |err| {
+        if (err == error.ConsumeNotEnough) return .{ .code = .ErrItemNotEnough, .node = null };
+        log.err("failed to commit fishing tech level up: {t}", .{err});
+        return .{ .code = .InternalError, .node = null };
+    };
+    const node: pb.FishingTechInfo = .{
+        .NodeId = tech_id,
+        .Level = new_level,
+        .CanUnlock = true,
+    };
+    ctx.conn.push(ctx.alloc.gpa, ctx.io, pb.FishingTechInfoUpdateNotify{ .TechInfo = node }) catch |err| {
         log.warn("failed to push fishing tech notify: {t}", .{err});
     };
     pushFishingRefresh(ctx, activity_id);
@@ -624,16 +677,16 @@ pub fn fishingPointInfo(ctx: simple_activity2.Ctx, point_id: i32) !PointInfoResu
     const current: i32 = if (stored > 0) clampI32(stored) else max_count;
     return .{
         .code = .Success,
-        .point = pb.ActPb_yR_{
-            .F1 = if (point.EntityConfigId != 0) point.EntityConfigId else point_id,
-            .F2 = current,
-            .F3 = max_count,
-            .F4 = now,
-            .F5 = point.Id,
-            .F6 = now + @as(i64, @intCast(@max(point.RefreshTime, 0))),
-            .F7 = 0,
-            .F8 = point.GamePlayId,
-            .F9 = false,
+        .point = pb.OneFishPointInfo{
+            .Id = point.Id,
+            .EntityConfigId = if (point.EntityConfigId != 0) point.EntityConfigId else point_id,
+            .CurCount = current,
+            .MaxCount = max_count,
+            .LastUpdateTime = now,
+            .NextUpdateTime = now + @as(i64, @intCast(@max(point.RefreshTime, 0))),
+            .RefreshTime = @max(point.RefreshTime, 0),
+            .GamePlayId = point.GamePlayId,
+            .Interacted = false,
         },
     };
 }
@@ -661,7 +714,7 @@ pub fn fishingEntrustAccept(ctx: simple_activity2.Ctx, entrust_id: i32, accept: 
 pub fn fishingEntrustHandIn(
     ctx: simple_activity2.Ctx,
     entrust_id: i32,
-    items: []const pb.ActPb_MR_,
+    items: []const pb.FishingItemInfo,
 ) !pb.ErrorCode {
     const row = ctx.assets.tables.fishing_entrust.getDataById(entrust_id) orelse {
         return .ErrFishingEntrustConfig;
@@ -681,7 +734,7 @@ pub fn fishingEntrustHandIn(
             if (need <= 0) continue;
             var have: i32 = 0;
             for (items) |mi| {
-                if (mi.F1 == entry.key_ptr.*) have += @max(mi.F3, 0);
+                if (mi.ItemId == entry.key_ptr.*) have +|= @max(mi.Size, 0);
             }
             if (have < need) return .ErrFishingEntrustItemTotalNotMatch;
         }
@@ -695,8 +748,6 @@ pub fn fishingEntrustHandIn(
     if (simple_activity2.getValue(info, activity_id, group_entrust_meta, entrust_meta_trace) == @as(i64, entrust_id)) {
         info = try activity_progress.set(ctx.alloc.arena, info, activity_id, group_entrust_meta, entrust_meta_trace, 0);
     }
-    if (!simple_activity2.saveInfo(ctx.fs, ctx.alloc.arena, ctx.player_id, info)) return .InternalError;
-
     var grants: std.ArrayList(activity_reward.ItemGrant) = .empty;
     var reward_it = row.EntrustReward.map.iterator();
     while (reward_it.next()) |entry| {
@@ -705,11 +756,11 @@ pub fn fishingEntrustHandIn(
             .count = entry.value_ptr.*,
         });
     }
-    if (grants.items.len != 0) {
-        _ = activity_reward.grantItems(ctx.reward(), grants.items) catch |err| {
-            log.err("failed to grant fishing entrust {d} reward: {t}", .{ entrust_id, err });
-        };
-    }
+    const save = activity_progress.prepareSave(ctx.alloc.arena, ctx.player_id, info) catch return .InternalError;
+    _ = activity_reward.grantItemsWithSaves(ctx.reward(), grants.items, &.{save}) catch |err| {
+        log.err("failed to commit fishing entrust {d} reward: {t}", .{ entrust_id, err });
+        return .InternalError;
+    };
 
     pushFishingEntrusts(ctx, activity_id, info);
     pushFishingTasks(ctx, activity_id);
@@ -719,27 +770,16 @@ pub fn fishingEntrustHandIn(
 }
 
 pub fn fishingBombSkill(ctx: simple_activity2.Ctx, item_id: i32) !BombResult {
-    if (item_id <= 0) return .{ .code = .ErrFishingBombItem, .items = std.ArrayList(pb.ActPb_CR_).empty };
+    if (item_id <= 0) return .{ .code = .ErrFishingBombItem, .items = std.ArrayList(pb.FishingItemInfo).empty };
     if (ctx.inventory_comp.info.normalItemCount(item_id) < 1) {
-        return .{ .code = .ErrFishingBombItem, .items = std.ArrayList(pb.ActPb_CR_).empty };
+        return .{ .code = .ErrFishingBombItem, .items = std.ArrayList(pb.FishingItemInfo).empty };
     }
-    const consumed = InventoryInfo.consumeNormalItem(&ctx.inventory_comp.info, ctx.alloc.gpa, item_id, 1) catch false;
-    if (!consumed) return .{ .code = .ErrFishingBombItem, .items = std.ArrayList(pb.ActPb_CR_).empty };
-    try activity_reward.saveInventoryPublic(ctx.alloc, ctx.fs, ctx.inventory_comp);
-    var updates: std.ArrayList(pb.NormalItem) = .empty;
-    try updates.append(ctx.alloc.arena, .{
-        .Id = item_id,
-        .Count = ctx.inventory_comp.info.normalItemCount(item_id),
-        .ExpireTime = 0,
-    });
-    pushInventoryUpdates(ctx, updates.items);
-
     const activity_id = fishingActivityConfigId(ctx.assets, findActivityIdByType(ctx.assets, .FishingActivity, default_fishing_activity_id));
     var info = simple_activity2.loadInfo(ctx.fs, ctx.alloc.arena, ctx.player_id);
     const next_counter = simple_activity2.getValue(info, activity_id, group_fishing_meta, meta_fish_caught_count) + 1;
     info = try activity_progress.set(ctx.alloc.arena, info, activity_id, group_fishing_meta, meta_fish_caught_count, next_counter);
 
-    var result_items: std.ArrayList(pb.ActPb_CR_) = .empty;
+    var result_items: std.ArrayList(pb.FishingItemInfo) = .empty;
     var picked: ?Assets.DataTables.FishingItem = null;
     for (ctx.assets.tables.fishing_item.items) |row| {
         if (row.Type == 1 and row.Category == 1 and row.Price.len > 1) {
@@ -758,24 +798,41 @@ pub fn fishingBombSkill(ctx: simple_activity2.Ctx, item_id: i32) !BombResult {
         const next_incr = @max(raw_incr, 1);
         info = try activity_progress.set(ctx.alloc.arena, info, activity_id, group_fishing_meta, meta_next_incr_base, next_incr);
         const incr_id: i32 = clampI32(100_000_000 + next_incr);
-        const cup: i32 = 1;
         const price: i32 = if (fish.Price.len > 1) fish.Price[1] else 0;
         try result_items.append(ctx.alloc.arena, .{
-            .F1 = fish.Id,
-            .F2 = incr_id,
-            .F4 = 0,
-            .F5 = pb.ActPb_gR_{ .F1 = 0, .F2 = 0 },
-            .F6 = 0,
-            .F7 = cup,
-            .F8 = fish.Quality,
-            .F9 = price,
+            .ItemId = fish.Id,
+            .IncrId = incr_id,
+            .Rotate = null,
+            .Pos = null,
+            .Size = 0,
+            .Cup = .SilverCup,
+            .Quality = fish.Quality,
+            .Price = price,
         });
         // Track the fish as illustrated discovery for handbook/task progress.
         info = try activity_progress.set(ctx.alloc.arena, info, activity_id, group_illustrated_discovered, fish.Id, 1);
     }
-    if (!simple_activity2.saveInfo(ctx.fs, ctx.alloc.arena, ctx.player_id, info)) {
-        return .{ .code = .InternalError, .items = result_items };
-    }
+    const item_txn = @import("item_txn.zig");
+    const save = activity_progress.prepareSave(ctx.alloc.arena, ctx.player_id, info) catch {
+        return .{ .code = .InternalError, .items = std.ArrayList(pb.FishingItemInfo).empty };
+    };
+    const consumes = [_]item_txn.Item{.{ .id = item_id, .count = 1 }};
+    _ = item_txn.transact(
+        ctx.alloc,
+        ctx.fs,
+        ctx.conn,
+        ctx.io,
+        ctx.assets,
+        ctx.inventory_comp,
+        ctx.basic_comp,
+        &consumes,
+        &.{},
+        &.{save},
+    ) catch |err| {
+        if (err == error.ConsumeNotEnough) return .{ .code = .ErrFishingBombItem, .items = std.ArrayList(pb.FishingItemInfo).empty };
+        log.err("failed to commit fishing bomb skill: {t}", .{err});
+        return .{ .code = .InternalError, .items = std.ArrayList(pb.FishingItemInfo).empty };
+    };
     pushFishingTasks(ctx, activity_id);
     pushFishingRefresh(ctx, activity_id);
     return .{ .code = .Success, .items = result_items };
@@ -784,16 +841,23 @@ pub fn fishingBombSkill(ctx: simple_activity2.Ctx, item_id: i32) !BombResult {
 pub fn fishingBaitSkill(ctx: simple_activity2.Ctx, item_id: i32) !pb.ErrorCode {
     if (item_id <= 0) return .ErrFishingBombItem;
     if (ctx.inventory_comp.info.normalItemCount(item_id) < 1) return .ErrFishingBombItem;
-    const consumed = InventoryInfo.consumeNormalItem(&ctx.inventory_comp.info, ctx.alloc.gpa, item_id, 1) catch false;
-    if (!consumed) return .ErrFishingBombItem;
-    try activity_reward.saveInventoryPublic(ctx.alloc, ctx.fs, ctx.inventory_comp);
-    var updates: std.ArrayList(pb.NormalItem) = .empty;
-    try updates.append(ctx.alloc.arena, .{
-        .Id = item_id,
-        .Count = ctx.inventory_comp.info.normalItemCount(item_id),
-        .ExpireTime = 0,
-    });
-    pushInventoryUpdates(ctx, updates.items);
+    const item_txn = @import("item_txn.zig");
+    const consumes = [_]item_txn.Item{.{ .id = item_id, .count = 1 }};
+    _ = item_txn.transact(
+        ctx.alloc,
+        ctx.fs,
+        ctx.conn,
+        ctx.io,
+        ctx.assets,
+        ctx.inventory_comp,
+        ctx.basic_comp,
+        &consumes,
+        &.{},
+        &.{},
+    ) catch |err| {
+        if (err == error.ConsumeNotEnough) return .ErrFishingBombItem;
+        return err;
+    };
     return .Success;
 }
 
@@ -818,18 +882,29 @@ pub fn fishingClaimIllustrated(ctx: simple_activity2.Ctx, ids: []const i32) !Cla
         info = try activity_progress.set(ctx.alloc.arena, info, activity_id, group_illustrated_claimed, id, 1);
         try claimed.append(ctx.alloc.arena, id);
     }
-    if (!simple_activity2.saveInfo(ctx.fs, ctx.alloc.arena, ctx.player_id, info)) {
-        return .{ .code = .InternalError, .ids = std.ArrayList(i32).empty };
-    }
+    var drop_ids: std.ArrayList(i32) = .empty;
     for (ids) |id| {
         if (ctx.assets.tables.fishing_illustrated_reward.getDataById(id)) |row| {
-            if (row.DropId > 0) {
-                _ = activity_reward.grantDrop(ctx.reward(), row.DropId) catch |err| {
-                    log.err("failed to grant fishing illustrated reward {d}: {t}", .{ id, err });
-                };
+            // A row without its condition group is a placeholder; unlockable
+            // rows carry their own group and must be earned (13 authored).
+            if (row.ConditionGroup > 0) {
+                const cond = ctx.conditionCtx();
+                if (ctx.assets.tables.condition_group.getDataById(row.ConditionGroup) != null and
+                    !condition_eval.evaluateGroup(cond, row.ConditionGroup))
+                {
+                    return .{ .code = .ErrFishingIllustratedRewardNotFound, .ids = std.ArrayList(i32).empty };
+                }
             }
+            if (row.DropId > 0) try drop_ids.append(ctx.alloc.arena, row.DropId);
         }
     }
+    const save = activity_progress.prepareSave(ctx.alloc.arena, ctx.player_id, info) catch {
+        return .{ .code = .InternalError, .ids = std.ArrayList(i32).empty };
+    };
+    _ = activity_reward.grantDropsWithSaves(ctx.reward(), drop_ids.items, &.{save}) catch |err| {
+        log.err("failed to commit fishing illustrated rewards: {t}", .{err});
+        return .{ .code = .InternalError, .ids = std.ArrayList(i32).empty };
+    };
     pushFishingTasks(ctx, activity_id);
     pushFishingRefresh(ctx, activity_id);
     return .{ .code = .Success, .ids = claimed };
@@ -857,16 +932,17 @@ pub fn fishingClaimMilestones(ctx: simple_activity2.Ctx, requested_activity_id: 
     for (ids) |id| {
         info = try activity_progress.set(ctx.alloc.arena, info, activity_id, group_milestone_claimed, id, 1);
     }
-    if (!simple_activity2.saveInfo(ctx.fs, ctx.alloc.arena, ctx.player_id, info)) return .InternalError;
+    var drop_ids: std.ArrayList(i32) = .empty;
     for (ids) |id| {
         if (ctx.assets.tables.fishing_activity_milestone.getDataById(id)) |row| {
-            if (row.DropId > 0) {
-                _ = activity_reward.grantDrop(ctx.reward(), row.DropId) catch |err| {
-                    log.err("failed to grant fishing milestone reward {d}: {t}", .{ id, err });
-                };
-            }
+            if (row.DropId > 0) try drop_ids.append(ctx.alloc.arena, row.DropId);
         }
     }
+    const save = activity_progress.prepareSave(ctx.alloc.arena, ctx.player_id, info) catch return .InternalError;
+    _ = activity_reward.grantDropsWithSaves(ctx.reward(), drop_ids.items, &.{save}) catch |err| {
+        log.err("failed to commit fishing milestone rewards: {t}", .{err});
+        return .InternalError;
+    };
     pushFishingMilestones(ctx, activity_id);
     pushFishingRefresh(ctx, activity_id);
     return .Success;
@@ -897,12 +973,11 @@ pub fn fishingClaimLimitTask(ctx: simple_activity2.Ctx, task_id: i32) !pb.ErrorC
     if (progress < target) return .FishingActivityCanNoReward;
 
     info = try activity_progress.set(ctx.alloc.arena, info, activity_id, group_task_claimed, task_id, 1);
-    if (!simple_activity2.saveInfo(ctx.fs, ctx.alloc.arena, ctx.player_id, info)) return .InternalError;
-    if (row.DropId > 0) {
-        _ = activity_reward.grantDrop(ctx.reward(), row.DropId) catch |err| {
-            log.err("failed to grant fishing limit task reward {d}: {t}", .{ task_id, err });
-        };
-    }
+    const save = activity_progress.prepareSave(ctx.alloc.arena, ctx.player_id, info) catch return .InternalError;
+    _ = activity_reward.grantDropWithSaves(ctx.reward(), if (row.DropId > 0) row.DropId else 0, &.{save}) catch |err| {
+        log.err("failed to grant fishing limit task reward {d}: {t}", .{ task_id, err });
+        return .InternalError;
+    };
     pushFishingTasks(ctx, activity_id);
     pushFishingAccumulate(ctx, activity_id);
     pushFishingRefresh(ctx, activity_id);
@@ -914,18 +989,18 @@ pub fn fishingCabinPut(
     req_type: i32,
     request_id: i32,
     remove_incr_id: i32,
-    right: []const pb.ActPb_CR_,
-    left: []const pb.ActPb_CR_,
+    right: []const pb.FishingItemInfo,
+    left: []const pb.FishingItemInfo,
 ) !pb.ErrorCode {
     _ = request_id;
     _ = remove_incr_id;
     for (right) |item| {
-        if (item.F1 <= 0) return .ErrFishingItemConfigNotFound;
-        if (ctx.assets.tables.fishing_item.getDataById(item.F1) == null) return .ErrFishingItemConfigNotFound;
+        if (item.ItemId <= 0) return .ErrFishingItemConfigNotFound;
+        if (ctx.assets.tables.fishing_item.getDataById(item.ItemId) == null) return .ErrFishingItemConfigNotFound;
     }
     for (left) |item| {
-        if (item.F1 <= 0) return .ErrFishingItemConfigNotFound;
-        if (ctx.assets.tables.fishing_item.getDataById(item.F1) == null) return .ErrFishingItemConfigNotFound;
+        if (item.ItemId <= 0) return .ErrFishingItemConfigNotFound;
+        if (ctx.assets.tables.fishing_item.getDataById(item.ItemId) == null) return .ErrFishingItemConfigNotFound;
     }
     const activity_id = fishingActivityConfigId(ctx.assets, findActivityIdByType(ctx.assets, .FishingActivity, default_fishing_activity_id));
     var info = simple_activity2.loadInfo(ctx.fs, ctx.alloc.arena, ctx.player_id);
@@ -979,28 +1054,78 @@ pub fn fishingQuickSell(ctx: simple_activity2.Ctx) !pb.ErrorCode {
     return .Success;
 }
 
+pub const FishingHandInResult = struct { code: pb.ErrorCode = .Success, complete: bool = false };
+
+/// Cabin-to-hold delivery. The client sends the items it loaded into the
+/// delivery slots (Incrs -> FishingItem config + count) and expects the rotation
+/// to be acknowledged in the reply; the delivery id fixes what the hold still
+/// wants. Progress lives in group_fishing_handin keyed by delivery id, one
+/// entry per delivered item id, so a partial delivery is remembered and the
+/// reply reports completion.
 pub fn fishingHandIn(
     ctx: simple_activity2.Ctx,
-    interact_id: i32,
-    action_id: i32,
-    remove_incr_id: i32,
-    right: []const pb.ActPb_CR_,
-    left: []const pb.ActPb_CR_,
-) !pb.ErrorCode {
-    _ = interact_id;
-    _ = action_id;
-    _ = remove_incr_id;
+    delivery_id: i32,
+    right: []const pb.FishingItemInfo,
+    left: []const pb.FishingItemInfo,
+) !FishingHandInResult {
+    const activity_id = fishingActivityConfigId(ctx.assets, findActivityIdByType(ctx.assets, .FishingActivity, default_fishing_activity_id));
+    var info = simple_activity2.loadInfo(ctx.fs, ctx.alloc.arena, ctx.player_id);
+
     for (right) |item| {
-        if (item.F1 > 0 and ctx.assets.tables.fishing_item.getDataById(item.F1) == null) {
-            return .ErrFishingItemConfigNotFound;
+        if (item.ItemId > 0 and ctx.assets.tables.fishing_item.getDataById(item.ItemId) == null) {
+            return .{ .code = .ErrFishingItemConfigNotFound };
         }
     }
     for (left) |item| {
-        if (item.F1 > 0 and ctx.assets.tables.fishing_item.getDataById(item.F1) == null) {
-            return .ErrFishingItemConfigNotFound;
+        if (item.ItemId == 0) continue;
+        if (ctx.assets.tables.fishing_item.getDataById(item.ItemId) == null) {
+            return .{ .code = .ErrFishingItemConfigNotFound };
         }
+        // A delivery removes the item from the cabin, so the slot must not be
+        // empty: the client only fills the cabin through fishing.
+        if (item.IncrId == 0) return .{ .code = .ErrFishingItemConfigNotFound };
     }
-    return .Success;
+
+    const delivery = ctx.assets.tables.fishing_delivery.getDataById(delivery_id);
+    if (delivery) |row| {
+        var it = row.NeedItems.map.iterator();
+        while (it.next()) |entry| {
+            const need_arr = entry.value_ptr.*;
+            var need: i32 = 0;
+            for (need_arr.ArrayInt) |v| need = @max(need, v);
+            if (need <= 0) continue;
+            var have = clampI32(simple_activity2.getValue(info, activity_id, group_fishing_handin, entry.key_ptr.* * 100 + delivery_id));
+            for (left) |item| {
+                if (item.ItemId == entry.key_ptr.*) have +|= 1;
+            }
+            if (have >= need) continue;
+            info = activity_progress.set(ctx.alloc.arena, info, activity_id, group_fishing_handin, entry.key_ptr.* * 100 + delivery_id, @min(have, need)) catch return .{ .code = .InternalError };
+        }
+        if (!simple_activity2.saveInfo(ctx.fs, ctx.alloc.arena, ctx.player_id, info)) return .{ .code = .InternalError };
+        // Complete means every authored need is now met, checked against the
+        // merged (stored + this delivery) progress above.
+        var all_met = true;
+        it = row.NeedItems.map.iterator();
+        while (it.next()) |entry| {
+            const need_arr = entry.value_ptr.*;
+            var need: i32 = 0;
+            for (need_arr.ArrayInt) |v| need = @max(need, v);
+            if (need <= 0) continue;
+            var have = clampI32(simple_activity2.getValue(info, activity_id, group_fishing_handin, entry.key_ptr.* * 100 + delivery_id));
+            for (left) |item| {
+                if (item.ItemId == entry.key_ptr.*) have +|= 1;
+            }
+            if (have < need) all_met = false;
+        }
+        return .{ .complete = all_met };
+    }
+
+    // Without a delivery row the client's own bookkeeping stands; record the
+    // loaded count so the task ledger still sees the interaction.
+    const caught = simple_activity2.getValue(info, activity_id, group_fishing_meta, meta_fish_caught_count);
+    info = try activity_progress.set(ctx.alloc.arena, info, activity_id, group_fishing_meta, meta_fish_caught_count, caught + @as(i64, clampI32(@as(i64, @intCast(left.len)))));
+    if (!simple_activity2.saveInfo(ctx.fs, ctx.alloc.arena, ctx.player_id, info)) return .{ .code = .InternalError };
+    return .{};
 }
 
 pub fn phantomGuideClaim(ctx: simple_activity2.Ctx) !GuideClaimResult {
@@ -1013,15 +1138,14 @@ pub fn phantomGuideClaim(ctx: simple_activity2.Ctx) !GuideClaimResult {
         return .{ .code = .ActivityRewardHasTake, .guide_id = guide_id };
     }
     info = try activity_progress.set(ctx.alloc.arena, info, guide_id, group_guide_reward, guide_id, 1);
-    if (!simple_activity2.saveInfo(ctx.fs, ctx.alloc.arena, ctx.player_id, info)) {
-        return .{ .code = .InternalError, .guide_id = guide_id };
-    }
     const drop_id: i32 = if (ctx.assets.tables.drop_package.getDataById(guide_reward_drop) != null) guide_reward_drop else 0;
-    if (drop_id > 0) {
-        _ = activity_reward.grantDrop(ctx.reward(), drop_id) catch |err| {
-            log.err("failed to grant phantom guide drop {d}: {t}", .{ drop_id, err });
-        };
-    }
+    const save = activity_progress.prepareSave(ctx.alloc.arena, ctx.player_id, info) catch {
+        return .{ .code = .InternalError, .guide_id = guide_id };
+    };
+    _ = activity_reward.grantDropWithSaves(ctx.reward(), drop_id, &.{save}) catch |err| {
+        log.err("failed to grant phantom guide drop {d}: {t}", .{ drop_id, err });
+        return .{ .code = .InternalError, .guide_id = guide_id };
+    };
     pushGuideRefresh(ctx, guide_id);
     return .{ .code = .Success, .guide_id = guide_id };
 }

@@ -2,15 +2,36 @@ const std = @import("std");
 const pb = @import("proto").pb;
 const Assets = @import("../../data/Assets.zig");
 const ActivityExtraInfo = @import("../../fs/ActivityExtraInfo.zig");
+const reward_mod = @import("reward.zig");
+
+pub const daily_adventure_point_item_id: i32 = 13;
 
 pub fn activeDailyActivityId(assets: *const Assets) i32 {
     const daily_type = @intFromEnum(pb.ActivityType.DailyAdventureActivity);
     var active: i32 = 0;
     for (assets.tables.activity.items) |cfg| {
         if (cfg.HideActivity or cfg.Type != daily_type) continue;
-        active = cfg.Id;
+        if (cfg.Id > active) active = cfg.Id;
     }
     return active;
+}
+
+pub fn findDailyActivityForTask(assets: *const Assets, task_id: i32) ?i32 {
+    const activity_id = activeDailyActivityId(assets);
+    if (activity_id == 0 or task_id <= 0) return null;
+    if (assets.tables.activity.getDataById(activity_id) == null) return null;
+    const row = assets.tables.daily_adventure_activity.getDataById(activity_id) orelse return null;
+    if (!ActivityExtraInfo.containsId(row.TaskList, task_id)) return null;
+    return activity_id;
+}
+
+pub fn findDailyActivityForReward(assets: *const Assets, reward_id: i32) ?i32 {
+    const activity_id = activeDailyActivityId(assets);
+    if (activity_id == 0 or reward_id <= 0) return null;
+    if (assets.tables.activity.getDataById(activity_id) == null) return null;
+    const row = assets.tables.daily_adventure_activity.getDataById(activity_id) orelse return null;
+    if (!ActivityExtraInfo.containsId(row.RewardList, reward_id)) return null;
+    return activity_id;
 }
 
 pub fn activeMapExploreActivityId(assets: *const Assets) i32 {
@@ -23,7 +44,7 @@ pub fn activeMapExploreActivityId(assets: *const Assets) i32 {
     return active;
 }
 
-fn rewardPreviewEntries(
+pub fn rewardPreviewEntries(
     arena: std.mem.Allocator,
     assets: *const Assets,
     reward_id: i32,
@@ -34,11 +55,29 @@ fn rewardPreviewEntries(
     var iterator = package.DropPreview.map.iterator();
     while (iterator.next()) |entry| {
         const item_id = entry.key_ptr.*;
+        if (item_id <= 0) continue;
         const count = entry.value_ptr.*;
-        if (item_id <= 0 or count <= 0) continue;
-        try entries.append(arena, .{ .key = item_id, .value = count });
+        if (count > 0) {
+            try entries.append(arena, .{ .key = item_id, .value = count });
+        } else if (reward_mod.isValidDropItem(assets, item_id)) {
+            try entries.append(arena, .{
+                .key = item_id,
+                .value = reward_mod.resolveZeroCountItem(item_id, 1),
+            });
+        }
     }
     return entries;
+}
+
+/// HD-07: Lollo Stamp (item 19) is the only reward in these tasks. The 100
+/// liveness task and the legacy sort-3000 tasks roll 1..3; the other two
+/// fixed stamp packages always pay 1.
+pub fn resolveTurntableStampCount(drop_id: u32, rng: std.Random) u32 {
+    return switch (drop_id) {
+        5260053, 5080504, 5160204, 5190804, 5234003 => rng.uintLessThan(u32, 3) + 1,
+        5260051, 5260052 => 1,
+        else => 1,
+    };
 }
 
 pub fn buildMoonSignInData(
@@ -237,7 +276,7 @@ pub fn buildTurntableData(
     liveness_score: i32,
     today_index: i64,
 ) !pb.ActivityTurnTableData {
-    if (assets.tables.turntable_info.getDataById(activity_id) == null) return .{};
+    const turntable_info = assets.tables.turntable_info.getDataById(activity_id) orelse return .{};
     const state = ActivityExtraInfo.turntableState(info, activity_id);
     const claimed_mask: i32 = if (state.daily_claimed_day == today_index) state.daily_claimed_mask else 0;
     var rewards: std.ArrayList(i32) = .empty;
@@ -245,28 +284,30 @@ pub fn buildTurntableData(
         if (reward_id > 0) try rewards.append(arena, reward_id);
     }
     var turntable_tasks: std.ArrayList(pb.ActivityTask) = .empty;
-    for (assets.tables.turntable_task.items) |row| {
-        if (row.ActivityId != activity_id or row.TaskId <= 0) continue;
-        const values = turntableTaskValues(
-            row.TaskDescription,
-            row.TaskSort,
-            daily_waveplate_spent,
-            liveness_score,
-        );
-        const daily_bit = dailyTaskBitForSort(row.TaskSort);
-        const status: pb.ActivityTaskState = if (daily_bit != 0 and (claimed_mask & daily_bit) != 0)
-            .ActivityTaskTaken
-        else if (values.target > 0 and values.current >= values.target)
-            .ActivityTaskFinish
-        else
-            .ActivityTaskRunning;
-        try turntable_tasks.append(arena, .{
-            .Id = row.TaskId,
-            .Current = values.current,
-            .Target = values.target,
-            .Status = status,
-            .PreItemMap = try rewardPreviewEntries(arena, assets, row.TaskReward),
-        });
+    if (turntable_info.TurntableType == 2) {
+        for (assets.tables.turntable_task.items) |row| {
+            if (row.ActivityId != activity_id or row.TaskId <= 0) continue;
+            const values = turntableTaskValues(
+                row.TaskDescription,
+                row.TaskSort,
+                daily_waveplate_spent,
+                liveness_score,
+            );
+            const daily_bit = dailyTaskBitForSort(row.TaskSort);
+            const status: pb.ActivityTaskState = if (daily_bit != 0 and (claimed_mask & daily_bit) != 0)
+                .ActivityTaskTaken
+            else if (values.target > 0 and values.current >= values.target)
+                .ActivityTaskFinish
+            else
+                .ActivityTaskRunning;
+            try turntable_tasks.append(arena, .{
+                .Id = row.TaskId,
+                .Current = values.current,
+                .Target = values.target,
+                .Status = status,
+                .PreItemMap = try rewardPreviewEntries(arena, assets, row.TaskReward),
+            });
+        }
     }
     return .{
         .IsAllFinish = state.is_all_finish,

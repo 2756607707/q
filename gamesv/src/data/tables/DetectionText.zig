@@ -1,1 +1,6 @@
 Id: i32,
+ConditionGroupId: i32 = 0,
+Text: []const u8 = "",
+SubText: []const u8 = "",
+Icon: []const u8 = "",
+HelpGroupId: i32 = 0,

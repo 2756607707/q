@@ -145,7 +145,7 @@ inline fn _ibound_(lower: u32, middle: u32, upper: u32) u32 {
 }
 
 pub inline fn _itimediff(later: u32, earlier: u32) i32 {
-    return @as(i32, @bitCast(later)) - @as(i32, @bitCast(earlier));
+    return @bitCast(later -% earlier);
 }
 
 test "1itimediff" {
@@ -461,7 +461,7 @@ pub const Kcp = struct {
                 self.nrcv_buf -= 1;
                 self.rcv_queue.addTail(&seg.node);
                 self.nrcv_que += 1;
-                self.rcv_nxt += 1;
+                self.rcv_nxt +%= 1;
             } else {
                 break;
             }
@@ -662,6 +662,7 @@ pub const Kcp = struct {
     // ack append
     //---------------------------------------------------------------------
     pub fn ackPush(self: *Kcp, sn: u32, ts: u32) !void {
+        if (self.ackcount >= 4096) return error.AckQueueFull;
         const newsize = self.ackcount + 1;
 
         if (newsize > self.ackblock) {
@@ -705,7 +706,7 @@ pub const Kcp = struct {
         const sn = newseg.sn;
         var repeat: usize = 0;
 
-        if (_itimediff(sn, self.rcv_nxt + self.rcv_wnd) >= 0 or
+        if (_itimediff(sn, self.rcv_nxt +% self.rcv_wnd) >= 0 or
             _itimediff(sn, self.rcv_nxt) < 0)
         {
             newseg.deinit(self.allocator);
@@ -742,7 +743,7 @@ pub const Kcp = struct {
                 self.nrcv_buf -= 1;
                 self.rcv_queue.addTail(&seg.node);
                 self.nrcv_que += 1;
-                self.rcv_nxt += 1;
+                self.rcv_nxt +%= 1;
             } else {
                 break;
             }
@@ -834,7 +835,7 @@ pub const Kcp = struct {
                 if (self.canlog(IKCP_LOG_OUT_IN_DATA)) {
                     self.log(IKCP_LOG_OUT_IN_DATA, "input psh: sn={d} ts={d}", .{ sn, ts });
                 }
-                if (_itimediff(sn, self.rcv_nxt + self.rcv_wnd) < 0) {
+                if (_itimediff(sn, self.rcv_nxt +% self.rcv_wnd) < 0) {
                     try self.ackPush(sn, ts);
                     if (_itimediff(sn, self.rcv_nxt) >= 0) {
                         seg = try Seg.init(self.allocator, len);
@@ -954,7 +955,7 @@ pub const Kcp = struct {
         if (kcp.rmt_wnd == 0) {
             if (kcp.probe_wait == 0) {
                 kcp.probe_wait = IKCP_PROBE_INIT;
-                kcp.ts_probe = kcp.current + kcp.probe_wait;
+                kcp.ts_probe = kcp.current +% kcp.probe_wait;
             } else {
                 if (_itimediff(kcp.current, kcp.ts_probe) >= 0) {
                     if (kcp.probe_wait < IKCP_PROBE_INIT)
@@ -962,7 +963,7 @@ pub const Kcp = struct {
                     kcp.probe_wait += kcp.probe_wait / 2;
                     if (kcp.probe_wait > IKCP_PROBE_LIMIT)
                         kcp.probe_wait = IKCP_PROBE_LIMIT;
-                    kcp.ts_probe = kcp.current + kcp.probe_wait;
+                    kcp.ts_probe = kcp.current +% kcp.probe_wait;
                     kcp.probe |= IKCP_ASK_SEND;
                 }
             }
@@ -1000,7 +1001,7 @@ pub const Kcp = struct {
         if (kcp.nocwnd == 0) cwnd = _imin_(kcp.cwnd, cwnd);
 
         // move data from snd_queue to snd_buf
-        while (_itimediff(kcp.snd_nxt, kcp.snd_una + cwnd) < 0) {
+        while (_itimediff(kcp.snd_nxt, kcp.snd_una +% cwnd) < 0) {
             var newseg: *Seg = undefined;
             if (kcp.snd_queue.isEmpty()) break;
 
@@ -1015,7 +1016,7 @@ pub const Kcp = struct {
             newseg.wnd = seg.wnd;
             newseg.ts = current;
             newseg.sn = kcp.snd_nxt;
-            kcp.snd_nxt += 1;
+            kcp.snd_nxt +%= 1;
             newseg.una = kcp.rcv_nxt;
             newseg.resendts = current;
             newseg.rto = @intCast(kcp.rx_rto);
@@ -1036,7 +1037,7 @@ pub const Kcp = struct {
                 needsend = 1;
                 segment.xmit += 1;
                 segment.rto = @intCast(kcp.rx_rto);
-                segment.resendts = current + segment.rto + rtomin;
+                segment.resendts = current +% segment.rto +% rtomin;
             } else if (_itimediff(current, segment.resendts) >= 0) {
                 needsend = 1;
                 segment.xmit += 1;
@@ -1047,7 +1048,7 @@ pub const Kcp = struct {
                     const step: u32 = if (kcp.nodelay < 2) segment.rto else @as(u32, @intCast(kcp.rx_rto));
                     segment.rto += step / 2;
                 }
-                segment.resendts = current + segment.rto;
+                segment.resendts = current +% segment.rto;
                 lost = 1;
             } else if (segment.fastack >= resent) {
                 if (segment.xmit <= kcp.fastlimit or
@@ -1056,7 +1057,7 @@ pub const Kcp = struct {
                     needsend = 1;
                     segment.xmit += 1;
                     segment.fastack = 0;
-                    segment.resendts = current + segment.rto;
+                    segment.resendts = current +% segment.rto;
                     change += 1;
                 }
             }
@@ -1096,7 +1097,7 @@ pub const Kcp = struct {
 
         // update ssthresh
         if (change != 0) {
-            const inflight: u32 = kcp.snd_nxt - kcp.snd_una;
+            const inflight: u32 = kcp.snd_nxt -% kcp.snd_una;
             kcp.ssthresh = inflight / 2;
             if (kcp.ssthresh < IKCP_THRESH_MIN)
                 kcp.ssthresh = IKCP_THRESH_MIN;
@@ -1141,9 +1142,9 @@ pub const Kcp = struct {
         }
 
         if (slap >= 0) {
-            kcp.ts_flush += kcp.interval;
+            kcp.ts_flush +%= kcp.interval;
             if (_itimediff(kcp.current, kcp.ts_flush) >= 0) {
-                kcp.ts_flush = kcp.current + kcp.interval;
+                kcp.ts_flush = kcp.current +% kcp.interval;
             }
             try kcp.flush();
         }
@@ -1194,7 +1195,7 @@ pub const Kcp = struct {
         const interval: i32 = @intCast(kcp.interval);
         if (minimal >= interval) minimal = interval;
 
-        return current + @as(u32, @intCast(minimal));
+        return current +% @as(u32, @intCast(minimal));
     }
 
     pub fn nextUpdateDelay(kcp: *const Kcp, current: u32) u32 {

@@ -38,8 +38,20 @@ pub const ItemGrant = struct {
 pub fn grantDrop(c:
     Components, drop_id: i32) !bool {
     if (drop_id <= 0) return false;
-    var out: quest_reward.Outcome = .{};
-    const granted = try quest_reward.grant(
+    var stage = try quest_reward.initStaged(c.alloc.gpa, c.inventory_comp, c.basic_comp);
+    defer quest_reward.deinitStage(&stage, c.alloc.gpa);
+    const granted = try quest_reward.grantStaged(
+        c.alloc,
+        c.fs,
+        c.assets,
+        c.events,
+        c.role_comp,
+        c.weapon_comp,
+        &stage,
+        drop_id,
+    );
+    if (!granted) return false;
+    try quest_reward.commitStage(
         c.alloc,
         c.fs,
         c.assets,
@@ -48,64 +60,226 @@ pub fn grantDrop(c:
         c.basic_comp,
         c.role_comp,
         c.weapon_comp,
-        drop_id,
-        &out,
+        &stage,
+        &.{},
     );
-    if (!granted) return false;
-    try finishOutcome(c, &out);
+    try finishOutcome(c, &stage.out);
     return true;
 }
 
-pub fn grantItems(c: Components, items: []const ItemGrant) !bool {
-    var out: quest_reward.Outcome = .{};
-    var granted = false;
-    for (items) |item| {
-        if (item.id <= 0 or item.count <= 0) continue;
-        granted = true;
-        out.mutated = true;
-        try quest_reward.grantItem(
+pub fn grantDropWithSaves(
+    c: Components,
+    drop_id: i32,
+    extra_saves: []const FileSystem.Save,
+) !bool {
+    var stage = try quest_reward.initStaged(c.alloc.gpa, c.inventory_comp, c.basic_comp);
+    defer quest_reward.deinitStage(&stage, c.alloc.gpa);
+    const granted = if (drop_id > 0)
+        try quest_reward.grantStaged(
             c.alloc,
             c.fs,
             c.assets,
             c.events,
-            c.inventory_comp,
-            c.basic_comp,
             c.role_comp,
             c.weapon_comp,
+            &stage,
+            drop_id,
+        )
+    else
+        false;
+    try quest_reward.commitStage(
+        c.alloc,
+        c.fs,
+        c.assets,
+        c.events,
+        c.inventory_comp,
+        c.basic_comp,
+        c.role_comp,
+        c.weapon_comp,
+        &stage,
+        extra_saves,
+    );
+    try finishOutcome(c, &stage.out);
+    return granted;
+}
+
+pub fn grantDropsWithSaves(
+    c: Components,
+    drop_ids: []const i32,
+    extra_saves: []const FileSystem.Save,
+) !bool {
+    var stage = try quest_reward.initStaged(c.alloc.gpa, c.inventory_comp, c.basic_comp);
+    defer quest_reward.deinitStage(&stage, c.alloc.gpa);
+    var granted = false;
+    for (drop_ids) |drop_id| {
+        if (drop_id <= 0) continue;
+        if (try quest_reward.grantStaged(
+            c.alloc,
+            c.fs,
+            c.assets,
+            c.events,
+            c.role_comp,
+            c.weapon_comp,
+            &stage,
+            drop_id,
+        )) granted = true;
+    }
+    try quest_reward.commitStage(
+        c.alloc,
+        c.fs,
+        c.assets,
+        c.events,
+        c.inventory_comp,
+        c.basic_comp,
+        c.role_comp,
+        c.weapon_comp,
+        &stage,
+        extra_saves,
+    );
+    try finishOutcome(c, &stage.out);
+    return granted;
+}
+
+pub fn grantDropsAndItemsWithSaves(
+    c: Components,
+    drop_ids: []const i32,
+    items: []const ItemGrant,
+    extra_saves: []const FileSystem.Save,
+) !bool {
+    var stage = try quest_reward.initStaged(c.alloc.gpa, c.inventory_comp, c.basic_comp);
+    defer quest_reward.deinitStage(&stage, c.alloc.gpa);
+    var granted = false;
+    for (drop_ids) |drop_id| {
+        if (drop_id <= 0) continue;
+        if (try quest_reward.grantStaged(
+            c.alloc,
+            c.fs,
+            c.assets,
+            c.events,
+            c.role_comp,
+            c.weapon_comp,
+            &stage,
+            drop_id,
+        )) granted = true;
+    }
+    for (items) |item| {
+        if (item.id <= 0 or item.count <= 0) continue;
+        granted = true;
+        try quest_reward.grantStagedItem(
+            c.alloc,
+            c.fs,
+            c.assets,
+            c.events,
+            c.role_comp,
+            c.weapon_comp,
+            &stage,
             item.id,
             item.count,
-            &out,
+        );
+    }
+    try quest_reward.commitStage(
+        c.alloc,
+        c.fs,
+        c.assets,
+        c.events,
+        c.inventory_comp,
+        c.basic_comp,
+        c.role_comp,
+        c.weapon_comp,
+        &stage,
+        extra_saves,
+    );
+    try finishOutcome(c, &stage.out);
+    return granted;
+}
+
+pub fn grantItemsWithSaves(
+    c: Components,
+    items: []const ItemGrant,
+    extra_saves: []const FileSystem.Save,
+) !bool {
+    var stage = try quest_reward.initStaged(c.alloc.gpa, c.inventory_comp, c.basic_comp);
+    defer quest_reward.deinitStage(&stage, c.alloc.gpa);
+    var granted = false;
+    for (items) |item| {
+        if (item.id <= 0 or item.count <= 0) continue;
+        granted = true;
+        try quest_reward.grantStagedItem(
+            c.alloc,
+            c.fs,
+            c.assets,
+            c.events,
+            c.role_comp,
+            c.weapon_comp,
+            &stage,
+            item.id,
+            item.count,
+        );
+    }
+    try quest_reward.commitStage(
+        c.alloc,
+        c.fs,
+        c.assets,
+        c.events,
+        c.inventory_comp,
+        c.basic_comp,
+        c.role_comp,
+        c.weapon_comp,
+        &stage,
+        extra_saves,
+    );
+    try finishOutcome(c, &stage.out);
+    return granted;
+}
+
+pub fn grantItems(c: Components, items: []const ItemGrant) !bool {
+    var stage = try quest_reward.initStaged(c.alloc.gpa, c.inventory_comp, c.basic_comp);
+    defer quest_reward.deinitStage(&stage, c.alloc.gpa);
+    var granted = false;
+    for (items) |item| {
+        if (item.id <= 0 or item.count <= 0) continue;
+        granted = true;
+        try quest_reward.grantStagedItem(
+            c.alloc,
+            c.fs,
+            c.assets,
+            c.events,
+            c.role_comp,
+            c.weapon_comp,
+            &stage,
+            item.id,
+            item.count,
         );
     }
     if (!granted) return false;
-    try finishOutcome(c, &out);
+    try quest_reward.commitStage(
+        c.alloc,
+        c.fs,
+        c.assets,
+        c.events,
+        c.inventory_comp,
+        c.basic_comp,
+        c.role_comp,
+        c.weapon_comp,
+        &stage,
+        &.{},
+    );
+    try finishOutcome(c, &stage.out);
     return true;
 }
 
 fn finishOutcome(c: Components, out: *quest_reward.Outcome) !void {
-    try quest_reward.saveInventory(c.alloc, c.fs, c.inventory_comp);
-    if (out.basic_mutated) try quest_reward.saveBasic(c.alloc, c.fs, c.basic_comp);
     try quest_reward.pushOutcome(out, c.conn, c.alloc, c.io, c.basic_comp);
-
-    if (out.new_roles.items.len != 0) {
-        var role_list: std.ArrayList(pb.RoleInfo) = .empty;
-        for (out.new_roles.items) |role_id| {
-            const role_info = c.role_comp.role_map.getPtr(role_id) orelse continue;
-            try role_list.append(c.alloc.arena, try RoleStats.toClientRoleInfo(
-                c.alloc.gpa,
-                c.alloc.arena,
-                c.assets,
-                c.role_comp,
-                role_id,
-                role_info,
-                c.weapon_comp,
-                c.echo_comp,
-            ));
-        }
-        if (role_list.items.len != 0) {
-            try c.conn.push(c.alloc.gpa, c.io, pb.PbGetRoleListNotify{ .RoleList = role_list });
-        }
-    }
+    quest_reward.pushNewRoles(
+        c.alloc,
+        c.conn,
+        c.io,
+        c.assets,
+        c.role_comp,
+        c.weapon_comp,
+        c.echo_comp,
+        out.new_roles.items,
+    );
 }
 
 pub fn saveInventoryPublic(

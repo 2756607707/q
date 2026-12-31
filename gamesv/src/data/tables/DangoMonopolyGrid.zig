@@ -1,4 +1,5 @@
 const std = @import("std");
+
 Id: i32,
 GridId: i32 = 0,
 GridGroupId: i32 = 0,

@@ -102,6 +102,22 @@ pub fn load(gpa: Allocator, io: Io) !StoryPlan {
 
     var index: std.AutoHashMapUnmanaged(i32, usize) = .empty;
     for (parsed.quests, 0..) |quest, i| {
+        // The parsed slices are owned by this arena and have not been published yet.
+        for (@constCast(quest.steps)) |*step| {
+            const fields = @import("../logic/helpers/quest_vars.zig");
+            if (std.mem.eql(u8, step.cond_type, "FinishDungeon")) {
+                const sub = fields.field(step.condition, "Condition");
+                if (step.dungeon_id == 0 and step.dungeon_subtype == 0) {
+                    step.dungeon_id = std.math.cast(i32, fields.intField(sub, "DungeonId", 0)) orelse 0;
+                }
+                if (step.dungeon_count == 0) step.dungeon_count = std.math.cast(i32, fields.intField(sub, "Count", 1)) orelse 1;
+                step.is_exit_dungeon = step.is_exit_dungeon or fields.boolField(sub, "IsExitDungeon", false);
+            } else if (step.arrival_id == 0 and std.mem.eql(u8, step.cond_type, "EnterDungeon")) {
+                const enter = fields.field(step.condition, "EnterType");
+                step.arrival_id = std.math.cast(i32, fields.intField(enter, "DungeonId", 0)) orelse 0;
+                if (step.dungeon_subtype == 0) step.dungeon_subtype = std.math.cast(i32, fields.intField(enter, "DungeonSubType", 0)) orelse 0;
+            }
+        }
         try index.put(arena.allocator(), quest.id, i);
     }
 

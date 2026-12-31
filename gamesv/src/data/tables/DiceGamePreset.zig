@@ -1,0 +1,7 @@
+Id: i32,
+ActivityId: i32 = 0,
+CoreBadgeId: i32 = 0,
+BadgeIds: []const i32 = &.{},
+DiceIds: []const i32 = &.{},
+UnlockRank: i32 = 0,
+Name: []const u8 = "",

@@ -7,6 +7,7 @@ const FileSystem = common.FileSystem;
 const activity_progress = @import("activity_progress.zig");
 const activity_reward = @import("activity_reward.zig");
 const simple_activity2 = @import("simple_activity2.zig");
+const condition_eval = @import("condition_eval.zig");
 const ActivityProgressInfo = @import("../../fs/ActivityProgressInfo.zig");
 
 const log = std.log.scoped(.activity_leftover_l3);
@@ -43,6 +44,10 @@ fn resolveActivityId(assets: *const Assets, hint: i32, activity_type: pb.Activit
     return findActivityIdOfType(assets, activity_type);
 }
 
+pub fn resolveCiacconaActivityId(assets: *const Assets, hint: i32) i32 {
+    return resolveActivityId(assets, hint, .CiacconaActivity);
+}
+
 // =====================================================================
 // Ciaccona (ActivityType 48)
 // =====================================================================
@@ -62,11 +67,174 @@ fn ciacconaChapterContainsSubEnding(chapter: Assets.DataTables.CiacconaGalChapte
     return false;
 }
 
+fn ciacconaFindChapter(assets: *const Assets, chapter_id: i32) ?Assets.DataTables.CiacconaGalChapter {
+    return assets.tables.ciaccona_gal_chapter.getDataById(chapter_id);
+}
+
+fn ciacconaChapterContainsChoice(assets: *const Assets, chapter: Assets.DataTables.CiacconaGalChapter, choice_id: i32) bool {
+    for (chapter.Steps) |step_id| {
+        const step = assets.tables.ciaccona_gal_step.getDataById(step_id) orelse continue;
+        for (step.Choices) |entry| {
+            if (entry == choice_id) return true;
+        }
+    }
+    return false;
+}
+
+fn ciacconaConditionParamInt(params: std.json.Value, key: []const u8) ?i32 {
+    if (params != .object) return null;
+    const value = params.object.get(key) orelse return null;
+    return switch (value) {
+        .integer => |n| std.math.cast(i32, n),
+        .float => |f| blk: {
+            if (!std.math.isFinite(f)) break :blk null;
+            if (f < @as(f64, @floatFromInt(std.math.minInt(i32))) or f > @as(f64, @floatFromInt(std.math.maxInt(i32)))) break :blk null;
+            break :blk @as(i32, @intFromFloat(f));
+        },
+        .string => |s| std.fmt.parseInt(i32, s, 10) catch null,
+        else => null,
+    };
+}
+
+fn ciacconaEndingReached(assets: *const Assets, info: ActivityProgressInfo, activity_id: i32, ending_id: i32) bool {
+    if (ending_id <= 0) return false;
+    if (simple_activity2.getValue(info, activity_id, grp_ciac_ending_rewarded, ending_id) > 0) return true;
+    for (assets.tables.ciaccona_gal_sub_ending.items) |sub| {
+        if (sub.TriggerEnding != ending_id) continue;
+        if (simple_activity2.getValue(info, activity_id, grp_ciac_sub_finished, sub.Id) > 0) return true;
+    }
+    return false;
+}
+
+fn ciacconaConditionSatisfied(
+    assets: *const Assets,
+    info: ActivityProgressInfo,
+    activity_id: i32,
+    cond_ctx: ?condition_eval.Ctx,
+    condition_id: i32,
+) bool {
+    return ciacconaConditionSatisfiedDepth(assets, info, activity_id, cond_ctx, condition_id, 0);
+}
+
+fn ciacconaConditionSatisfiedDepth(
+    assets: *const Assets,
+    info: ActivityProgressInfo,
+    activity_id: i32,
+    cond_ctx: ?condition_eval.Ctx,
+    condition_id: i32,
+    depth: u8,
+) bool {
+    if (condition_id == 0) return true;
+    if (depth > 8) return false;
+    if (assets.tables.condition.getDataById(condition_id)) |condition| {
+        if (std.mem.eql(u8, condition.Type, "CiacconaChapterResult")) {
+            const result_id = ciacconaConditionParamInt(condition.LimitParams, "ChapterResult") orelse return false;
+            return simple_activity2.getValue(info, activity_id, grp_ciac_sub_finished, result_id) > 0;
+        }
+        if (std.mem.eql(u8, condition.Type, "CiacconaActivityResult")) {
+            const result_id = ciacconaConditionParamInt(condition.LimitParams, "ActivityResult") orelse return false;
+            return ciacconaEndingReached(assets, info, activity_id, result_id);
+        }
+        if (cond_ctx) |cc| return condition_eval.evaluateCondition(cc, condition_id, depth);
+        return false;
+    }
+    if (assets.tables.condition_group.getDataById(condition_id)) |group| {
+        if (group.GroupId.len == 0) return true;
+        var satisfied: usize = 0;
+        for (group.GroupId) |child_id| {
+            if (ciacconaConditionSatisfiedDepth(assets, info, activity_id, cond_ctx, child_id, depth + 1)) satisfied += 1;
+        }
+        return switch (group.Relation) {
+            0 => satisfied == group.GroupId.len,
+            1 => satisfied > 0,
+            else => false,
+        };
+    }
+    if (cond_ctx) |cc| return condition_eval.evaluateCondition(cc, condition_id, depth);
+    return false;
+}
+
+const InspirationState = struct {
+    count: i32,
+    refresh_time: i64,
+};
+
+fn ciacconaInspirationState(
+    assets: *const Assets,
+    info: ActivityProgressInfo,
+    activity_id: i32,
+    now: i64,
+) InspirationState {
+    var count: i64 = simple_activity2.getValue(info, activity_id, grp_ciac_inspiration, 0);
+    var refresh: i64 = simple_activity2.getValue(info, activity_id, grp_ciac_inspiration_time, 0);
+    const cfg: ?Assets.DataTables.CiacconaActivityConfig = blk: {
+        if (assets.tables.ciaccona_activity_config.getDataById(activity_id)) |row| break :blk row;
+        if (assets.tables.ciaccona_activity_config.items.len > 0) break :blk assets.tables.ciaccona_activity_config.items[0];
+        break :blk null;
+    };
+    if (cfg) |row| {
+        const init_value: i64 = @max(row.InspirationInitValue, 0);
+        const max_value: i64 = @max(row.InspirationMaxValue, @max(init_value, 1));
+        const recover_sec: i64 = @max(row.InspirationRecoverSec, 0);
+        if (refresh <= 0) {
+            if (count <= 0) count = init_value;
+            refresh = now + recover_sec;
+        }
+        if (recover_sec > 0 and now >= refresh) {
+            if (count < max_value) {
+                const gains = @divTrunc(now - refresh, recover_sec);
+                if (gains > 0) {
+                    count = @min(max_value, count + gains);
+                    refresh += gains * recover_sec;
+                }
+            }
+            // Do not bank idle time while already at the inspiration cap;
+            // otherwise the first spend after idling would instantly refund.
+            if (count >= max_value) {
+                refresh = now + recover_sec;
+            }
+        }
+        count = @min(count, max_value);
+    }
+    return .{
+        .count = clampI32(count),
+        .refresh_time = refresh,
+    };
+}
+
+fn ciacconaChapterUnlocked(
+    assets: *const Assets,
+    cond_ctx: ?condition_eval.Ctx,
+    chapter_id: i32,
+) bool {
+    for (assets.tables.ciaccona_chapter_slot.items) |slot| {
+        if (slot.ChapterId != chapter_id) continue;
+        if (slot.UnlockCondition == 0) return true;
+        if (cond_ctx) |cc| return condition_eval.evaluateGroup(cc, slot.UnlockCondition);
+        return false;
+    }
+    return true;
+}
+
+fn ciacconaBuildCondCtx(ctx: simple_activity2.BuildContext) ?condition_eval.Ctx {
+    const basic = ctx.basic_comp orelse return null;
+    return .{
+        .assets = ctx.assets,
+        .basic_comp = basic,
+        .inventory_comp = ctx.inventory_comp,
+        .quest_comp = ctx.quest_comp,
+        .side_quest_comp = ctx.side_quest_comp,
+        .echo_comp = ctx.echo_comp,
+        .dungeon_comp = ctx.dungeon_comp,
+    };
+}
+
 pub fn buildCiaccona(ctx: simple_activity2.BuildContext) !pb.ActivityCiacconaGalData {
     const assets = ctx.assets;
     const info = simple_activity2.loadInfo(ctx.fs, ctx.allocator, ctx.player_id);
     var data: pb.ActivityCiacconaGalData = .{};
 
+    const cond_ctx = ciacconaBuildCondCtx(ctx);
     for (assets.tables.ciaccona_gal_chapter.items) |chapter| {
         var sub_endings: std.ArrayList(pb.CiacconaGalSubEndingData) = .empty;
         for (assets.tables.ciaccona_gal_sub_ending.items) |sub| {
@@ -81,6 +249,7 @@ pub fn buildCiaccona(ctx: simple_activity2.BuildContext) !pb.ActivityCiacconaGal
         }
         var choices: std.ArrayList(pb.CiacconaGalChoiceData) = .empty;
         for (assets.tables.ciaccona_gal_choice.items) |choice| {
+            if (!ciacconaChapterContainsChoice(assets, chapter, choice.Id)) continue;
             const unlocked = simple_activity2.getValue(info, ctx.activity_id, grp_ciac_choice_unlocked, choice.Id) > 0;
             try choices.append(ctx.allocator, .{
                 .ChoiceDataId = choice.Id,
@@ -90,7 +259,7 @@ pub fn buildCiaccona(ctx: simple_activity2.BuildContext) !pb.ActivityCiacconaGal
         }
         try data.ChapterData.append(ctx.allocator, .{
             .ChapterDataId = chapter.Id,
-            .CanUnlock = true,
+            .CanUnlock = ciacconaChapterUnlocked(assets, cond_ctx, chapter.Id),
             .CiacconaGalSubEndingData = sub_endings,
             .CiacconaGalChoiceData = choices,
         });
@@ -98,9 +267,10 @@ pub fn buildCiaccona(ctx: simple_activity2.BuildContext) !pb.ActivityCiacconaGal
 
     for (assets.tables.ciaccona_activity_reward.items) |row| {
         const rewarded = simple_activity2.getValue(info, ctx.activity_id, grp_ciac_progress_rewarded, row.Id) > 0;
+        const condition_ok = row.CondGroupId <= 0 or ciacconaConditionSatisfied(assets, info, ctx.activity_id, cond_ctx, row.CondGroupId);
         try data.ProgressRewardData.append(ctx.allocator, .{
             .RewardDataId = row.Id,
-            .CanReceive = !rewarded,
+            .CanReceive = !rewarded and condition_ok,
             .IsRewarded = rewarded,
         });
     }
@@ -114,18 +284,96 @@ pub fn buildCiaccona(ctx: simple_activity2.BuildContext) !pb.ActivityCiacconaGal
     }
 
     const has_cfg = assets.tables.ciaccona_activity_config.items.len > 0;
+    const inspiration = ciacconaInspirationState(assets, info, ctx.activity_id, ctx.now);
     data.CiacconaGalInspirationData = .{
-        .InspirationCount = if (has_cfg)
-            clampI32(simple_activity2.getValue(info, ctx.activity_id, grp_ciac_inspiration, 0))
-        else
-            0,
-        .RefreshTime = simple_activity2.getValue(info, ctx.activity_id, grp_ciac_inspiration_time, 0),
+        .InspirationCount = if (has_cfg) inspiration.count else 0,
+        .RefreshTime = inspiration.refresh_time,
     };
-    data.State2Unlock = has_cfg;
-    data.State3Unlock = has_cfg;
+    var state1 = false;
+    var state2 = false;
+    const cfg: ?Assets.DataTables.CiacconaActivityConfig = if (assets.tables.ciaccona_activity_config.getDataById(ctx.activity_id)) |row|
+        row
+    else if (has_cfg)
+        assets.tables.ciaccona_activity_config.items[0]
+    else
+        null;
+    if (cfg) |row| {
+        state1 = row.State1UnlockCondition == 0 or ciacconaConditionSatisfied(assets, info, ctx.activity_id, cond_ctx, row.State1UnlockCondition);
+        state2 = row.State2UnlockCondition == 0 or ciacconaConditionSatisfied(assets, info, ctx.activity_id, cond_ctx, row.State2UnlockCondition);
+    }
+    data.State2Unlock = state1;
+    data.State3Unlock = state2;
     data.RewardStartTime = ctx.now - 86400;
     data.RewardEndTime = std.math.maxInt(i64);
     return data;
+}
+
+pub fn ciacconaChapters40(
+    allocator: std.mem.Allocator,
+    chapters: []const pb.CiacconaGalChapterData,
+) !std.ArrayList(pb.CiacconaChapterPbData) {
+    var out: std.ArrayList(pb.CiacconaChapterPbData) = .empty;
+    for (chapters) |chapter| {
+        var results: std.ArrayList(pb.CiacconaChapterResultPbData) = .empty;
+        for (chapter.CiacconaGalSubEndingData.items) |sub| {
+            try results.append(allocator, .{
+                .ResultId = sub.SubEndingDataId,
+                .Finish = sub.IsFinished,
+                .TakeReward = sub.IsRewarded,
+            });
+        }
+        var choices: std.ArrayList(pb.CiacconaChapterChoicePbData) = .empty;
+        for (chapter.CiacconaGalChoiceData.items) |choice| {
+            try choices.append(allocator, .{
+                .ChoiceId = choice.ChoiceDataId,
+                .InspirationUnlock = choice.SecondState,
+                .ConditionUnlock = choice.FirstState,
+            });
+        }
+        try out.append(allocator, .{
+            .CharacterId = chapter.ChapterDataId,
+            .Unlock = chapter.CanUnlock,
+            .ResultDatas = results,
+            .ChoiceDatas = choices,
+        });
+    }
+    return out;
+}
+
+pub fn ciacconaScheduleRewards40(
+    allocator: std.mem.Allocator,
+    rewards: []const pb.CiacconaGalRewardData,
+) !std.ArrayList(pb.CiacconaScheduleRewardPbData) {
+    var out: std.ArrayList(pb.CiacconaScheduleRewardPbData) = .empty;
+    for (rewards) |reward| {
+        try out.append(allocator, .{
+            .RewardId = reward.RewardDataId,
+            .CanReward = reward.CanReceive,
+            .TakeReward = reward.IsRewarded,
+        });
+    }
+    return out;
+}
+
+pub fn ciacconaActivityResults40(
+    allocator: std.mem.Allocator,
+    endings: []const pb.CiacconaGalEndingData,
+) !std.ArrayList(pb.CiacconaActivityResultPbData) {
+    var out: std.ArrayList(pb.CiacconaActivityResultPbData) = .empty;
+    for (endings) |ending| {
+        try out.append(allocator, .{
+            .ResultId = ending.SubEndingDataId,
+            .TakeReward = ending.IsRewarded,
+        });
+    }
+    return out;
+}
+
+pub fn ciacconaInspiration40(src: pb.CiacconaGalInspirationData) pb.CiacconaInspirationPbData {
+    return .{
+        .Inspiration = src.InspirationCount,
+        .RefreshTime = src.RefreshTime,
+    };
 }
 
 pub const CiacconaClaim = struct {
@@ -186,7 +434,14 @@ pub fn unlockCiacconaChoice(
         result.code = .ErrActivityNotOpenTip;
         return result;
     }
-    _ = chapter_id;
+    const chapter = ciacconaFindChapter(ctx.assets, chapter_id) orelse {
+        result.code = .RequestParamError;
+        return result;
+    };
+    if (!ciacconaChapterContainsChoice(ctx.assets, chapter, choice_id)) {
+        result.code = .RequestParamError;
+        return result;
+    }
     var required: i32 = 0;
     var found = false;
     for (ctx.assets.tables.ciaccona_gal_choice.items) |row| {
@@ -200,18 +455,22 @@ pub fn unlockCiacconaChoice(
         return result;
     }
     var info = simple_activity2.loadInfo(ctx.fs, ctx.alloc.arena, ctx.player_id);
+    if (!ciacconaChapterUnlocked(ctx.assets, ctx.conditionCtx(), chapter_id)) {
+        result.code = .RequestParamError;
+        return result;
+    }
     if (simple_activity2.getValue(info, activity_id, grp_ciac_choice_unlocked, choice_id) > 0) {
         result.code = .RequestParamError;
         return result;
     }
-    const current = clampI32(simple_activity2.getValue(info, activity_id, grp_ciac_inspiration, 0));
-    if (required > 0 and current < required) {
+    const now = std.Io.Clock.real.now(ctx.io).toSeconds();
+    const insp = ciacconaInspirationState(ctx.assets, info, activity_id, now);
+    if (required > 0 and insp.count < required) {
         result.code = .RequestParamError;
         return result;
     }
-    if (required > 0) {
-        info = try activity_progress.set(ctx.alloc.arena, info, activity_id, grp_ciac_inspiration, 0, current - required);
-    }
+    info = try activity_progress.set(ctx.alloc.arena, info, activity_id, grp_ciac_inspiration, 0, clampI32(@as(i32, insp.count) - required));
+    info = try activity_progress.set(ctx.alloc.arena, info, activity_id, grp_ciac_inspiration_time, 0, insp.refresh_time);
     info = try activity_progress.set(ctx.alloc.arena, info, activity_id, grp_ciac_choice_unlocked, choice_id, 1);
     if (!simple_activity2.saveInfo(ctx.fs, ctx.alloc.arena, ctx.player_id, info)) {
         result.code = .InternalError;
@@ -233,7 +492,14 @@ pub fn claimCiacconaSubEndingReward(
         result.code = .ErrActivityNotOpenTip;
         return result;
     }
-    _ = chapter_id;
+    const chapter = ciacconaFindChapter(ctx.assets, chapter_id) orelse {
+        result.code = .RequestParamError;
+        return result;
+    };
+    if (!ciacconaChapterContainsSubEnding(chapter, sub_ending_id)) {
+        result.code = .RequestParamError;
+        return result;
+    }
     var drop_id: i32 = 0;
     var found = false;
     for (ctx.assets.tables.ciaccona_gal_sub_ending.items) |row| {
@@ -256,11 +522,15 @@ pub fn claimCiacconaSubEndingReward(
         return result;
     }
     info = try activity_progress.set(ctx.alloc.arena, info, activity_id, grp_ciac_sub_rewarded, sub_ending_id, 1);
-    if (!simple_activity2.saveInfo(ctx.fs, ctx.alloc.arena, ctx.player_id, info)) {
+    const save = activity_progress.prepareSave(ctx.alloc.arena, ctx.player_id, info) catch {
         result.code = .InternalError;
         return result;
-    }
-    if (drop_id > 0) activity_reward.grantDropOrLog(ctx.reward(), drop_id, "ciaccona_sub_ending");
+    };
+    _ = activity_reward.grantDropWithSaves(ctx.reward(), if (drop_id > 0) drop_id else 0, &.{save}) catch |err| {
+        log.err("failed to commit ciaccona_sub_ending: {t}", .{err});
+        result.code = .InternalError;
+        return result;
+    };
     return result;
 }
 
@@ -298,12 +568,20 @@ pub fn claimCiacconaEndingReward(
         result.code = .RequestParamError;
         return result;
     }
-    info = try activity_progress.set(ctx.alloc.arena, info, activity_id, grp_ciac_ending_rewarded, ending_id, 1);
-    if (!simple_activity2.saveInfo(ctx.fs, ctx.alloc.arena, ctx.player_id, info)) {
-        result.code = .InternalError;
+    if (!ciacconaEndingReached(ctx.assets, info, activity_id, ending_id)) {
+        result.code = .RequestParamError;
         return result;
     }
-    if (drop_id > 0) activity_reward.grantDropOrLog(ctx.reward(), drop_id, "ciaccona_ending");
+    info = try activity_progress.set(ctx.alloc.arena, info, activity_id, grp_ciac_ending_rewarded, ending_id, 1);
+    const save = activity_progress.prepareSave(ctx.alloc.arena, ctx.player_id, info) catch {
+        result.code = .InternalError;
+        return result;
+    };
+    _ = activity_reward.grantDropWithSaves(ctx.reward(), if (drop_id > 0) drop_id else 0, &.{save}) catch |err| {
+        log.err("failed to commit ciaccona_ending: {t}", .{err});
+        result.code = .InternalError;
+        return result;
+    };
     try result.claimed_ids.append(ctx.alloc.arena, ending_id);
     return result;
 }
@@ -321,12 +599,14 @@ pub fn claimCiacconaProgressReward(
         return result;
     }
     var drop_id: i32 = 0;
+    var cond_group_id: i32 = 0;
     var found = false;
     for (ctx.assets.tables.ciaccona_activity_reward.items) |row| {
         if (row.Id != reward_id) continue;
         if (row.ActivityId != 0 and row.ActivityId != activity_id) continue;
         found = true;
         drop_id = row.RewardId;
+        cond_group_id = row.CondGroupId;
         break;
     }
     if (!found) {
@@ -338,12 +618,20 @@ pub fn claimCiacconaProgressReward(
         result.code = .RequestParamError;
         return result;
     }
-    info = try activity_progress.set(ctx.alloc.arena, info, activity_id, grp_ciac_progress_rewarded, reward_id, 1);
-    if (!simple_activity2.saveInfo(ctx.fs, ctx.alloc.arena, ctx.player_id, info)) {
-        result.code = .InternalError;
+    if (!ciacconaConditionSatisfied(ctx.assets, info, activity_id, ctx.conditionCtx(), cond_group_id)) {
+        result.code = .RequestParamError;
         return result;
     }
-    if (drop_id > 0) activity_reward.grantDropOrLog(ctx.reward(), drop_id, "ciaccona_progress");
+    info = try activity_progress.set(ctx.alloc.arena, info, activity_id, grp_ciac_progress_rewarded, reward_id, 1);
+    const save = activity_progress.prepareSave(ctx.alloc.arena, ctx.player_id, info) catch {
+        result.code = .InternalError;
+        return result;
+    };
+    _ = activity_reward.grantDropWithSaves(ctx.reward(), if (drop_id > 0) drop_id else 0, &.{save}) catch |err| {
+        log.err("failed to commit ciaccona_progress: {t}", .{err});
+        result.code = .InternalError;
+        return result;
+    };
     return result;
 }
 
@@ -453,14 +741,20 @@ fn dreamLinkClaim(
         info = try activity_progress.set(ctx.alloc.arena, info, activity_id, group, id, 1);
         try result.claimed_ids.append(ctx.alloc.arena, id);
     }
-    if (!simple_activity2.saveInfo(ctx.fs, ctx.alloc.arena, ctx.player_id, info)) {
-        result.code = .InternalError;
-        return result;
-    }
+    var drop_ids: std.ArrayList(i32) = .empty;
     for (ids) |id| {
         const drop_id = dreamRewardDrop(ctx, kind, id);
-        if (drop_id > 0) activity_reward.grantDropOrLog(ctx.reward(), drop_id, "dream_link");
+        if (drop_id > 0) try drop_ids.append(ctx.alloc.arena, drop_id);
     }
+    const save = activity_progress.prepareSave(ctx.alloc.arena, ctx.player_id, info) catch {
+        result.code = .InternalError;
+        return result;
+    };
+    _ = activity_reward.grantDropsWithSaves(ctx.reward(), drop_ids.items, &.{save}) catch |err| {
+        log.err("failed to commit dream_link: {t}", .{err});
+        result.code = .InternalError;
+        return result;
+    };
     return result;
 }
 

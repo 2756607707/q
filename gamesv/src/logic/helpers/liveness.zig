@@ -18,6 +18,7 @@ const Reward = @import("reward.zig");
 const DailyResetScheduler = @import("../schedulers/DailyResetScheduler.zig");
 const liveness_tasks = @import("liveness_tasks.zig");
 const daily_progress = @import("daily_progress.zig");
+const file_util = @import("../../fs/file_util.zig");
 
 const FileSystem = common.FileSystem;
 const log = std.log.scoped(.liveness);
@@ -70,6 +71,8 @@ fn evalCtx(ctx: *const Context) condition_eval.Ctx {
         .side_quest_comp = ctx.side_quest_comp,
         .echo_comp = ctx.echo_comp,
         .shop_comp = null,
+        .liveness_info = &ctx.liveness_comp.info,
+        .map_comp = ctx.map_comp,
     };
 }
 
@@ -85,6 +88,7 @@ fn isKnownConditionType(cond_type: []const u8) bool {
         "NewQuestStepState",
         "QuestNodeStatus",
         "CheckShop",
+        "CheckDailyCounter",
     };
     for (supported) |name| {
         if (std.mem.eql(u8, cond_type, name)) return true;
@@ -100,8 +104,8 @@ pub fn unlockSatisfied(ctx: *const Context, condition_id: i64) bool {
 
     if (ctx.assets.tables.condition.getDataById(id)) |cond| {
         if (!isKnownConditionType(cond.Type)) {
-            // CheckDailyCounter / CheckDungeonId and other client-side
-            // conditions have no server progress source yet; fail open.
+            // CheckDungeonId and other client-side conditions have no server
+            // progress source yet; fail open.
             return true;
         }
         return condition_eval.evaluateCondition(evalCtx(ctx), id, 0);
@@ -227,10 +231,13 @@ fn selectTasks(ctx: *const Context, day: i64) !void {
         filled += 1;
     }
 
+    const next_ids = try gpa.dupe(i32, selected_ids[0..filled]);
+    errdefer gpa.free(next_ids);
+    const next_tasks = try gpa.dupe(LivenessInfo.TaskState, tasks[0..filled]);
     if (info.selected_task_ids.len != 0) gpa.free(info.selected_task_ids);
     if (info.tasks.len != 0) gpa.free(info.tasks);
-    info.selected_task_ids = try gpa.dupe(i32, selected_ids[0..filled]);
-    info.tasks = try gpa.dupe(LivenessInfo.TaskState, tasks[0..filled]);
+    info.selected_task_ids = next_ids;
+    info.tasks = next_tasks;
     gpa.free(selected_ids);
     gpa.free(tasks);
     gpa.free(slots);
@@ -334,7 +341,31 @@ fn refreshTaskStates(ctx: *const Context) bool {
     return changed;
 }
 
+/// Counter bumps happen on a separate disk copy through daily_progress.bump;
+/// reloading before any live mutation prevents a stale live snapshot from
+/// persisting over newer counters.
+fn refreshFromDisk(ctx: *const Context) void {
+    var scratch_state = std.heap.ArenaAllocator.init(ctx.alloc.gpa);
+    defer scratch_state.deinit();
+    const loaded = file_util.loadZon(
+        LivenessInfo,
+        ctx.alloc.gpa,
+        scratch_state.allocator(),
+        ctx.fs,
+        "player/{d}/{s}",
+        .{ ctx.liveness_comp.player_id, LivenessInfo.data_path },
+    ) catch |err| {
+        log.warn("failed to reload liveness info for player {d}: {t}", .{ ctx.liveness_comp.player_id, err });
+        return;
+    };
+    if (loaded) |info| {
+        ctx.liveness_comp.info.deinit(ctx.alloc.gpa);
+        ctx.liveness_comp.info = info;
+    }
+}
+
 pub fn ensureDaily(ctx: *const Context, now: i64) !bool {
+    refreshFromDisk(ctx);
     const info = &ctx.liveness_comp.info;
     const day = DailyResetScheduler.dayIndex(now);
     var changed = false;
@@ -390,37 +421,17 @@ pub fn buildInfoPb(ctx: *const Context, now: i64) !pb.LivenessInfo {
 }
 
 pub fn pushUpdate(ctx: *const Context, now: i64) void {
-    const data = buildInfoPb(ctx, now) catch |err| {
-        log.err("failed to build liveness update for player {d}: {t}", .{
-            ctx.liveness_comp.player_id,
-            err,
-        });
-        return;
-    };
-    ctx.conn.push(ctx.alloc.gpa, ctx.io, pb.DailyActivityUpdateNotify{ .Data = data }) catch |err| {
-        log.err("failed to push daily activity update: {t}", .{err});
-    };
+    _ = ctx;
+    _ = now;
 }
 
 pub fn pushCount(ctx: *const Context) void {
-    ctx.conn.push(ctx.alloc.gpa, ctx.io, pb.DailyActivityCountNotify{
-        .Count = ctx.liveness_comp.info.liveness_count,
-    }) catch |err| {
-        log.err("failed to push daily activity count: {t}", .{err});
-    };
+    _ = ctx;
 }
 
 pub fn pushFullData(ctx: *const Context, now: i64) void {
-    const data = buildInfoPb(ctx, now) catch |err| {
-        log.err("failed to build liveness data for player {d}: {t}", .{
-            ctx.liveness_comp.player_id,
-            err,
-        });
-        return;
-    };
-    ctx.conn.push(ctx.alloc.gpa, ctx.io, pb.DailyActivityDataNotify{ .Data = data }) catch |err| {
-        log.err("failed to push daily activity data: {t}", .{err});
-    };
+    _ = ctx;
+    _ = now;
 }
 
 pub fn prepareTaskClaim(ctx: *const Context, ids: []const i32) !TaskClaimResult {
@@ -466,11 +477,12 @@ pub fn applyTaskClaim(ctx: *const Context, task_ids: []const i32, points: i32) !
         const task = findTask(info, id) orelse continue;
         task.taken = true;
     }
-    info.liveness_count += points;
+    info.liveness_count = info.liveness_count +| points;
     try saveState(ctx);
 }
 
 pub fn claimMilestones(ctx: *const Context, ids: []const i32) !pb.LivenessTakeResponse {
+    refreshFromDisk(ctx);
     const info = &ctx.liveness_comp.info;
     if (ids.len == 0) return .{ .Ids = .empty, .ErrorCode = .ErrLivenessRewardParam };
 
@@ -488,12 +500,67 @@ pub fn claimMilestones(ctx: *const Context, ids: []const i32) !pb.LivenessTakeRe
         try drop_ids.append(ctx.alloc.arena, cfg.DropId);
     }
 
-    for (ids) |id| _ = try info.markRewarded(ctx.alloc.gpa, id);
-    try saveState(ctx);
-
+    var items: std.ArrayList(Reward.Item) = .empty;
     for (drop_ids.items) |drop_id| {
-        if (drop_id <= 0) continue;
-        Reward.grantReward(
+        const before = items.items.len;
+        try Reward.resolveReward(ctx.assets, drop_id, &items, ctx.alloc.arena);
+        if (items.items.len == before) return .{ .Ids = .empty, .ErrorCode = .ErrLivenessRewardNotFound };
+    }
+    var claimed: std.ArrayList(i32) = .empty;
+    try claimed.appendSlice(ctx.alloc.arena, ids);
+    // Keep the live list unchanged until the reward and all claims commit.
+    const rewarded = try ctx.alloc.gpa.alloc(i32, info.rewarded.len + ids.len);
+    var committed = false;
+    defer if (!committed) ctx.alloc.gpa.free(rewarded);
+    @memcpy(rewarded[0..info.rewarded.len], info.rewarded);
+    @memcpy(rewarded[info.rewarded.len..], ids);
+    var next = info.*;
+    next.rewarded = rewarded;
+    const path = try std.fmt.allocPrint(ctx.alloc.arena, "player/{d}/{s}", .{ ctx.liveness_comp.player_id, LivenessInfo.data_path });
+    Reward.grantItems(ctx.fs, ctx.conn, ctx.io, ctx.alloc, ctx.assets, ctx.inventory_comp, ctx.basic_comp, drop_ids.items[0], items.items, .{
+        .path = path,
+        .content = try @import("../../fs/file_util.zig").serializeZon(ctx.alloc.arena, next),
+    }) catch |err| {
+        log.warn("milestone batch not committed: {t}", .{err});
+        return .{ .Ids = .empty, .ErrorCode = .InternalError };
+    };
+    committed = true;
+    ctx.alloc.gpa.free(info.rewarded);
+    info.rewarded = rewarded;
+    return .{ .Ids = claimed, .ErrorCode = .Success };
+}
+
+pub fn claimTasks(ctx: *const Context, ids: []const i32) !pb.LivenessTaskClaimResponse {
+    if (ids.len == 0) return .{ .ErrorCode = .ErrLivenessTaskRewardParam };
+    refreshFromDisk(ctx);
+    const result = try prepareTaskClaim(ctx, ids);
+    if (result.code != .Success) return .{ .ErrorCode = result.code };
+
+    const info = &ctx.liveness_comp.info;
+    var next = info.*;
+    const next_tasks = try ctx.alloc.arena.alloc(LivenessInfo.TaskState, info.tasks.len);
+    @memcpy(next_tasks, info.tasks);
+    for (result.task_ids.items) |task_id| {
+        for (next_tasks) |*task| {
+            if (task.id == task_id) {
+                task.taken = true;
+                break;
+            }
+        }
+    }
+    next.tasks = next_tasks;
+    next.liveness_count = std.math.add(i32, info.liveness_count, result.points) catch std.math.maxInt(i32);
+
+    var items: std.ArrayList(Reward.Item) = .empty;
+    for (result.grants.items) |grant| {
+        try items.append(ctx.alloc.arena, .{ .id = grant.item_id, .count = grant.count });
+    }
+    const save: FileSystem.Save = .{
+        .path = try std.fmt.allocPrint(ctx.alloc.arena, "player/{d}/{s}", .{ ctx.liveness_comp.player_id, LivenessInfo.data_path }),
+        .content = try file_util.serializeZon(ctx.alloc.arena, next),
+    };
+    if (items.items.len != 0) {
+        try Reward.grantItems(
             ctx.fs,
             ctx.conn,
             ctx.io,
@@ -501,19 +568,19 @@ pub fn claimMilestones(ctx: *const Context, ids: []const i32) !pb.LivenessTakeRe
             ctx.assets,
             ctx.inventory_comp,
             ctx.basic_comp,
-            drop_id,
-        ) catch |err| {
-            log.err("failed to grant liveness reward {d} for player {d}: {t}", .{
-                drop_id,
-                ctx.liveness_comp.player_id,
-                err,
-            });
-        };
+            items.items[0].id,
+            items.items,
+            save,
+        );
+    } else {
+        try ctx.fs.writeRewards(&.{save});
     }
 
-    var claimed: std.ArrayList(i32) = .empty;
-    try claimed.appendSlice(ctx.alloc.arena, ids);
-    return .{ .Ids = claimed, .ErrorCode = .Success };
+    for (result.task_ids.items) |task_id| {
+        if (findTask(info, task_id)) |task| task.taken = true;
+    }
+    info.liveness_count = next.liveness_count;
+    return .{ .ErrorCode = .Success, .TaskIds = result.task_ids };
 }
 
 pub fn pushDailyDataAfterReset(ctx: *const Context, now: i64) void {

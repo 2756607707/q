@@ -8,14 +8,10 @@ const AchievementInfo = @import("../../fs/AchievementInfo.zig");
 const achievement = @import("../../logic/helpers/achievement.zig");
 const PlayerBasicComponent = @import("../../logic/component/player/PlayerBasicComponent.zig");
 const PlayerInventoryComponent = @import("../../logic/component/player/PlayerInventoryComponent.zig");
+const log_capture = @import("../../log_capture.zig");
 
 const FileSystem = common.FileSystem;
 const log = std.log.scoped(.achievement_handler);
-
-fn nowSeconds(io: std.Io) i64 {
-    const realtime_clock: std.Io.Clock = .real;
-    return realtime_clock.now(io).toSeconds();
-}
 
 fn loadOrEmpty(
     scratch: std.mem.Allocator,
@@ -70,12 +66,12 @@ pub fn onUpdateAchievementInfoRequest(
     });
 }
 
-pub fn onAchievementFinishRequest(
-    txn: *Transaction(pb.AchievementFinishRequest),
-    assets: *const Assets,
+pub fn onAchievementClaimRequest(
+    txn: *Transaction(pb.AchievementClaimRequest),
     alloc: mem.Alloc,
     io: std.Io,
     fs: *FileSystem,
+    assets: *const Assets,
     basic_comp: *PlayerBasicComponent,
     inventory_comp: *PlayerInventoryComponent,
 ) !void {
@@ -83,7 +79,11 @@ pub fn onAchievementFinishRequest(
     defer scratch_state.deinit();
     const scratch = scratch_state.allocator();
 
-    var info = loadOrEmpty(scratch, fs, basic_comp.player_id);
+    var info = achievement.loadInfo(scratch, fs, basic_comp.player_id) catch |err| {
+        log_capture.err(.achievement_handler, "failed to load achievement info for player {d}: {t}", .{ basic_comp.player_id, err });
+        txn.respond(.{ .ErrorCode = .InternalError, .Id = txn.message.Id, .IsGroupId = txn.message.IsGroupId });
+        return;
+    };
     const ctx: achievement.Context = .{
         .alloc = alloc,
         .fs = fs,
@@ -95,156 +95,23 @@ pub fn onAchievementFinishRequest(
         .player_id = basic_comp.player_id,
         .scratch = scratch,
     };
-
-    const code = achievement.finishAchievement(
-        &ctx,
-        &info,
-        txn.message.AchievementId,
-        nowSeconds(io),
-    ) catch |err| blk: {
-        log.err("failed to finish achievement {d}: {t}", .{ txn.message.AchievementId, err });
-        break :blk pb.ErrorCode.InternalError;
-    };
-    txn.respond(.{ .ErrorCode = code });
-}
-
-pub fn onAchievementGetRewardRequest(
-    txn: *Transaction(pb.AchievementGetRewardRequest),
-    assets: *const Assets,
-    alloc: mem.Alloc,
-    io: std.Io,
-    fs: *FileSystem,
-    basic_comp: *PlayerBasicComponent,
-    inventory_comp: *PlayerInventoryComponent,
-) !void {
-    var scratch_state = std.heap.ArenaAllocator.init(alloc.gpa);
-    defer scratch_state.deinit();
-    const scratch = scratch_state.allocator();
-
-    var info = loadOrEmpty(scratch, fs, basic_comp.player_id);
-    const ctx: achievement.Context = .{
-        .alloc = alloc,
-        .fs = fs,
-        .assets = assets,
-        .conn = txn.conn,
-        .io = io,
-        .inventory_comp = inventory_comp,
-        .basic_comp = basic_comp,
-        .player_id = basic_comp.player_id,
-        .scratch = scratch,
-    };
-
-    const outcome = (if (txn.message.Flag)
-        achievement.claimGroup(&ctx, &info, txn.message.AchievementId, nowSeconds(io))
+    const claim_result = if (txn.message.IsGroupId)
+        achievement.claimGroup(&ctx, &info, txn.message.Id, achievement.nowSeconds(io))
     else
-        achievement.claimAchievement(&ctx, &info, txn.message.AchievementId)) catch |err| blk: {
-        log.err("failed to claim achievement reward {d} flag={}: {t}", .{
-            txn.message.AchievementId,
-            txn.message.Flag,
+        achievement.claimAchievement(&ctx, &info, txn.message.Id);
+    const outcome = claim_result catch |err| {
+        log_capture.err(.achievement_handler, "failed to commit achievement claim {d} for player {d}: {t}", .{
+            txn.message.Id,
+            basic_comp.player_id,
             err,
         });
-        break :blk achievement.ClaimOutcome{ .code = .InternalError };
+        txn.respond(.{ .ErrorCode = .InternalError, .Id = txn.message.Id, .IsGroupId = txn.message.IsGroupId });
+        return;
     };
-
     txn.respond(.{
         .ErrorCode = outcome.code,
-        .RewardItems = outcome.reward_items,
-        .Strings = .empty,
-    });
-}
-
-pub fn onAchievementGetMultiRewardRequest(
-    txn: *Transaction(pb.AchievementGetMultiRewardRequest),
-    assets: *const Assets,
-    alloc: mem.Alloc,
-    io: std.Io,
-    fs: *FileSystem,
-    basic_comp: *PlayerBasicComponent,
-    inventory_comp: *PlayerInventoryComponent,
-) !void {
-    var scratch_state = std.heap.ArenaAllocator.init(alloc.gpa);
-    defer scratch_state.deinit();
-    const scratch = scratch_state.allocator();
-
-    var info = loadOrEmpty(scratch, fs, basic_comp.player_id);
-    const ctx: achievement.Context = .{
-        .alloc = alloc,
-        .fs = fs,
-        .assets = assets,
-        .conn = txn.conn,
-        .io = io,
-        .inventory_comp = inventory_comp,
-        .basic_comp = basic_comp,
-        .player_id = basic_comp.player_id,
-        .scratch = scratch,
-    };
-
-    const achievement_ids = txn.message.Types.items;
-    const group_ids = txn.message.Ids.items;
-    if (achievement_ids.len == 0 and group_ids.len == 0) {
-        txn.respond(.{ .ErrorCode = .RequestParamError });
-        return;
-    }
-
-    var seen_achievements: std.array_hash_map.Auto(i32, void) = .empty;
-    defer seen_achievements.deinit(scratch);
-    for (achievement_ids) |id| {
-        const gop = try seen_achievements.getOrPut(scratch, id);
-        if (gop.found_existing) {
-            txn.respond(.{ .ErrorCode = .AchievementEntryIsReceive });
-            return;
-        }
-        const code = achievement.validateAchievementClaim(assets, &info, id);
-        if (code != .Success) {
-            txn.respond(.{ .ErrorCode = code });
-            return;
-        }
-    }
-
-    var seen_groups: std.array_hash_map.Auto(i32, void) = .empty;
-    defer seen_groups.deinit(scratch);
-    for (group_ids) |id| {
-        const gop = try seen_groups.getOrPut(scratch, id);
-        if (gop.found_existing) {
-            txn.respond(.{ .ErrorCode = .AchievementGroupEntryIsReceive });
-            return;
-        }
-        const code = achievement.validateGroupClaim(assets, &info, id);
-        if (code != .Success) {
-            txn.respond(.{ .ErrorCode = code });
-            return;
-        }
-    }
-
-    const now = nowSeconds(io);
-    for (achievement_ids) |id| {
-        const outcome = achievement.claimAchievement(&ctx, &info, id) catch |err| blk: {
-            log.err("failed to claim multi achievement {d}: {t}", .{ id, err });
-            break :blk achievement.ClaimOutcome{ .code = .InternalError };
-        };
-        if (outcome.code != .Success) {
-            txn.respond(.{ .ErrorCode = outcome.code });
-            return;
-        }
-    }
-    for (group_ids) |id| {
-        const outcome = achievement.claimGroup(&ctx, &info, id, now) catch |err| blk: {
-            log.err("failed to claim multi achievement group {d}: {t}", .{ id, err });
-            break :blk achievement.ClaimOutcome{ .code = .InternalError };
-        };
-        if (outcome.code != .Success) {
-            txn.respond(.{ .ErrorCode = outcome.code });
-            return;
-        }
-    }
-
-    var types_echo: std.ArrayList(i32) = .empty;
-    try types_echo.appendSlice(alloc.arena, achievement_ids);
-    var ids_echo: std.ArrayList(i32) = .empty;
-    try ids_echo.appendSlice(alloc.arena, group_ids);
-    txn.respond(.{
-        .ErrorCode = .Success,
-        .Types = types_echo,
-        .Ids = ids_echo,
+        .Id = txn.message.Id,
+        .IsGroupId = txn.message.IsGroupId,
+        .ItemMap = outcome.reward_items,
     });
 }

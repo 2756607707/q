@@ -18,6 +18,11 @@ pub const Entry = struct {
     role_id: i32,
     level: i32 = 1,
     attr: [3]i32 = .{ 0, 0, 0 },
+    // Cumulative "like" earned from training (the EntrustRoleLevel.NeedLike
+    // ladder is in this unit; a sum of the three capped attrs can never reach
+    // it, so it is tracked separately and never capped). Autostruct default
+    // keeps old saves loading (zon fills the missing field with 0).
+    like: i32 = 0,
 };
 
 entries: []Entry = &.{},
@@ -41,6 +46,19 @@ pub fn attrOf(info: *const MoonTeamInfo, role_id: i32) [3]i32 {
         if (e.role_id == role_id) return e.attr;
     }
     return .{ 0, 0, 0 };
+}
+
+pub fn likeOf(info: *const MoonTeamInfo, role_id: i32) i32 {
+    for (info.entries) |e| {
+        if (e.role_id == role_id) return e.like;
+    }
+    return 0;
+}
+
+pub fn addLike(info: *MoonTeamInfo, gpa: Allocator, role_id: i32, add: i32) !void {
+    const e = try getOrCreate(info, gpa, role_id);
+    const next = @as(i64, e.like) + @as(i64, add);
+    e.like = if (next > std.math.maxInt(i32)) std.math.maxInt(i32) else if (next < 0) 0 else @intCast(next);
 }
 
 fn getOrCreate(info: *MoonTeamInfo, gpa: Allocator, role_id: i32) !*Entry {

@@ -80,13 +80,6 @@ pub fn buildDailyNotify(item_id: i32, count: i32, days: i32) pb.MonthCardDailyRe
     };
 }
 
-pub fn buildBuyNotify(days: i32, item_id: i32, count: i32) pb.MonthCardBuyNotify {
-    return .{
-        .ItemId = item_id,
-        .Days = days,
-        .Count = count,
-    };
-}
 
 pub fn isMonthCardPayGift(assets: *const Assets, goods_id: i32) bool {
     if (goods_id <= 0) return false;

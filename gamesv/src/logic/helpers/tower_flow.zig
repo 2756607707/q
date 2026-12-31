@@ -84,8 +84,8 @@ fn useRepeatBossStartup(ai_id: ?i32, assets: *const Assets) bool {
 fn parseOptionalInt(value: ?std.json.Value) i32 {
     const raw = value orelse return 0;
     return switch (raw) {
-        .integer => |v| @intCast(v),
-        .float => |v| @intFromFloat(v),
+        .integer => |v| std.math.cast(i32, v) orelse 0,
+        .float => |v| if (std.math.isFinite(v) and v >= @as(f64, @floatFromInt(std.math.minInt(i32))) and v <= @as(f64, @floatFromInt(std.math.maxInt(i32)))) @as(i32, @intFromFloat(v)) else 0,
         .number_string => |v| std.fmt.parseInt(i32, v, 10) catch 0,
         .string => |v| std.fmt.parseInt(i32, v, 10) catch 0,
         else => 0,
@@ -140,7 +140,9 @@ pub fn findBabelLevelByInstId(assets: *const Assets, inst_id: i32) ?BabelTowerLe
     return null;
 }
 
-pub fn activeSeason(assets: *const Assets) i32 {
+pub fn activeSeason(assets: *const Assets, now_sec: i64) i32 {
+    const scheduled = @import("season_schedule.zig").slashWindow(now_sec).season_id;
+    if (scheduled > 0) return scheduled;
     var season: i32 = 0;
     for (assets.tables.slash_and_tower_cfg.items) |row| {
         if (row.Season > season) season = row.Season;
@@ -148,8 +150,8 @@ pub fn activeSeason(assets: *const Assets) i32 {
     return season;
 }
 
-pub fn findActiveSlashStageForInstance(assets: *const Assets, inst_id: i32) ?SlashAndTowerCfg {
-    const season = activeSeason(assets);
+pub fn findActiveSlashStageForInstance(assets: *const Assets, inst_id: i32, now_sec: i64) ?SlashAndTowerCfg {
+    const season = activeSeason(assets, now_sec);
     if (season <= 0) return null;
     for (assets.tables.slash_and_tower_cfg.items) |row| {
         if (row.Season != season) continue;
@@ -401,6 +403,16 @@ fn spawnSlashMonster(
     return entity;
 }
 
+fn stageLocation(base: [3]f32, angle: f32, radius: f32) [3]f32 {
+    return .{ base[0] + @cos(angle) * radius, base[1] + @sin(angle) * radius, base[2] };
+}
+
+test "stage spawns stay in the player XY plane" {
+    const point = stageLocation(.{ 10, 20, 30 }, std.math.pi / 2.0, 500);
+    try std.testing.expectApproxEqAbs(@as(f32, 520), point[1], 0.001);
+    try std.testing.expectEqual(30, point[2]);
+}
+
 pub fn spawnSlashStage(
     scene: *Scene,
     fs: *FileSystem,
@@ -411,9 +423,11 @@ pub fn spawnSlashStage(
     io: std.Io,
     inst_level: i32,
     stage_info: SlashTowerStageInfo,
+    dungeon: *PlayerDungeonComponent,
     base_location: [3]f32,
 ) !i32 {
     const total = stage_info.MonsterId.len;
+    if (total > dungeon.tower_expected_net_ids.len) return error.TooManyTowerMonsters;
     var spawned: i32 = 0;
     var entity_pbs: std.ArrayList(pb.EntityPb) = .empty;
     defer entity_pbs.deinit(alloc.gpa);
@@ -442,11 +456,7 @@ pub fn spawnSlashStage(
         else
             0.5;
         const radius: f32 = 450.0 + radius_fraction * 250.0;
-        const location = [3]f32{
-            base_location[0] + @cos(angle) * radius,
-            base_location[1],
-            base_location[2] + @sin(angle) * radius,
-        };
+        const location = stageLocation(base_location, angle, radius);
         const entity = try spawnSlashMonster(
             scene,
             fs,
@@ -465,6 +475,8 @@ pub fn spawnSlashStage(
             continue;
         };
         try entity_pbs.append(alloc.gpa, entity_pb);
+        dungeon.tower_expected_net_ids[@intCast(spawned)] = entity.net_id;
+        dungeon.tower_expected_configs[@intCast(spawned)] = monster_id;
         spawned += 1;
     }
 
@@ -474,7 +486,100 @@ pub fn spawnSlashStage(
             return err;
         };
     }
+    dungeon.tower_expected_config_count = @intCast(spawned);
     return spawned;
+}
+
+fn findNewTowerWaveRow(assets: *const Assets, wave_id: i32) ?Assets.DataTables.NewTowerWave {
+    for (assets.tables.new_tower_wave.items) |row| {
+        if (row.Id == wave_id) return row;
+    }
+    return null;
+}
+
+/// 4.0 NewTowerWave.MonsterId is a TemplateConfig.Id ("爬塔专用" boss
+/// templates), not a MonsterInfo.Id. Spawn it through the same template /
+/// blueprint path as slash monsters and report the initial HP (4.0-only
+/// NewTowerMonsterHpInfoNotify) alongside EntityAddNotify.
+pub fn spawnNewTowerWave(
+    scene: *Scene,
+    fs: *FileSystem,
+    assets: *const Assets,
+    conn: *Connection,
+    basic_comp: *const PlayerBasicComponent,
+    alloc: mem.Alloc,
+    io: std.Io,
+    inst_level: i32,
+    wave_id: i32,
+    dungeon: *PlayerDungeonComponent,
+    base_location: [3]f32,
+) !i32 {
+    const wave = findNewTowerWaveRow(assets, wave_id) orelse {
+        log.warn("new tower wave {d} has no config", .{wave_id});
+        return 0;
+    };
+    const template_config = assets.tables.template_config.getDataById(wave.MonsterId) orelse {
+        log.warn("new tower wave {d} template {d} missing", .{ wave.Id, wave.MonsterId });
+        return 0;
+    };
+    const blueprint_config = findBlueprintConfig(assets, template_config.BlueprintType) orelse {
+        log.warn("new tower wave {d} blueprint {s} missing", .{ wave.Id, template_config.BlueprintType });
+        return 0;
+    };
+    const entity = try spawnSlashMonster(
+        scene,
+        fs,
+        assets,
+        basic_comp,
+        alloc,
+        inst_level,
+        template_config,
+        blueprint_config,
+        base_location,
+    ) orelse return 0;
+    const storage = scene.entities.get(entity.index);
+    const entity_pb = storage.entityToProto(entity.net_id, alloc, assets) catch |err| {
+        log.warn("new tower wave {d} failed to build proto for monster {d}: {t}", .{ wave.Id, wave.MonsterId, err });
+        scene.rollbackSpawn(alloc.gpa, fs, entity.net_id) catch {};
+        return 0;
+    };
+    var entity_pbs: std.ArrayList(pb.EntityPb) = .empty;
+    defer entity_pbs.deinit(alloc.gpa);
+    try entity_pbs.append(alloc.gpa, entity_pb);
+    conn.push(alloc.gpa, io, pb.EntityAddNotify{ .EntityPbs = entity_pbs }) catch |err| {
+        log.err("failed to push new tower wave {d} entity: {t}", .{ wave.Id, err });
+        return err;
+    };
+    if (dungeon.tower_expected_net_ids.len > 0) {
+        dungeon.tower_expected_net_ids[0] = entity.net_id;
+        dungeon.tower_expected_configs[0] = wave.MonsterId;
+    }
+    dungeon.tower_expected_config_count = 1;
+
+    const AttrQuery = Scene.Query(&.{ Scene.Entity, *Scene.Entity.AttributeComponent });
+    const attrs: AttrQuery = .{ .iterator = .{ .entities = &scene.entities } };
+    if (attrs.byNetId(entity.net_id)) |item| {
+        const attr = item[1];
+        const life_index: usize = @intCast(@intFromEnum(pb.EAttributeType.Life));
+        const life_max_index: usize = @intCast(@intFromEnum(pb.EAttributeType.LifeMax));
+        var max_hp: i64 = 0;
+        var cur_hp: i64 = 0;
+        if (life_index < attr.attributes.len) cur_hp = attr.attributes[life_index].current;
+        if (life_max_index < attr.attributes.len) max_hp = attr.attributes[life_max_index].current;
+        if (max_hp <= 0) max_hp = cur_hp;
+        var hp_infos: std.ArrayList(pb.NewTowerMonsterHpInfo) = .empty;
+        defer hp_infos.deinit(alloc.gpa);
+        try hp_infos.append(alloc.gpa, .{
+            .WaveConfigId = wave.Id,
+            .IncId = entity.net_id,
+            .MaxHp = max_hp,
+            .CurHp = cur_hp,
+        });
+        conn.push(alloc.gpa, io, pb.NewTowerMonsterHpInfoNotify{ .MonsterHpInfos = hp_infos }) catch |err| {
+            log.warn("failed to push new tower wave {d} hp info: {t}", .{ wave.Id, err });
+        };
+    }
+    return 1;
 }
 
 pub fn collectBabelRunBuffs(
@@ -575,6 +680,28 @@ pub fn collectRoles(
         if (count >= limit) break;
     }
     return count;
+}
+
+pub fn applyWheelLoadout(
+    comp: *PlayerDungeonComponent,
+    param: pb.NewTowerCycleStartParam,
+    fallback_role_ids: []const i32,
+) void {
+    var role_buf: [8]i32 = [_]i32{0} ** 8;
+    var role_n: usize = 0;
+    for (param.RoleSaveInfos.items) |save| {
+        if (save.RoleId <= 0 or role_n >= role_buf.len) continue;
+        role_buf[role_n] = save.RoleId;
+        role_n += 1;
+    }
+    if (role_n == 0) {
+        for (fallback_role_ids) |role_id| {
+            if (role_id <= 0 or role_n >= role_buf.len) continue;
+            role_buf[role_n] = role_id;
+            role_n += 1;
+        }
+    }
+    comp.setWheelLoadout(role_buf[0..role_n], param.BuffIds.items, param.BurnRoleIds.items);
 }
 
 pub fn slashClearScore(row: SlashAndTowerCfg, monster_count: i32) i32 {
@@ -728,23 +855,3 @@ fn roles_len_nonempty(roles: []const i32) bool {
     return false;
 }
 
-pub fn buildSlashTeam(
-    alloc: std.mem.Allocator,
-    roles: []const i32,
-    skills: []const i32,
-    buff: i32,
-) !pb.SlashAndTowerTeam {
-    var role_list: std.ArrayList(i32) = .empty;
-    try role_list.appendSlice(alloc, roles);
-    var skill_list: std.ArrayList(i32) = .empty;
-    try skill_list.appendSlice(alloc, skills);
-    return .{
-        .RL_ = role_list,
-        .AL_ = buff,
-        .sjC = skill_list,
-    };
-}
-
-pub fn battleToSlashTeam(alloc: std.mem.Allocator, battle: pb.BattleFormation) !pb.SlashAndTowerTeam {
-    return buildSlashTeam(alloc, battle.SelectRoles.items, battle.SkillBranchIds.items, battle.BuffSelect);
-}

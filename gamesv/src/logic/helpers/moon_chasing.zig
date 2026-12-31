@@ -65,7 +65,7 @@ pub fn editTeamUnlocked(
 /// and never derives them (`EditTeamData.jGi` starts at 1 and nothing else in the
 /// client writes it except the server's own reply). A team that was never trained
 /// therefore answers 1 / 0,0,0 - the client ctor's exact default.
-fn teamEntry(info: ?*const MoonTeamInfo, row: Assets.DataTables.EntrustRole) pb.ActPb_DGs {
+fn teamEntry(info: ?*const MoonTeamInfo, row: Assets.DataTables.EntrustRole) pb.EntrustRoleInfo {
     return moon_team.teamEntry(info, row);
 }
 
@@ -78,8 +78,8 @@ pub fn buildOwnedEditTeams(
     side: *const PlayerSideQuestComponent,
     building_info: ?*const BuildingInfo,
     team_info: ?*const MoonTeamInfo,
-) !std.ArrayList(pb.ActPb_DGs) {
-    var list: std.ArrayList(pb.ActPb_DGs) = .empty;
+) !std.ArrayList(pb.EntrustRoleInfo) {
+    var list: std.ArrayList(pb.EntrustRoleInfo) = .empty;
     // Owned teams are at most one per table row, so one reservation up front
     // makes the appends below effectively infallible.
     try list.ensureTotalCapacity(arena, assets.tables.entrust_role.items.len);
@@ -99,12 +99,12 @@ pub fn buildOwnedEditTeams(
 /// `appendAssumeCapacity` asserts `len < capacity`, so a hard-coded 2 would turn
 /// a future third `UnLockCondition == 0` row into a panic - and a panic on the
 /// OOM fallback path is strictly worse than the OOM it exists to absorb. Reserving
-/// the whole table costs one allocation of `14 * @sizeOf(ActPb_DGs)`.
+/// the whole table costs one allocation of `14 * @sizeOf(EntrustRoleInfo)`.
 pub fn buildAlwaysOwnedEditTeams(
     arena: std.mem.Allocator,
     assets: *const Assets,
-) !std.ArrayList(pb.ActPb_DGs) {
-    var list: std.ArrayList(pb.ActPb_DGs) = .empty;
+) !std.ArrayList(pb.EntrustRoleInfo) {
+    var list: std.ArrayList(pb.EntrustRoleInfo) = .empty;
     try list.ensureTotalCapacity(arena, assets.tables.entrust_role.items.len);
     for (assets.tables.entrust_role.items) |row| {
         if (row.UnLockCondition != 0) continue;
@@ -156,17 +156,19 @@ pub fn pushUnlockedTeams(
     team_info: ?*const MoonTeamInfo,
     before: []const i32,
 ) void {
+    _ = conn;
+    _ = gpa;
+    _ = io;
+    _ = team_info;
+    // 4.0's protocol carries no edit-team request/notify pair at all (the
+    // 3.8 Act20217/Act23338 types do not exist upstream, and the activity
+    // panel has no MoonChasing handler in the baseline). There is no message
+    // to push without inventing one, so record the transition and let the
+    // activity panel read the real set the next time it opens.
     for (assets.tables.entrust_role.items) |row| {
         if (!editTeamUnlocked(assets, basic, main, side, building_info, row)) continue;
         if (containsId(before, row.Id)) continue;
-        log.info("moon chasing team {d} unlocked by quest transition", .{row.Id});
-        conn.push(gpa, io, pb.Act23338Notify{
-            .F1 = .{ .F2 = teamEntry(team_info, row) },
-            .F4 = 1, // Proto_TrackMoonRole
-        }) catch |err| {
-            log.warn("failed to push edit-team unlock for {d}: {t}", .{ row.Id, err });
-            return;
-        };
+        log.info("moon chasing team {d} unlocked by quest transition (no 4.0 wire push)", .{row.Id});
     }
 }
 
@@ -217,10 +219,10 @@ pub fn delegationUnlocked(
     return moonGate.conditionGate(assets, basic, main, side, building_info, row.UnlockCondition);
 }
 
-/// Every TrackMoonEntrust row as one `VGs`, in table order. BestEvaluateLevel
-/// (F3) is the best evaluation the player has ever earned on this delegation;
-/// there is no server-side delegation result store yet, so it starts at 0, which
-/// the client renders as "no best evaluation" (`HasBestEvaluate() { 0 < Vke }`).
+/// Every TrackMoonEntrust row as one `EntrustInfo`, in table order.
+/// `HistoryLevel` is the best evaluation the player has ever earned on this
+/// delegation; there is no server-side delegation result store yet, so it
+/// starts at 0, which the client renders as "no best evaluation".
 pub fn buildDelegationList(
     arena: std.mem.Allocator,
     assets: *const Assets,
@@ -228,14 +230,14 @@ pub fn buildDelegationList(
     main: *const PlayerQuestComponent,
     side: *const PlayerSideQuestComponent,
     building_info: ?*const BuildingInfo,
-) !std.ArrayList(pb.ActPb_VGs) {
-    var list: std.ArrayList(pb.ActPb_VGs) = .empty;
+) !std.ArrayList(pb.EntrustInfo) {
+    var list: std.ArrayList(pb.EntrustInfo) = .empty;
     try list.ensureTotalCapacity(arena, assets.tables.track_moon_entrust.items.len);
     for (assets.tables.track_moon_entrust.items) |row| {
         list.appendAssumeCapacity(.{
-            .F1 = row.Id,
-            .F2 = delegationUnlocked(assets, basic, main, side, building_info, row),
-            .F3 = 0,
+            .EntrustId = row.Id,
+            .IsVisiable = delegationUnlocked(assets, basic, main, side, building_info, row),
+            .HistoryLevel = 0,
         });
     }
     return list;

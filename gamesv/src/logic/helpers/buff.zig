@@ -196,12 +196,20 @@ fn calculate_buff_effects(
 
             const current: i32 = blk: {
                 const idx = @intFromEnum(buff_data.GameAttributeID);
-                if (target_attr.attributes.len > idx) {
+                if (idx >= 0 and target_attr.attributes.len > @as(usize, @intCast(idx))) {
                     break :blk target_attr.attributes[@intCast(idx)].current;
                 }
                 break :blk 0;
             };
-            const increment: i32 = @intFromFloat(@as(f64, @floatFromInt(current)) * modifier / 1e4);
+            const raw_increment = @as(f64, @floatFromInt(current)) * modifier / 1e4;
+            const increment: i32 = if (!std.math.isFinite(raw_increment))
+                0
+            else
+                @intFromFloat(std.math.clamp(
+                    raw_increment,
+                    @as(f64, @floatFromInt(std.math.minInt(i32))),
+                    @as(f64, @floatFromInt(std.math.maxInt(i32))),
+                ));
 
             return try attributes_helper.change_attr(
                 target_attr,
@@ -211,12 +219,6 @@ fn calculate_buff_effects(
                 increment,
                 alloc,
             );
-        },
-        .OverrideFromAttr => {
-            // Entering the enraged state refills the white bar from RageMax.
-            if (buff_data.Id != 70000046) return .empty;
-            return attributes_helper.change_attr(target_attr, .Rage, .Override, .Current,
-                target_attr.attributes[@intFromEnum(pb.EAttributeType.RageMax)].current, alloc);
         },
         .AddFromAttr => {
             if (buff_data.CalculationPolicy.len < 2) return error.InvalidCalculationPolicy;

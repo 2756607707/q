@@ -35,14 +35,24 @@ fn parseArg(comptime T: type, s: []const u8) !T {
     };
 }
 
+pub const admin_player_ids: []const i32 = &.{};
+pub const max_command_bytes: usize = 4096;
+pub const max_command_tokens: usize = 64;
+
+pub fn isAdmin(player_id: i32) bool {
+    return std.mem.indexOfScalar(i32, admin_player_ids, player_id) != null;
+}
+
 pub fn dispatch(state: *State, gpa: std.mem.Allocator, io: std.Io, events: *EventQueue, input: []const u8) !void {
+    if (input.len > max_command_bytes) return error.CommandTooLong;
     var commands = std.mem.splitScalar(u8, input, ';');
     while (commands.next()) |command| {
-        var tokens: [64][]const u8 = undefined;
+        var tokens: [max_command_tokens][]const u8 = undefined;
         var token_count: usize = 0;
         var split_iter = std.mem.splitScalar(u8, std.mem.trim(u8, command, " "), ' ');
         while (split_iter.next()) |tok| {
             if (tok.len == 0) continue;
+            if (token_count >= tokens.len) return error.TooManyTokens;
             tokens[token_count] = tok;
             token_count += 1;
         }

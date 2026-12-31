@@ -10,16 +10,17 @@ const PlayerRoleComponent = @import("../../logic/component/player/PlayerRoleComp
 const PlayerEchoComponent = @import("../../logic/component/player/PlayerEchoComponent.zig");
 const PlayerInventoryComponent = @import("../../logic/component/player/PlayerInventoryComponent.zig");
 const PlayerBasicComponent = @import("../../logic/component/player/PlayerBasicComponent.zig");
-const InventoryInfo = @import("../../fs/InventoryInfo.zig");
 const WeaponItem = @import("../../fs/WeaponItem.zig");
 const comp_util = @import("../../logic/component/comp_util.zig");
+const file_util = @import("../../fs/file_util.zig");
+const item_txn = @import("../../logic/helpers/item_txn.zig");
+const log_capture = @import("../../log_capture.zig");
+const condition_eval = @import("../../logic/helpers/condition_eval.zig");
 const FightBuffComponent = @import("../../logic/component/entity/FightBuffComponent.zig");
 const EventQueue = @import("../../logic/EventQueue.zig");
 const RoleAttributeSync = @import("../helpers/role_attribute_sync.zig");
 const BuffTimerScheduler = @import("../../logic/schedulers/BuffTimerScheduler.zig");
 const buff_helper = @import("../../logic/helpers/buff.zig");
-const condition_eval = @import("../../logic/helpers/condition_eval.zig");
-const daily_progress = @import("../../logic/helpers/daily_progress.zig");
 
 fn appendEquipTakeOnData(
     list: *std.ArrayList(pb.RoleLoadEquipData),
@@ -162,6 +163,11 @@ fn weaponLevelLimit(assets: *const Assets, breach_id: i32, breach: i32) i32 {
     return 90;
 }
 
+fn weaponExpItemValue(assets: *const Assets, item_id: i32) i32 {
+    const item = assets.tables.weapon_exp_item.getDataById(item_id) orelse return 0;
+    return item.BasicExp;
+}
+
 fn weaponBreachRow(assets: *const Assets, breach_id: i32, level: i32) ?Assets.DataTables.WeaponBreach {
     for (assets.tables.weapon_breach.items) |entry| {
         if (entry.BreachId == breach_id and entry.Level == level) return entry;
@@ -169,47 +175,57 @@ fn weaponBreachRow(assets: *const Assets, breach_id: i32, level: i32) ?Assets.Da
     return null;
 }
 
-fn saveWeaponSync(alloc: mem.Alloc, fs: *FileSystem, weapon_comp: *PlayerWeaponComponent, incr_id: i32) !void {
-    const weapon = weapon_comp.weapon_map.getPtr(incr_id) orelse return;
-    const path = try std.fmt.allocPrint(alloc.arena, "player/{}/weapon/{}", .{ weapon_comp.player_id, incr_id });
-    try comp_util.saveStruct(fs, weapon.*, path, alloc.arena);
+fn weaponPath(alloc: mem.Alloc, weapon_comp: *PlayerWeaponComponent, incr_id: i32) ![]const u8 {
+    return std.fmt.allocPrint(alloc.arena, "player/{}/{s}/{}", .{ weapon_comp.player_id, WeaponItem.data_dir, incr_id });
 }
 
+fn saveWeaponSync(alloc: mem.Alloc, fs: *FileSystem, weapon_comp: *PlayerWeaponComponent, incr_id: i32) !void {
+    const weapon = weapon_comp.weapon_map.getPtr(incr_id) orelse return;
+    try comp_util.saveStruct(fs, weapon.*, try weaponPath(alloc, weapon_comp, incr_id), alloc.arena);
+}
+
+// Stages costs + the upgraded weapon (+ duplicate removal) as one writeRewards
+// batch; item_txn rolls live components back if the batch fails.
 fn commitWeaponUpgrade(
     alloc: mem.Alloc,
     fs: *FileSystem,
+    conn: *@import("../Connection.zig"),
+    io: std.Io,
+    assets: *const Assets,
     basic: *PlayerBasicComponent,
     inventory: *PlayerInventoryComponent,
     weapons: *PlayerWeaponComponent,
     id: i32,
     upgraded: WeaponItem,
     costs: *const std.AutoHashMapUnmanaged(i32, i32),
-    updates: *std.ArrayList(pb.MapEntry(i32, i32)),
-) !void {
-    const log = std.log.scoped(.weapon);
-    const role_helper = @import("../../logic/helpers/role.zig");
-    var staged = inventory.*;
-    staged.info.normal_items = try alloc.gpa.dupe(InventoryInfo.NormalItem, inventory.info.normal_items);
-    errdefer alloc.gpa.free(staged.info.normal_items);
-    var balance = basic.*;
-    var spent = false;
-    try @import("role.zig").consumeCosts(&balance, &staged, alloc, costs, updates, &spent);
-
-    const inv_path = try std.fmt.allocPrint(alloc.arena, "player/{d}/{s}", .{ inventory.player_id, InventoryInfo.data_path });
-    const path = try weaponPath(alloc, weapons, id);
-    const current = weapons.weapon_map.getPtr(id).?;
-    errdefer comp_util.saveStruct(fs, inventory.info, inv_path, alloc.arena) catch |e| log.err("inventory rollback failed: {t}", .{e});
-    try comp_util.saveStruct(fs, staged.info, inv_path, alloc.arena);
-    errdefer if (spent) {
-        role_helper.saveBasicInfo(fs, alloc.arena, basic) catch |e| log.err("balance rollback failed: {t}", .{e});
-    };
-    if (spent) try role_helper.saveBasicInfo(fs, alloc.arena, &balance);
-    errdefer comp_util.saveStruct(fs, current.*, path, alloc.arena) catch |e| log.err("weapon rollback failed: {t}", .{e});
-    try comp_util.saveStruct(fs, upgraded, path, alloc.arena);
-    alloc.gpa.free(inventory.info.normal_items);
-    inventory.info = staged.info;
-    basic.* = balance;
-    current.* = upgraded;
+    extra_saves: []const FileSystem.Save,
+) !item_txn.Result {
+    var consumes: std.ArrayList(item_txn.Item) = .empty;
+    var iterator = costs.iterator();
+    while (iterator.next()) |cost| {
+        if (cost.value_ptr.* <= 0) continue;
+        try consumes.append(alloc.arena, .{ .id = cost.key_ptr.*, .count = cost.value_ptr.* });
+    }
+    var saves: std.ArrayList(FileSystem.Save) = .empty;
+    try saves.append(alloc.arena, .{
+        .path = try weaponPath(alloc, weapons, id),
+        .content = try file_util.serializeZon(alloc.arena, upgraded),
+    });
+    try saves.appendSlice(alloc.arena, extra_saves);
+    const result = try item_txn.transact(
+        alloc,
+        fs,
+        conn,
+        io,
+        assets,
+        inventory,
+        basic,
+        consumes.items,
+        &.{},
+        saves.items,
+    );
+    weapons.weapon_map.getPtr(id).?.* = upgraded;
+    return result;
 }
 
 pub fn onWeaponLevelUpRequest(
@@ -260,9 +276,11 @@ pub fn onWeaponLevelUpRequest(
         if (item.ItemId == 0 or item.Count <= 0) continue;
         const material = assets.tables.weapon_exp_item.getDataById(item.ItemId) orelse continue;
         if (material.BasicExp <= 0) continue;
-        gained_exp += @as(i64, material.BasicExp) * item.Count;
-        fee += @as(i64, material.Cost) * item.Count;
-        if (gained_exp > std.math.maxInt(i32) - weapon.exp or fee > std.math.maxInt(i32)) {
+        gained_exp +|= @as(i64, material.BasicExp) * item.Count;
+        // 4.0 WeaponExpItem carries a per-item gold fee (Cost) next to BasicExp;
+        // the ported handler used to hand out the experience for free.
+        fee +|= @as(i64, material.Cost) * item.Count;
+        if (gained_exp > std.math.maxInt(i32) or fee > std.math.maxInt(i32)) {
             txn.respond(.{ .ErrorCode = .ErrWeaponConsumeInvalid, .IncId = request.IncId });
             return;
         }
@@ -290,9 +308,18 @@ pub fn onWeaponLevelUpRequest(
     }
 
     if (fee > 0) try costs.put(alloc.gpa, 2, @intCast(fee));
-    const old_level = weapon.level;
     var upgraded = weapon.*;
-    upgraded.exp += @intCast(gained_exp);
+    const gained_i32: i32 = @intCast(gained_exp);
+    if (upgraded.exp > std.math.maxInt(i32) - gained_i32) {
+        txn.respond(.{
+            .ErrorCode = .ErrWeaponLevelUpNoExp,
+            .IncId = request.IncId,
+            .WeaponLevel = weapon.level,
+            .WeaponExp = weapon.exp,
+        });
+        return;
+    }
+    upgraded.exp += gained_i32;
     while (upgraded.level < limit) {
         const needed_exp = weaponLevelExp(assets, config.LevelId, upgraded.level);
         if (needed_exp <= 0 or upgraded.exp < needed_exp) break;
@@ -301,36 +328,27 @@ pub fn onWeaponLevelUpRequest(
     }
     if (upgraded.level >= limit) upgraded.exp = 0;
 
-    var item_map: std.ArrayList(pb.MapEntry(i32, i32)) = .empty;
-    commitWeaponUpgrade(alloc, fs, basic_comp, inventory_comp, weapon_comp, request.IncId, upgraded, &costs, &item_map) catch |err| {
+    const result = commitWeaponUpgrade(alloc, fs, txn.conn, io, assets, basic_comp, inventory_comp, weapon_comp, request.IncId, upgraded, &costs, &.{}) catch |err| {
         if (err == error.ConsumeNotEnough) {
             txn.respond(.{ .ErrorCode = .ErrConsumeNotEnough, .IncId = request.IncId });
         } else {
-            std.log.scoped(.weapon).err("failed to upgrade weapon {d}: {t}", .{ request.IncId, err });
+            log_capture.err(.weapon, "failed to upgrade weapon {d}: {t}", .{ request.IncId, err });
             txn.respond(.{ .ErrorCode = .ErrWeaponConsumeInvalid, .IncId = request.IncId });
         }
         return;
     };
-    try @import("role.zig").notifyItemBalances(txn.conn, alloc, io, item_map.items);
     try events.enqueue(.weapon_info_modified, .{ .incr_id = request.IncId });
-    if (weapon.level > old_level) {
-        daily_progress.bump(.{
-            .gpa = alloc.gpa,
-            .arena = alloc.arena,
-            .fs = fs,
-            .player_id = weapon_comp.player_id,
-        }, .weapon_levelup, 1);
-    }
     if (weapon.role_id) |role_id| {
         try RoleAttributeSync.refreshRole(txn, alloc, fs, scene, assets, role_comp, weapon_comp, echo_comp, stat_query, role_id, io);
     }
 
+    const final = weapon_comp.weapon_map.get(request.IncId).?;
     txn.respond(.{
         .ErrorCode = .Success,
         .IncId = request.IncId,
-        .WeaponLevel = weapon.level,
-        .WeaponExp = weapon.exp,
-        .ItemMap = item_map,
+        .WeaponLevel = final.level,
+        .WeaponExp = final.exp,
+        .ItemMap = result.item_map,
     });
 }
 
@@ -367,23 +385,23 @@ pub fn onWeaponBreachRequest(
         txn.respond(.{ .ErrorCode = .ErrWeaponResonConfigNotFound });
         return;
     };
-    if (weaponBreachRow(assets, config.BreachId, weapon.breach + 1) == null) {
-        // No next breach row means the weapon is already at its cap; the old
-        // Success response let the client show a phantom upgrade.
-        txn.respond(.{
-            .ErrorCode = .ErrWeaponLevelLimit,
-            .IncId = request.IncId,
-            .WeaponBreach = weapon.breach,
-        });
+    // WeaponBreachRequest carries only the weapon id; every gate and price has
+    // to come from 4.0's WeaponBreach row, or a breach is a free upgrade.
+    const next_breach = std.math.add(i32, weapon.breach, 1) catch {
+        txn.respond(.{ .ErrorCode = .ErrWeaponLevelLimit, .IncId = request.IncId, .WeaponBreach = weapon.breach });
+        return;
+    };
+    if (weaponBreachRow(assets, config.BreachId, next_breach) == null) {
+        txn.respond(.{ .ErrorCode = .ErrWeaponLevelLimit, .IncId = request.IncId, .WeaponBreach = weapon.breach });
         return;
     }
-    // WeaponDataBase reads requirements and costs from the current tier.
     const breach = weaponBreachRow(assets, config.BreachId, weapon.breach) orelse {
         txn.respond(.{ .ErrorCode = .ErrWeaponBreachLimit, .IncId = request.IncId });
         return;
     };
     if (breach.ConditionId > 0 and !condition_eval.evaluateCondition(.{
-        .assets = assets, .basic_comp = basic_comp,
+        .assets = assets,
+        .basic_comp = basic_comp,
     }, breach.ConditionId, 0)) {
         txn.respond(.{ .ErrorCode = .ErrWeaponBreachLimit, .IncId = request.IncId });
         return;
@@ -395,8 +413,6 @@ pub fn onWeaponBreachRequest(
 
     var costs: std.AutoHashMapUnmanaged(i32, i32) = .empty;
     defer costs.deinit(alloc.gpa);
-    // WeaponBreach rows carry a flat gold fee next to the material map; the
-    // cost loop only read Consume, so breaches were free of that fee.
     if (breach.GoldConsume > 0) {
         try costs.put(alloc.gpa, 2, breach.GoldConsume);
     }
@@ -412,25 +428,24 @@ pub fn onWeaponBreachRequest(
 
     var upgraded = weapon.*;
     upgraded.breach += 1;
-    var item_map: std.ArrayList(pb.MapEntry(i32, i32)) = .empty;
-    commitWeaponUpgrade(alloc, fs, basic_comp, inventory_comp, weapon_comp, request.IncId, upgraded, &costs, &item_map) catch |err| {
+    _ = commitWeaponUpgrade(alloc, fs, txn.conn, io, assets, basic_comp, inventory_comp, weapon_comp, request.IncId, upgraded, &costs, &.{}) catch |err| {
         if (err == error.ConsumeNotEnough) {
             txn.respond(.{ .ErrorCode = .ErrConsumeNotEnough, .IncId = request.IncId });
         } else {
-            std.log.scoped(.weapon).err("failed to upgrade weapon {d}: {t}", .{ request.IncId, err });
+            log_capture.err(.weapon, "failed to breach weapon {d}: {t}", .{ request.IncId, err });
             txn.respond(.{ .ErrorCode = .ErrWeaponConsumeInvalid, .IncId = request.IncId });
         }
         return;
     };
-    try @import("role.zig").notifyItemBalances(txn.conn, alloc, io, item_map.items);
     try events.enqueue(.weapon_info_modified, .{ .incr_id = request.IncId });
 
+    const final = weapon_comp.weapon_map.get(request.IncId).?;
     var it = query.iterator;
     while (it.next()) |item| {
         const entity, const config_item, const equip = item;
-        if (config_item.config_id != weapon.role_id) continue;
+        if (config_item.config_id != final.role_id) continue;
 
-        equip.weapon_breach_level = weapon.breach;
+        equip.weapon_breach_level = final.breach;
 
         try txn.conn.push(alloc.gpa, io, pb.EntityEquipChangeNotify{
             .EntityId = entity.net_id,
@@ -444,57 +459,33 @@ pub fn onWeaponBreachRequest(
     txn.respond(.{
         .ErrorCode = .Success,
         .IncId = request.IncId,
-        .WeaponBreach = weapon.breach,
+        .WeaponBreach = final.breach,
     });
 }
 
 const WeaponDuplicate = struct {
     incr_id: i32,
-    item: WeaponItem,
 };
 
-fn weaponPath(alloc: mem.Alloc, weapon_comp: *PlayerWeaponComponent, incr_id: i32) ![]const u8 {
-    return std.fmt.allocPrint(alloc.arena, "player/{}/weapon/{}", .{ weapon_comp.player_id, incr_id });
-}
-
-// Take one unequipped duplicate of the same weapon out of the map and off
-// disk. On a failed delete the map entry is restored, so the caller can abort
-// with the duplicate still owned.
-fn takeDuplicate(
-    alloc: mem.Alloc,
-    fs: *FileSystem,
+// Finds an unequipped duplicate of the same weapon; removal happens only
+// after the single writeRewards batch in commitWeaponUpgrade succeeds.
+fn findDuplicate(
     weapon_comp: *PlayerWeaponComponent,
     target_id: i32,
     weapon_id: i32,
     consume_id: i32,
-) !?WeaponDuplicate {
+) ?WeaponDuplicate {
     if (consume_id == target_id) return null;
     const consumed = weapon_comp.weapon_map.get(consume_id) orelse return null;
     if (consumed.id != weapon_id or consumed.role_id != null) return null;
-
-    const taken = consumed;
-    _ = weapon_comp.weapon_map.orderedRemove(consume_id);
-    fs.deleteFile(try weaponPath(alloc, weapon_comp, consume_id)) catch |err| {
-        weapon_comp.weapon_map.put(alloc.gpa, consume_id, taken) catch {};
-        return err;
-    };
-    return .{ .incr_id = consume_id, .item = taken };
+    return .{ .incr_id = consume_id };
 }
 
-fn restoreDuplicate(
-    alloc: mem.Alloc,
-    fs: *FileSystem,
-    weapon_comp: *PlayerWeaponComponent,
-    duplicate: WeaponDuplicate,
-) void {
-    weapon_comp.weapon_map.put(alloc.gpa, duplicate.incr_id, duplicate.item) catch |err| {
-        std.log.scoped(.weapon).err("failed to restore weapon duplicate {d}: {t}", .{ duplicate.incr_id, err });
-        return;
-    };
-    const path = weaponPath(alloc, weapon_comp, duplicate.incr_id) catch return;
-    comp_util.saveStruct(fs, duplicate.item, path, alloc.arena) catch |err| {
-        std.log.scoped(.weapon).err("failed to restore weapon file {d}: {t}", .{ duplicate.incr_id, err });
-    };
+fn resonAlternativeContains(ids: []const i32, item_id: i32) bool {
+    for (ids) |id| {
+        if (id == item_id) return true;
+    }
+    return false;
 }
 
 pub fn onWeaponResonUpRequest(
@@ -508,8 +499,17 @@ pub fn onWeaponResonUpRequest(
         *Scene.Entity.ConfigComponent,
         *Scene.Entity.FightBuffComponent,
     }),
+    stat_query: Scene.Query(&.{
+        Scene.Entity,
+        *Scene.Entity.ConfigComponent,
+        *Scene.Entity.AttributeComponent,
+    }),
     assets: *const Assets,
+    role_comp: *PlayerRoleComponent,
     weapon_comp: *PlayerWeaponComponent,
+    echo_comp: *PlayerEchoComponent,
+    inventory_comp: *PlayerInventoryComponent,
+    basic_comp: *PlayerBasicComponent,
     buff_timers: *BuffTimerScheduler,
     io: std.Io,
 ) !void {
@@ -519,72 +519,120 @@ pub fn onWeaponResonUpRequest(
         txn.respond(.{ .ErrorCode = .ErrWeaponConsumeItemNotFound });
         return;
     };
-    const config = assets.tables.weapon_conf.getDataById(weapon.id) orelse {
+    const weapon_id: i32 = weapon.id;
+    const current_reson: i32 = weapon.reson_level;
+    const config = assets.tables.weapon_conf.getDataById(weapon_id) orelse {
         txn.respond(.{ .ErrorCode = .ErrWeaponResonConfigNotFound });
         return;
     };
 
-    if (weapon.reson_level >= config.ResonLevelLimit) {
-        txn.respond(.{ .ErrorCode = .ErrWeaponResonLevelLimit, .IncId = request.IncId, .ResonLevel = weapon.reson_level });
+    if (current_reson >= config.ResonLevelLimit) {
+        txn.respond(.{ .ErrorCode = .ErrWeaponResonLevelLimit, .IncId = request.IncId, .ResonLevel = current_reson });
         return;
     }
 
-    // Map removals/inserts can rehash and invalidate `weapon`; keep the ids
-    // and level needed after the consume loops.
-    const target_weapon_id = weapon.id;
-    const base_reson_level = weapon.reson_level;
+    // The row at the current level prices the upgrade: the 3.8 client's
+    // GetResonanceNeedMoney sums GoldConsume over rows [current, target) and
+    // offers row.AlternativeConsume next to same-weapon duplicates.
+    const reson = assets.tables.getWeaponReson(config.ResonId, current_reson) orelse {
+        txn.respond(.{ .ErrorCode = .ErrWeaponResonConfigNotFound, .IncId = request.IncId, .ResonLevel = current_reson });
+        return;
+    };
 
-    var removed_ids: std.ArrayList(i32) = .empty;
-    var duplicate: ?WeaponDuplicate = null;
-    for (request.ConsumeList.items) |consume_id| {
-        const maybe_duplicate = takeDuplicate(alloc, fs, weapon_comp, request.IncId, target_weapon_id, consume_id) catch |err| {
-            std.log.scoped(.weapon).err("failed to remove weapon duplicate {d}: {t}", .{ consume_id, err });
-            txn.respond(.{ .ErrorCode = .ErrWeaponResonConsumeItem, .IncId = request.IncId, .ResonLevel = base_reson_level });
+    var costs: std.AutoHashMapUnmanaged(i32, i32) = .empty;
+    defer costs.deinit(alloc.gpa);
+    if (reson.GoldConsume > 0) {
+        if (basic_comp.info.attributes.coin < reson.GoldConsume) {
+            txn.respond(.{ .ErrorCode = .ErrWeaponResonConsumeGold, .IncId = request.IncId, .ResonLevel = current_reson });
             return;
-        };
-        duplicate = maybe_duplicate orelse continue;
-        try removed_ids.append(alloc.arena, duplicate.?.incr_id);
-        break;
+        }
+        try costs.put(alloc.gpa, 2, reson.GoldConsume);
     }
-    if (duplicate == null) {
-        for (request.ConsumeItemList.items) |item| {
-            const maybe_duplicate = takeDuplicate(alloc, fs, weapon_comp, request.IncId, target_weapon_id, item.IncId) catch |err| {
-                std.log.scoped(.weapon).err("failed to remove weapon duplicate {d}: {t}", .{ item.IncId, err });
-                txn.respond(.{ .ErrorCode = .ErrWeaponResonConsumeItem, .IncId = request.IncId, .ResonLevel = base_reson_level });
-                return;
-            };
-            duplicate = maybe_duplicate orelse continue;
-            try removed_ids.append(alloc.arena, duplicate.?.incr_id);
-            break;
+
+    // MaterialPlaceType == 1 rows list an alternative inventory item as the
+    // only resonance material; type 0 rows also accept unequipped duplicates
+    // of the same weapon.
+    const allow_duplicate = reson.MaterialPlaceType != 1;
+    var duplicate: ?WeaponDuplicate = null;
+    var removed_ids: std.ArrayList(i32) = .empty;
+    var material_item_id: i32 = 0;
+
+    if (allow_duplicate) {
+        for (request.ConsumeList.items) |consume_id| {
+            duplicate = findDuplicate(weapon_comp, request.IncId, weapon_id, consume_id);
+            if (duplicate != null) break;
+        }
+        if (duplicate == null) {
+            for (request.ConsumeItemList.items) |item| {
+                if (item.IncId == 0) continue;
+                duplicate = findDuplicate(weapon_comp, request.IncId, weapon_id, item.IncId);
+                if (duplicate != null) break;
+            }
+        }
+        if (duplicate) |dup| {
+            try removed_ids.append(alloc.arena, dup.incr_id);
         }
     }
 
     if (duplicate == null) {
-        txn.respond(.{ .ErrorCode = .ErrWeaponResonConsumeItem, .IncId = request.IncId, .ResonLevel = base_reson_level });
-        return;
+        for (request.ConsumeItemList.items) |item| {
+            if (item.IncId != 0) continue;
+            if (resonAlternativeContains(reson.AlternativeConsume, item.ItemId)) {
+                material_item_id = item.ItemId;
+                break;
+            }
+        }
+        if (material_item_id == 0) {
+            txn.respond(.{ .ErrorCode = .ErrWeaponResonConsumeItem, .IncId = request.IncId, .ResonLevel = current_reson });
+            return;
+        }
+        const need: i32 = if (reson.Consume > 0) reson.Consume else 1;
+        if (inventory_comp.info.normalItemCount(material_item_id) < need) {
+            txn.respond(.{ .ErrorCode = .ErrWeaponResonConsumeItem, .IncId = request.IncId, .ResonLevel = current_reson });
+            return;
+        }
+        try costs.put(alloc.gpa, material_item_id, need);
     }
 
     const target_weapon = weapon_comp.weapon_map.getPtr(request.IncId) orelse {
-        restoreDuplicate(alloc, fs, weapon_comp, duplicate.?);
         txn.respond(.{ .ErrorCode = .ErrWeaponConsumeItemNotFound });
         return;
     };
-    target_weapon.reson_level += 1;
-    saveWeaponSync(alloc, fs, weapon_comp, request.IncId) catch |err| {
-        target_weapon.reson_level -= 1;
-        // The duplicate file is already gone; put it back so a failed save
-        // never consumes the material without granting the resonance.
-        restoreDuplicate(alloc, fs, weapon_comp, duplicate.?);
-        std.log.scoped(.weapon).err("failed to save weapon {d} after reson up: {t}", .{ request.IncId, err });
-        txn.respond(.{ .ErrorCode = .ErrWeaponConsumeItemNotFound });
-        return;
-    };
-    try events.enqueue(.weapon_info_modified, .{ .incr_id = request.IncId });
-    try txn.conn.push(alloc.gpa, io, pb.WeaponItemRemoveNotify{ .WeaponItemIncrIdList = removed_ids });
+    var upgraded = target_weapon.*;
+    upgraded.reson_level += 1;
 
-    if (target_weapon.role_id) |role_id| {
-        const old_reson = assets.tables.getWeaponReson(config.ResonId, target_weapon.reson_level - 1);
-        const new_reson = assets.tables.getWeaponReson(config.ResonId, target_weapon.reson_level);
+    var extra_saves: std.ArrayList(FileSystem.Save) = .empty;
+    if (duplicate) |dup| {
+        try extra_saves.append(alloc.arena, .{
+            .path = try weaponPath(alloc, weapon_comp, dup.incr_id),
+            .delete = true,
+        });
+    }
+    _ = commitWeaponUpgrade(alloc, fs, txn.conn, io, assets, basic_comp, inventory_comp, weapon_comp, request.IncId, upgraded, &costs, extra_saves.items) catch |err| {
+        if (err == error.ConsumeNotEnough) {
+            const code: pb.ErrorCode = if (material_item_id == 0) .ErrWeaponResonConsumeGold else .ErrWeaponResonConsumeItem;
+            txn.respond(.{ .ErrorCode = code, .IncId = request.IncId, .ResonLevel = current_reson });
+        } else {
+            log_capture.err(.weapon, "failed to save weapon {d} after reson up: {t}", .{ request.IncId, err });
+            txn.respond(.{ .ErrorCode = .ErrWeaponResonConsumeItem });
+        }
+        return;
+    };
+    if (duplicate) |dup| {
+        _ = weapon_comp.weapon_map.orderedRemove(dup.incr_id);
+    }
+
+    if (removed_ids.items.len != 0) {
+        txn.conn.push(alloc.gpa, io, pb.WeaponItemRemoveNotify{ .WeaponItemIncrIdList = removed_ids }) catch |err|
+            log_capture.err(.weapon, "failed to push weapon remove notify: {t}", .{err});
+    }
+    try events.enqueue(.weapon_info_modified, .{ .incr_id = request.IncId });
+
+    const final_weapon = weapon_comp.weapon_map.getPtr(request.IncId) orelse return error.WeaponNotFound;
+    if (final_weapon.role_id) |role_id| {
+        try RoleAttributeSync.refreshRole(txn, alloc, fs, scene, assets, role_comp, weapon_comp, echo_comp, stat_query, role_id, io);
+        const old_reson = assets.tables.getWeaponReson(config.ResonId, final_weapon.reson_level - 1);
+        const new_reson = assets.tables.getWeaponReson(config.ResonId, final_weapon.reson_level);
 
         var it = query.iterator;
         while (it.next()) |item| {
@@ -616,7 +664,7 @@ pub fn onWeaponResonUpRequest(
     txn.respond(.{
         .ErrorCode = .Success,
         .IncId = request.IncId,
-        .ResonLevel = target_weapon.reson_level,
+        .ResonLevel = final_weapon.reson_level,
     });
 }
 
@@ -646,7 +694,10 @@ pub fn onEquipTakeOnRequest(
     io: std.Io,
 ) !void {
     const now_ms = (std.Io.Clock.awake).now(io).toMilliseconds();
-    const data = txn.message.Data orelse return;
+    const data = txn.message.Data orelse {
+        txn.respond(.{ .ErrorCode = .RequestParamError });
+        return;
+    };
 
     var send_data: std.ArrayList(pb.RoleLoadEquipData) = .empty;
     defer send_data.deinit(alloc.arena);

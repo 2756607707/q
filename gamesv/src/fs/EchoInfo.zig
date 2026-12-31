@@ -36,6 +36,10 @@ unack_sub_prop: []Prop = &.{},
 lock_prop_index: []i32 = &.{},
 stack_count: i32 = 1,
 
+pub fn stackCount(item: EchoInfo) i32 {
+    return if (item.stack_count > 0) item.stack_count else 1;
+}
+
 pub const Prop = struct {
     id: i32,
     value: i32,
@@ -69,11 +73,6 @@ pub fn nextAfterPresetGroups(groups: []const VisionGroup) i32 {
     return next_id;
 }
 
-pub const DevelopUnlock = struct {
-    monster_id: i32,
-    condition_id: i32,
-};
-
 pub const CalabashInfo = struct {
     pub const default: CalabashInfo = .{};
     level: i32 = 0,
@@ -96,22 +95,20 @@ pub const CalabashInfo = struct {
     }
 };
 
+pub const DevelopUnlock = struct {
+    monster_id: i32,
+    condition_id: i32,
+};
+
 pub const ProjectorSkin = struct {
     monster_id: i32,
     skin_id: i32,
 };
 
 pub fn defaultCalabashInfo(gpa: Allocator, assets: *const Assets) !CalabashInfo {
-    // Level 0 is the fresh state (CalabashLevel has a Level 0 row with no reward);
-    // the old placeholder pre-filled rewarded_levels with 1..30 and was migrated
-    // by echo_growth.ensureMigrated on login.
     _ = gpa;
     _ = assets;
     return .{ .level = 0, .exp = 0 };
-}
-
-pub fn stackCount(item: EchoInfo) i32 {
-    return if (item.stack_count > 0) item.stack_count else 1;
 }
 
 pub fn clone(item: EchoInfo, gpa: Allocator) !EchoInfo {
@@ -226,6 +223,26 @@ fn buildDefaultEcho(
     };
 }
 
+fn buildMainProps(gpa: Allocator, assets: *const Assets, rand_group_id: i32, level: i32) ![]Prop {
+    const main_property = findMainProperty(assets, rand_group_id) orelse return &.{};
+    return buildMainPropsFromGroup(gpa, assets, main_property.PropGroup, level);
+}
+
+pub fn buildMainPropsFromGroup(gpa: Allocator, assets: *const Assets, prop_group: []const i32, level: i32) ![]Prop {
+    var props: std.ArrayList(Prop) = .empty;
+    errdefer props.deinit(gpa);
+
+    for (prop_group) |prop_item_id| {
+        const prop_item = assets.tables.phantom_main_prop_item.getDataById(prop_item_id) orelse continue;
+        try props.append(gpa, .{
+            .id = prop_item.Id,
+            .value = mainPropValue(assets, prop_item, level),
+        });
+    }
+
+    return props.toOwnedSlice(gpa);
+}
+
 pub fn buildRandomEcho(
     gpa: Allocator,
     assets: *const Assets,
@@ -263,26 +280,6 @@ pub fn buildRandomEcho(
         .main_prop = main_props,
         .fetter_group_id = fetter_group_id,
     };
-}
-
-fn buildMainProps(gpa: Allocator, assets: *const Assets, rand_group_id: i32, level: i32) ![]Prop {
-    const main_property = findMainProperty(assets, rand_group_id) orelse return &.{};
-    return buildMainPropsFromGroup(gpa, assets, main_property.PropGroup, level);
-}
-
-pub fn buildMainPropsFromGroup(gpa: Allocator, assets: *const Assets, prop_group: []const i32, level: i32) ![]Prop {
-    var props: std.ArrayList(Prop) = .empty;
-    errdefer props.deinit(gpa);
-
-    for (prop_group) |prop_item_id| {
-        const prop_item = assets.tables.phantom_main_prop_item.getDataById(prop_item_id) orelse continue;
-        try props.append(gpa, .{
-            .id = prop_item.Id,
-            .value = mainPropValue(assets, prop_item, level),
-        });
-    }
-
-    return props.toOwnedSlice(gpa);
 }
 
 pub fn rebuildMainProps(item: *EchoInfo, gpa: Allocator, assets: *const Assets, rand_group_id: i32) !void {

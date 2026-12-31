@@ -19,8 +19,11 @@ const PlayerWeaponComponent = @import("../../logic/component/player/PlayerWeapon
 const PlayerEchoComponent = @import("../../logic/component/player/PlayerEchoComponent.zig");
 const RoleHelper = @import("../../logic/helpers/role.zig");
 const RoleStats = @import("../../logic/helpers/role_stats.zig");
+const quest_reward = @import("../../logic/helpers/quest_reward.zig");
+const file_util = @import("../../fs/file_util.zig");
 const EventQueue = @import("../../logic/EventQueue.zig");
 const DailyResetScheduler = @import("../../logic/schedulers/DailyResetScheduler.zig");
+const log_capture = @import("../../log_capture.zig");
 const daily_progress = @import("../../logic/helpers/daily_progress.zig");
 
 const Io = std.Io;
@@ -57,6 +60,26 @@ const GachaViewType = struct {
 fn saveGachaInfo(alloc: mem.Alloc, fs: *FileSystem, comp: *PlayerGachaComponent) !void {
     const path = try std.fmt.allocPrint(alloc.arena, "player/{}/{s}", .{ comp.player_id, GachaInfo.data_path });
     try comp_util.saveStruct(fs, comp.info, path, alloc.arena);
+}
+
+fn gachaInfoView(
+    info: GachaInfo,
+    work_banner: GachaInfo.Banner,
+    work_bucket: GachaInfo.Bucket,
+    arena: std.mem.Allocator,
+) !GachaInfo {
+    var view = info;
+    const banners = try arena.dupe(GachaInfo.Banner, info.banners);
+    for (banners) |*banner| {
+        if (banner.id == work_banner.id) banner.* = work_banner;
+    }
+    const buckets = try arena.dupe(GachaInfo.Bucket, info.buckets);
+    for (buckets) |*bucket| {
+        if (bucket.id == work_bucket.id) bucket.* = work_bucket;
+    }
+    view.banners = banners;
+    view.buckets = buckets;
+    return view;
 }
 
 fn firstPoolId(assets: *const Assets, gacha_id: i32) i32 {
@@ -954,12 +977,35 @@ fn saveInventory(alloc: mem.Alloc, fs: *FileSystem, comp: *PlayerInventoryCompon
     try comp_util.saveStruct(fs, comp.info, path, alloc.arena);
 }
 
+fn gachaHasPendingRole(pending_roles: *const std.ArrayList(quest_reward.PendingRole), role_id: i32) bool {
+    for (pending_roles.items) |role| {
+        if (role.id == role_id) return true;
+    }
+    return false;
+}
+
+fn gachaOwnedWeaponForRole(
+    weapon_comp: *const PlayerWeaponComponent,
+    pending_weapons: *const std.ArrayList(quest_reward.PendingWeapon),
+    role_id: i32,
+) ?i32 {
+    var iterator = weapon_comp.weapon_map.iterator();
+    while (iterator.next()) |kv| {
+        if (kv.value_ptr.role_id == null or kv.value_ptr.role_id.? != role_id) continue;
+        return kv.key_ptr.*;
+    }
+    for (pending_weapons.items) |pending| {
+        if (pending.item.role_id == null or pending.item.role_id.? != role_id) continue;
+        return pending.incr_id;
+    }
+    return null;
+}
+
 fn grantReward(
     alloc: mem.Alloc,
     fs: *FileSystem,
     assets: *const Assets,
-    events: *EventQueue,
-    inventory_comp: *PlayerInventoryComponent,
+    inventory_info: *InventoryInfo,
     role_comp: *PlayerRoleComponent,
     weapon_comp: *PlayerWeaponComponent,
     reward_id: i32,
@@ -970,16 +1016,18 @@ fn grantReward(
     transform_reward: *std.ArrayList(pb.GachaReward),
     extra_rewards: *std.ArrayList(pb.GachaReward),
     new_roles: *std.ArrayList(i32),
+    pending_roles: *std.ArrayList(quest_reward.PendingRole),
+    pending_weapons: *std.ArrayList(quest_reward.PendingWeapon),
 ) !void {
     if (assets.tables.role_info.getDataById(reward_id)) |role_config| {
-        if (role_comp.role_map.get(reward_id) != null) {
+        if (role_comp.role_map.get(reward_id) != null or gachaHasPendingRole(pending_roles, reward_id)) {
             var transform_added = false;
             var iterator = role_config.SpilloverItem.map.iterator();
             while (iterator.next()) |entry| {
                 const item_id = entry.key_ptr.*;
                 const count = entry.value_ptr.*;
                 if (count <= 0) continue;
-                try addInventoryItem(grant, &inventory_comp.info, alloc.gpa, alloc.arena, item_id, count);
+                try addInventoryItem(grant, inventory_info, alloc.gpa, alloc.arena, item_id, count);
                 if (!transform_added) {
                     try transform_reward.append(alloc.arena, .{ .ItemId = item_id, .ItemCount = count });
                     transform_added = true;
@@ -991,37 +1039,44 @@ fn grantReward(
         }
 
         var role = try RoleInfo.createDefault(alloc.gpa, assets, reward_id);
-        const path = try std.fmt.allocPrint(alloc.arena, "player/{}/role/{}", .{ role_comp.player_id, reward_id });
-        comp_util.saveStruct(fs, role, path, alloc.arena) catch |err| {
-            role.deinit(alloc.gpa);
-            return err;
-        };
-        role_comp.role_map.put(alloc.gpa, reward_id, role) catch |err| {
-            role.deinit(alloc.gpa);
-            return err;
-        };
-        _ = RoleHelper.ensureRoleWeapon(alloc, fs, assets, role_comp, weapon_comp, reward_id) catch |err| {
-            std.log.scoped(.gacha).err("failed to create default weapon for role {d}: {t}", .{ reward_id, err });
-        };
-        try events.enqueue(.role_info_modified, .{ .role_id = reward_id });
+        errdefer role.deinit(alloc.gpa);
+        if (gachaOwnedWeaponForRole(weapon_comp, pending_weapons, reward_id)) |incr_id| {
+            role.weapon = incr_id;
+        } else {
+            const weapon_incr = try special_item_incr.next(alloc.gpa, fs, weapon_comp.player_id);
+            if (weapon_comp.weapon_map.contains(weapon_incr)) return error.DuplicateWeaponId;
+            for (pending_weapons.items) |pending| {
+                if (pending.incr_id == weapon_incr) return error.DuplicateWeaponId;
+            }
+            const default_weapon: WeaponItem = .{
+                .id = role_config.InitWeaponItemId,
+                .func_value = WeaponItem.defaultFuncValue(assets, role_config.InitWeaponItemId),
+                .role_id = reward_id,
+            };
+            try pending_weapons.append(alloc.arena, .{ .incr_id = weapon_incr, .item = default_weapon });
+            role.weapon = weapon_incr;
+        }
+        try pending_roles.append(alloc.arena, .{ .id = reward_id, .info = role });
         try new_roles.append(alloc.arena, reward_id);
         return;
     }
 
     if (assets.tables.weapon_conf.getDataById(reward_id) != null) {
         const incr_id = try special_item_incr.next(alloc.gpa, fs, weapon_comp.player_id);
+        if (weapon_comp.weapon_map.contains(incr_id)) return error.DuplicateWeaponId;
+        for (pending_weapons.items) |pending| {
+            if (pending.incr_id == incr_id) return error.DuplicateWeaponId;
+        }
         const weapon: WeaponItem = .{
             .id = reward_id,
             .func_value = WeaponItem.defaultFuncValue(assets, reward_id),
         };
-        try weapon_comp.weapon_map.put(alloc.gpa, incr_id, weapon);
-        const path = try std.fmt.allocPrint(alloc.arena, "player/{}/weapon/{}", .{ weapon_comp.player_id, incr_id });
-        try comp_util.saveStruct(fs, weapon, path, alloc.arena);
+        try pending_weapons.append(alloc.arena, .{ .incr_id = incr_id, .item = weapon });
         try added_weapons.append(alloc.arena, weapon.toProto(incr_id));
         return;
     }
 
-    try addInventoryItem(grant, &inventory_comp.info, alloc.gpa, alloc.arena, reward_id, 1);
+    try addInventoryItem(grant, inventory_info, alloc.gpa, alloc.arena, reward_id, 1);
 }
 
 pub fn onGachaRequest(
@@ -1042,8 +1097,13 @@ pub fn onGachaRequest(
         txn.respond(.{ .ErrorCode = .ErrGachaTimesNonsupport });
         return;
     }
+    const default_pool_id = firstPoolId(assets, request.GachaId);
+    if (assets.tables.gacha.getDataById(request.GachaId) == null or default_pool_id == 0) {
+        txn.respond(.{ .ErrorCode = .ErrGachaConfigNotFound });
+        return;
+    }
 
-    const banner = try gacha_comp.info.ensureBanner(alloc.gpa, request.GachaId, firstPoolId(assets, request.GachaId));
+    const banner = try gacha_comp.info.ensureBanner(alloc.gpa, request.GachaId, default_pool_id);
     refreshDaily(banner, nowSeconds(io));
     const bucket = try gacha_comp.info.ensureBucket(alloc.gpa, gachaRuleGroupId(assets, request.GachaId));
     const view = selectedPoolView(assets, banner) orelse {
@@ -1079,30 +1139,36 @@ pub fn onGachaRequest(
         txn.respond(.{ .ErrorCode = .ErrItemNotEnough });
         return;
     }
-    if (!try InventoryInfo.consumeNormalItem(&inventory_comp.info, alloc.gpa, currency_id, cost)) {
+
+    var work_inv = inventory_comp.info;
+    const live_items = inventory_comp.info.normal_items;
+    work_inv.normal_items = if (live_items.len != 0)
+        try alloc.gpa.dupe(InventoryInfo.NormalItem, live_items)
+    else
+        &.{};
+    var work_items_owned = true;
+    defer if (work_items_owned and work_inv.normal_items.len != 0) alloc.gpa.free(work_inv.normal_items);
+    const consumed = InventoryInfo.consumeNormalItem(&work_inv, alloc.gpa, currency_id, cost) catch false;
+    if (!consumed) {
         txn.respond(.{ .ErrorCode = .ErrItemNotEnough });
         return;
     }
 
-    var charged = true;
-    errdefer if (charged) {
-        InventoryInfo.addNormalItem(&inventory_comp.info, alloc.gpa, currency_id, cost) catch {};
-        std.log.scoped(.gacha).err("refunded {d} currency {d} after failed gacha settlement", .{ cost, currency_id });
-    };
-
     var grant: InventoryGrant = .{};
-    try markInventoryChange(&grant, inventory_comp.info, alloc.arena, currency_id);
+    try markInventoryChange(&grant, work_inv, alloc.arena, currency_id);
 
+    var pending_roles: std.ArrayList(quest_reward.PendingRole) = .empty;
+    defer for (pending_roles.items) |role| role.info.deinit(alloc.gpa);
+    var pending_weapons: std.ArrayList(quest_reward.PendingWeapon) = .empty;
     var added_weapons: std.ArrayList(pb.WeaponItem) = .empty;
     var new_roles: std.ArrayList(i32) = .empty;
     for (results.items) |*result| {
         const reward = result.GachaReward orelse continue;
-        try grantReward(
+        grantReward(
             alloc,
             fs,
             assets,
-            events,
-            inventory_comp,
+            &work_inv,
             role_comp,
             weapon_comp,
             reward.ItemId,
@@ -1111,18 +1177,64 @@ pub fn onGachaRequest(
             &result.ExtraRewards,
             &result.TransformRewards,
             &new_roles,
-        );
+            &pending_roles,
+            &pending_weapons,
+        ) catch |err| {
+            std.log.scoped(.gacha).err("failed to stage gacha reward {d}: {t}", .{ reward.ItemId, err });
+            txn.respond(.{ .ErrorCode = .InternalError });
+            return;
+        };
     }
 
+    if (pending_roles.items.len != 0)
+        try role_comp.role_map.ensureUnusedCapacity(alloc.gpa, pending_roles.items.len);
+    if (pending_weapons.items.len != 0)
+        try weapon_comp.weapon_map.ensureUnusedCapacity(alloc.gpa, pending_weapons.items.len);
+
+    var saves: std.ArrayList(FileSystem.Save) = .empty;
+    try saves.append(alloc.arena, .{
+        .path = try std.fmt.allocPrint(alloc.arena, "player/{d}/{s}", .{ inventory_comp.player_id, InventoryInfo.data_path }),
+        .content = try file_util.serializeZon(alloc.arena, work_inv),
+    });
+    const gacha_view = try gachaInfoView(gacha_comp.info, work_banner, work_bucket, alloc.arena);
+    try saves.append(alloc.arena, .{
+        .path = try std.fmt.allocPrint(alloc.arena, "player/{d}/{s}", .{ gacha_comp.player_id, GachaInfo.data_path }),
+        .content = try file_util.serializeZon(alloc.arena, gacha_view),
+    });
+    for (pending_roles.items) |role| try saves.append(alloc.arena, .{
+        .path = try std.fmt.allocPrint(alloc.arena, "player/{d}/role/{d}", .{ role_comp.player_id, role.id }),
+        .content = try file_util.serializeZon(alloc.arena, role.info),
+    });
+    for (pending_weapons.items) |weapon| try saves.append(alloc.arena, .{
+        .path = try std.fmt.allocPrint(alloc.arena, "player/{d}/weapon/{d}", .{ weapon_comp.player_id, weapon.incr_id }),
+        .content = try file_util.serializeZon(alloc.arena, weapon.item),
+    });
+
+    // Charge, rewards, new role/weapon files and gacha state commit in one
+    // transaction; a failure before this point leaves the live inventory and
+    // maps untouched, so no manual refund is needed.
+    fs.writeRewards(saves.items) catch |err| {
+        log_capture.err(.gacha, "failed to commit gacha pull for player {d}: {t}", .{ gacha_comp.player_id, err });
+        txn.respond(.{ .ErrorCode = .InternalError });
+        return;
+    };
+
+    inventory_comp.info = work_inv;
+    work_items_owned = false;
+    if (live_items.len != 0) alloc.gpa.free(live_items);
     banner.* = work_banner;
     bucket.* = work_bucket;
-
-    // Charge, inventory rewards and gacha state land on disk before any
-    // notification is sent; a failure before this point leaves the on-disk
-    // inventory untouched and the errdefer above refunds the currency.
-    try saveInventory(alloc, fs, inventory_comp);
-    charged = false;
-    try saveGachaInfo(alloc, fs, gacha_comp);
+    for (pending_roles.items) |role| {
+        role_comp.role_map.putAssumeCapacity(role.id, role.info);
+        events.enqueue(.role_info_modified, .{ .role_id = role.id }) catch |err| {
+            std.log.scoped(.gacha).err("failed to enqueue role event for {d}: {t}", .{ role.id, err });
+        };
+    }
+    for (pending_weapons.items) |weapon| {
+        weapon_comp.weapon_map.putAssumeCapacity(weapon.incr_id, weapon.item);
+    }
+    pending_roles.items.len = 0;
+    pending_weapons.items.len = 0;
 
     if (grant.changed.items.len != 0) {
         var updated: std.ArrayList(pb.NormalItem) = .empty;
@@ -1135,47 +1247,38 @@ pub fn onGachaRequest(
             }
         }
         if (updated.items.len != 0) {
-            try txn.conn.push(alloc.gpa, io, pb.NormalItemUpdateNotify{
+            txn.conn.push(alloc.gpa, io, pb.NormalItemUpdateNotify{
                 .NormalItemList = updated,
                 .NoTips = false,
-            });
+            }) catch |err| std.log.scoped(.gacha).err("failed to push item update notify: {t}", .{err});
         }
         if (added.items.len != 0) {
-            try txn.conn.push(alloc.gpa, io, pb.NormalItemAddNotify{
+            txn.conn.push(alloc.gpa, io, pb.NormalItemAddNotify{
                 .NormalItemList = added,
                 .NoTips = false,
                 .Reason = 0,
-            });
+            }) catch |err| std.log.scoped(.gacha).err("failed to push item add notify: {t}", .{err});
         }
     }
 
     if (added_weapons.items.len != 0) {
-        try txn.conn.push(alloc.gpa, io, pb.WeaponItemAddNotify{
+        txn.conn.push(alloc.gpa, io, pb.WeaponItemAddNotify{
             .WeaponItemList = added_weapons,
             .AddFromRole = false,
             .Reason = 0,
-        });
+        }) catch |err| std.log.scoped(.gacha).err("failed to push weapon add notify: {t}", .{err});
     }
 
-    if (new_roles.items.len != 0) {
-        var role_list: std.ArrayList(pb.RoleInfo) = .empty;
-        for (new_roles.items) |role_id| {
-            const role_info = role_comp.role_map.getPtr(role_id) orelse continue;
-            try role_list.append(alloc.arena, try RoleStats.toClientRoleInfo(
-                alloc.gpa,
-                alloc.arena,
-                assets,
-                role_comp,
-                role_id,
-                role_info,
-                weapon_comp,
-                echo_comp,
-            ));
-        }
-        if (role_list.items.len != 0) {
-            try txn.conn.push(alloc.gpa, io, pb.PbGetRoleListNotify{ .RoleList = role_list });
-        }
-    }
+    quest_reward.pushNewRoles(
+        alloc,
+        txn.conn,
+        io,
+        assets,
+        role_comp,
+        weapon_comp,
+        echo_comp,
+        new_roles.items,
+    );
 
     daily_progress.bump(.{
         .gpa = alloc.gpa,

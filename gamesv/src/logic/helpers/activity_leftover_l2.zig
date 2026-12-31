@@ -270,10 +270,15 @@ pub fn claimFlagChallengeTasks(
     for (rows.items) |row| {
         info = try activity_progress.set(ctx.alloc.arena, info, activity_id, grp_flag_task_claimed, row.Id, 1);
     }
-    if (!simple_activity2.saveInfo(ctx.fs, ctx.alloc.arena, ctx.player_id, info)) return .InternalError;
+    var drop_ids: std.ArrayList(i32) = .empty;
     for (rows.items) |row| {
-        if (row.DropId > 0) activity_reward.grantDropOrLog(ctx.reward(), row.DropId, "flag_challenge");
+        if (row.DropId > 0) try drop_ids.append(ctx.alloc.arena, row.DropId);
     }
+    const save = activity_progress.prepareSave(ctx.alloc.arena, ctx.player_id, info) catch return .InternalError;
+    _ = activity_reward.grantDropsWithSaves(ctx.reward(), drop_ids.items, &.{save}) catch |err| {
+        log.err("failed to commit flag_challenge: {t}", .{err});
+        return .InternalError;
+    };
     return .Success;
 }
 

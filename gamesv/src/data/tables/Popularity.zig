@@ -1,4 +1,5 @@
 const std = @import("std");
+
 Id: i32,
 PopularityValue: i32 = 0,
 PopularityRating: []const u8 = "",

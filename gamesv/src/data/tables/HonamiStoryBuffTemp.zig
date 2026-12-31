@@ -1,0 +1,6 @@
+Id: i32,
+Name: []const u8 = "",
+Desc: []const u8 = "",
+DescArgs: []const []const u8 = &.{},
+DescSimple: []const u8 = "",
+DescSimpleArgs: []const []const u8 = &.{},

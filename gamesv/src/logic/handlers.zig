@@ -7,10 +7,6 @@ const logic_namespaces: []const type = &.{
     @import("handlers/weapon.zig"),
     @import("handlers/role.zig"),
     @import("handlers/misc.zig"),
-    @import("handlers/weather.zig"),
-    @import("handlers/touch_ui_edit.zig"),
-    @import("handlers/time_of_day.zig"),
-    @import("handlers/tutorial_notify.zig"),
     @import("handlers/scene.zig"),
     @import("handlers/phase.zig"),
     @import("handlers/save.zig"),
@@ -20,13 +16,9 @@ const logic_namespaces: []const type = &.{
     @import("handlers/tags.zig"),
     @import("handlers/chat.zig"),
     @import("handlers/quest.zig"),
-    @import("handlers/world_level.zig"),
     @import("handlers/reset.zig"),
-    @import("handlers/periodic_push.zig"),
-    @import("handlers/world.zig"),
     @import("handlers/tower_flow.zig"),
-    @import("handlers/cyberpunk.zig"),
-    @import("handlers/lord_gym_flow.zig"),
+    @import("handlers/adventure.zig"),
 };
 
 pub fn drainEventQueue(event_queue: *EventQueue, state: *State, gpa: std.mem.Allocator, io: std.Io) !void {
@@ -57,10 +49,6 @@ fn dispatchLogicEvent(q: *EventQueue, e: EventQueue.Event, state: *State, gpa: s
                             if (fn_info.params.len == 0) continue;
 
                             const EventDequeue = fn_info.params[0].type.?;
-                            switch (@typeInfo(EventDequeue)) {
-                                .@"struct", .@"enum", .@"union", .@"opaque" => {},
-                                else => continue,
-                            }
                             if (!@hasDecl(EventDequeue, "dequeue_event_tag")) continue;
 
                             if (EventDequeue.dequeue_event_tag != tag) continue;

@@ -16,6 +16,25 @@ const BuffTimerScheduler = @import("../../logic/schedulers/BuffTimerScheduler.zi
 const echo_cost = @import("../../logic/helpers/echo_cost.zig");
 const echo_stack = @import("../../logic/helpers/echo_stack.zig");
 
+fn refreshRoleEntitiesCompat(
+    txn: anytype,
+    alloc: mem.Alloc,
+    fs: *FileSystem,
+    assets: *const Assets,
+    scene: *Scene,
+    role_comp: *PlayerRoleComponent,
+    echo_comp: *PlayerEchoComponent,
+    weapon_comp: *PlayerWeaponComponent,
+    query: anytype,
+    changed_roles: std.array_hash_map.Auto(i32, void),
+    buff_timers: *BuffTimerScheduler,
+    io: std.Io,
+    now_ms: i64,
+) !void {
+    const mechas: Scene.Query(&.{ Scene.Entity, *Scene.Entity.MechaComponent, *Scene.Entity.ConfigComponent, *Scene.Entity.PlayerIDComponent }) = .{ .iterator = .{ .entities = &scene.entities } };
+    try shared.refreshRoleEntities(txn, alloc, fs, assets, scene, role_comp, echo_comp, weapon_comp, query, mechas, changed_roles, buff_timers, io, now_ms);
+}
+
 const phantomItemList = shared.phantomItemList;
 const equipInfoList = shared.equipInfoList;
 const rolePropInfoList = shared.rolePropInfoList;
@@ -118,7 +137,7 @@ pub fn onPhantomSkinChangeRequest(
             *Entity.AttributeComponent,
             *Entity.FightBuffComponent,
         }) = .{ .iterator = .{ .entities = &scene.entities } };
-        try refreshRoleEntities(txn, alloc, fs, assets, scene, role_comp, echo_comp, weapon_comp, query, changed_roles, buff_timers, io, now_ms);
+        try refreshRoleEntitiesCompat(txn, alloc, fs, assets, scene, role_comp, echo_comp, weapon_comp, query, changed_roles, buff_timers, io, now_ms);
     }
     txn.respond(.{ .ErrorCode = .Success });
 }
@@ -270,7 +289,7 @@ pub fn onPhantomPutOnRequest(
 
     try PlayerEchoComponent.saveAll(alloc.gpa, fs, echo_comp.player_id, echo_comp.echo_map);
     try pushRolePropUpdate(txn, alloc, assets, role_comp, echo_comp, weapon_comp, changed_roles, io);
-    try refreshRoleEntities(txn, alloc, fs, assets, scene, role_comp, echo_comp, weapon_comp, query, changed_roles, buff_timers, io, now_ms);
+    try refreshRoleEntitiesCompat(txn, alloc, fs, assets, scene, role_comp, echo_comp, weapon_comp, query, changed_roles, buff_timers, io, now_ms);
 
     txn.respond(.{
         .ErrorCode = .Success,
@@ -388,7 +407,7 @@ pub fn onPhantomAutoPutRequest(
 
     try PlayerEchoComponent.saveAll(alloc.gpa, fs, echo_comp.player_id, echo_comp.echo_map);
     try pushRolePropUpdate(txn, alloc, assets, role_comp, echo_comp, weapon_comp, changed_roles, io);
-    try refreshRoleEntities(txn, alloc, fs, assets, scene, role_comp, echo_comp, weapon_comp, query, changed_roles, buff_timers, io, now_ms);
+    try refreshRoleEntitiesCompat(txn, alloc, fs, assets, scene, role_comp, echo_comp, weapon_comp, query, changed_roles, buff_timers, io, now_ms);
 
     txn.respond(.{
         .ErrorCode = .Success,

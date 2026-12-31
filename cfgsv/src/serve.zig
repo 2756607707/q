@@ -48,8 +48,17 @@ fn serveRequest(
 
     log.info("request: {s}", .{request.path});
 
-    if (request.path.len == 0 or std.mem.startsWith(u8, request.path, "//") or std.mem.containsAtLeast(u8, request.path, 1, "../"))
-        return error.InvalidPathRequested;
+    if (request.path.len == 0 or request.path[0] != '/' or std.mem.startsWith(u8, request.path, "//") or std.mem.indexOfScalar(u8, request.path, '\\') != null or std.mem.indexOfScalar(u8, request.path, 0) != null) {
+        response = .not_found;
+        return;
+    }
+    var seg_it = std.mem.splitScalar(u8, request.path[1..], '/');
+    while (seg_it.next()) |seg| {
+        if (std.mem.eql(u8, seg, "..")) {
+            response = .not_found;
+            return;
+        }
+    }
 
     const full_path = try std.fmt.allocPrint(arena, "cfg/index/{s}", .{request.path[1..]});
     const content = try fs.readFile(arena, full_path) orelse {
@@ -164,7 +173,7 @@ fn readAesParameters(fs: *FileSystem, key: *[aes_key_size]u8, iv: *[aes_iv_size]
     var key_fba = FBA.init(key_buf[0..]);
     var iv_fba = FBA.init(iv_buf[0..]);
 
-    const key_b64 = (fs.readFile(key_fba.allocator(), "cfg/key") catch return error.InvalidIvFile) orelse return error.KeyFileNotExist;
+    const key_b64 = (fs.readFile(key_fba.allocator(), "cfg/key") catch return error.InvalidKeyFile) orelse return error.KeyFileNotExist;
     const key_len = Decoder.calcSizeForSlice(key_b64) catch return error.InvalidKeyFile;
     if (key_len != aes_key_size) return error.InvalidKeyFile;
     Decoder.decode(key, key_b64) catch return error.InvalidKeyFile;

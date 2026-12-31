@@ -1,6 +1,9 @@
 const std = @import("std");
+pub const RhythmSubLevel_PreLevelEntry = struct {
+    Key: i32 = 0,
+    Value: i32 = 0,
+};
 const IntMap = @import("int_map.zig").IntMap;
-
 Id: i32,
 LevelId: i32 = 0,
 InstId: i32 = 0,

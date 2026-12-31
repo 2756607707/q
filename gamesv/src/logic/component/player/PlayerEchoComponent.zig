@@ -7,6 +7,7 @@ const pb = @import("proto").pb;
 
 const Assets = @import("../../../data/Assets.zig");
 const EchoInfo = @import("../../../fs/EchoInfo.zig");
+const echo_stage = @import("../../helpers/echo_stage.zig");
 const special_item_incr = @import("../../../fs/special_item_incr.zig");
 const Allocator = std.mem.Allocator;
 const FileSystem = common.FileSystem;
@@ -15,6 +16,7 @@ player_id: i32,
 echo_map: std.array_hash_map.Auto(i32, EchoInfo),
 preset_info: EchoInfo.PresetInfo,
 calabash_info: EchoInfo.CalabashInfo,
+stage: ?*echo_stage.Stage = null,
 
 pub fn init(
     gpa: Allocator,
@@ -28,6 +30,15 @@ pub fn init(
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
+
+    const data_dir_path = try std.fmt.allocPrint(arena, "player/{}/{s}", .{ player_id, EchoInfo.data_dir });
+    const had_data_dir = blk: {
+        if (try fs.readDir(data_dir_path)) |dir| {
+            defer dir.deinit();
+            break :blk true;
+        }
+        break :blk false;
+    };
 
     var preset_info = try file_util.loadZon(
         EchoInfo.PresetInfo,
@@ -54,7 +65,6 @@ pub fn init(
     };
     errdefer calabash_info.deinit(gpa);
 
-    const data_dir_path = try std.fmt.allocPrint(arena, "player/{}/{s}", .{ player_id, EchoInfo.data_dir });
     if (try fs.readDir(data_dir_path)) |dir| {
         defer dir.deinit();
 
@@ -78,7 +88,7 @@ pub fn init(
 
     try special_item_incr.ensureAtLeast(gpa, fs, player_id, EchoInfo.nextAfterPresetGroups(preset_info.groups));
 
-    if (Assets.DataTables.Config.seed_default_echoes and echo_map.count() == 0) {
+    if (!had_data_dir and Assets.DataTables.Config.seed_default_echoes and echo_map.count() == 0) {
         try EchoInfo.addDefaults(gpa, assets, &echo_map, try special_item_incr.current(gpa, fs, player_id));
         try saveAll(gpa, fs, player_id, echo_map);
     }

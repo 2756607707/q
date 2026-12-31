@@ -7,16 +7,10 @@ const Connection = @import("../../network/Connection.zig");
 const Assets = @import("../../data/Assets.zig");
 const PlayerBasicComponent = @import("../component/player/PlayerBasicComponent.zig");
 const PlayerRoleComponent = @import("../component/player/PlayerRoleComponent.zig");
-const PlayerInventoryComponent = @import("../component/player/PlayerInventoryComponent.zig");
 const PlayerQuestComponent = @import("../component/player/PlayerQuestComponent.zig");
-const PlayerSideQuestComponent = @import("../component/player/PlayerSideQuestComponent.zig");
-const PlayerEchoComponent = @import("../component/player/PlayerEchoComponent.zig");
-const PlayerResetComponent = @import("../component/player/PlayerResetComponent.zig");
-const player_level = @import("../helpers/player_level.zig");
-const condition_eval = @import("../helpers/condition_eval.zig");
-const comp_util = @import("../component/comp_util.zig");
-const FileSystem = @import("common").FileSystem;
-const log = std.log.scoped(.player);
+
+/// Chapter 1 Act 8 finale ("To the Coast's End") unlocks Black Shores Data Bank.
+const chapter1_act8_finale_quest_id: i32 = 145000004;
 
 pub fn pushData(
     _: EventQueue.Dequeue(.push_data),
@@ -24,41 +18,29 @@ pub fn pushData(
     alloc: mem.Alloc,
     player_id: PlayerID,
     assets: *const Assets,
-    basic_comp: *PlayerBasicComponent,
+    basic_comp: *const PlayerBasicComponent,
     role_comp: *const PlayerRoleComponent,
-    inventory_comp: *const PlayerInventoryComponent,
     quest_comp: *const PlayerQuestComponent,
-    side_quest: *const PlayerSideQuestComponent,
-    echo_comp: *const PlayerEchoComponent,
-    reset_comp: *PlayerResetComponent,
-    fs: *FileSystem,
     io: std.Io,
 ) !void {
-    const realtime_clock: std.Io.Clock = .real;
-    const now = realtime_clock.now(io).toSeconds();
-    const ctx: condition_eval.Ctx = .{
-        .assets = assets,
-        .basic_comp = basic_comp,
-        .inventory_comp = inventory_comp,
-        .quest_comp = quest_comp,
-        .side_quest_comp = side_quest,
-        .echo_comp = echo_comp,
-    };
-    if (player_level.applyExpSynced(assets, basic_comp, ctx, now)) {
-        const path = try std.fmt.allocPrint(alloc.arena, "player/{}/basic_info", .{basic_comp.player_id});
-        comp_util.saveStruct(fs, basic_comp.info, path, alloc.arena) catch |err| {
-            log.err("failed to save basic info after level catch-up: {t}", .{err});
-        };
-    }
-    reset_comp.last_observed_origin_level = basic_comp.info.attributes.origin_world_level;
-    reset_comp.last_observed_cur_level = basic_comp.info.attributes.cur_world_level;
-
     var notify: pb.BasicInfoNotify = .{ .Id = player_id.id };
 
     const attrs = basic_comp.info.attributes.toProto();
     (try notify.Attributes.addManyAsArray(alloc.arena, attrs.len)).* = attrs;
     try appendRoleShowList(&notify.RoleShowList, alloc.arena, basic_comp.info.role_show_list, role_comp);
     try appendCardUnlockList(&notify.CardUnlockList, alloc.arena, assets);
+    // HD-17: new accounts receive the dark-coast/Data Bank baseline state.
+    // Pool 3 (Black Shores) activates after Chapter 1 Act 8 is completed.
+    const black_shores_unlocked = quest_comp.info.hasFinished(chapter1_act8_finale_quest_id);
+    try notify.DragonPoolInfos.ensureTotalCapacity(alloc.arena, assets.tables.dragon_pool.items.len);
+    for (assets.tables.dragon_pool.items) |pool| {
+        notify.DragonPoolInfos.appendAssumeCapacity(.{
+            .DragonPoolId = pool.Id,
+            .ActiveStatus = if (pool.Id == 3 and black_shores_unlocked) 1 else 0,
+            .Level = 0,
+            .InjectedCoreItemCount = 0,
+        });
+    }
     notify.CurCardId = basic_comp.info.cur_card_id;
     notify.Birthday = basic_comp.info.birthday;
     notify.DisplayBirthDay = basic_comp.info.display_birthday;

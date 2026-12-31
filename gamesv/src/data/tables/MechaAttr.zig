@@ -1,0 +1,7 @@
+Id: i32,
+Name: []const u8 = "",
+Icon: []const u8 = "",
+Desc: []const u8 = "",
+Suffix: []const u8 = "",
+IsPercent: bool = false,
+IsNumber: bool = false,

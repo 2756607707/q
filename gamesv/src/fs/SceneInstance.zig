@@ -14,6 +14,8 @@ pub const MapTime = struct {
     hour: i32 = 8,
     minute: i32 = 0,
     owner_clock_time_span: i64 = 0,
+    // Whole game days already elapsed while this scene has been open. Only
+    // ScheduleTime/quest conditions read it; the wire never carries it.
     elapsed_days: i64 = 0,
 
     pub fn gameMinutes(time: MapTime, now_ms: i64, rate: i32) i64 {

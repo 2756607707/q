@@ -81,10 +81,22 @@ pub fn unlock(
     if (state.has(teleport_id)) return false;
     if (!try state.unlock(alloc.gpa, teleport_id)) return false;
 
-    saveState(fs, player_id, state, alloc.arena) catch |err| {
-        log.err("failed to save teleport state for {d}: {t}", .{ player_id, err });
-        return err;
-    };
+    if (inventory_comp) |inv| {
+        const teleport_save: FileSystem.Save = .{
+            .path = try std.fmt.allocPrint(alloc.arena, "player/{d}/{s}", .{ player_id, TeleportState.data_path }),
+            .content = try file_util.serializeZon(alloc.arena, state),
+        };
+        const items = [_]reward.Item{.{ .id = 3, .count = 5 }};
+        reward.grantItems(fs, conn, io, alloc, assets, inv, basic_comp, 0, &items, teleport_save) catch |err| {
+            log.err("failed to commit teleport activation {d} with reward: {t}", .{ teleport_id, err });
+            return err;
+        };
+    } else {
+        saveState(fs, player_id, state, alloc.arena) catch |err| {
+            log.err("failed to save teleport state for {d}: {t}", .{ player_id, err });
+            return err;
+        };
+    }
 
     var ids: std.ArrayList(i32) = .empty;
     try ids.append(alloc.arena, teleport_id);
@@ -97,9 +109,6 @@ pub fn unlock(
     }, .beacon, 1);
 
     if (inventory_comp) |inv| {
-        reward.grantItem(fs, conn, io, alloc, assets, inv, basic_comp, 3, 5) catch |err| {
-            log.err("failed to grant teleport activation reward {d}: {t}", .{ teleport_id, err });
-        };
         var scratch_state = std.heap.ArenaAllocator.init(alloc.gpa);
         defer scratch_state.deinit();
         const scratch = scratch_state.allocator();

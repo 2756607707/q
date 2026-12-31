@@ -11,6 +11,8 @@ const special_item_incr = @import("../../../fs/special_item_incr.zig");
 const comp_util = @import("../../../logic/component/comp_util.zig");
 const DailyResetScheduler = @import("../../../logic/schedulers/DailyResetScheduler.zig");
 const echo_stack = @import("../../../logic/helpers/echo_stack.zig");
+const echo_stage = @import("../../../logic/helpers/echo_stage.zig");
+const log_capture = @import("../../../log_capture.zig");
 
 const FileSystem = common.FileSystem;
 const log = std.log.scoped(.echo_refining);
@@ -37,6 +39,11 @@ pub fn onPhantomRefiningRequest(
     echo_comp: *PlayerEchoComponent,
     io: std.Io,
 ) !void {
+    var stage = try echo_stage.Stage.begin(alloc, fs, echo_comp.player_id, echo_comp.echo_map, echo_comp.preset_info, echo_comp.calabash_info);
+    echo_comp.stage = &stage;
+    var stage_committed = false;
+    defer if (!stage_committed) stage.abort(echo_comp);
+
     const outcome = try executeRefine(
         alloc,
         fs,
@@ -50,6 +57,16 @@ pub fn onPhantomRefiningRequest(
         txn.respond(.{ .ErrorCode = code });
         return;
     }
+    const saves = try stage.buildSaves(alloc, echo_comp.echo_map, echo_comp.preset_info, echo_comp.calabash_info);
+    if (saves.len != 0) {
+        fs.writeRewards(saves) catch |err| {
+            log_capture.err(.echo_refining, "failed to commit phantom refining: {t}", .{err});
+            txn.respond(.{ .ErrorCode = .InternalError });
+            return;
+        };
+    }
+    stage.commitSuccess(echo_comp);
+    stage_committed = true;
 
     try pushPhantomChanges(txn.conn, alloc, io, outcome.added_phantoms, outcome.removed_phantoms);
     txn.respond(.{
@@ -68,6 +85,11 @@ pub fn onCalabashBatchRefiningRequest(
     echo_comp: *PlayerEchoComponent,
     io: std.Io,
 ) !void {
+    var stage = try echo_stage.Stage.begin(alloc, fs, echo_comp.player_id, echo_comp.echo_map, echo_comp.preset_info, echo_comp.calabash_info);
+    echo_comp.stage = &stage;
+    var stage_committed = false;
+    defer if (!stage_committed) stage.abort(echo_comp);
+
     const outcome = try executeRefine(
         alloc,
         fs,
@@ -81,6 +103,16 @@ pub fn onCalabashBatchRefiningRequest(
         txn.respond(.{ .ErrorCode = code });
         return;
     }
+    const saves = try stage.buildSaves(alloc, echo_comp.echo_map, echo_comp.preset_info, echo_comp.calabash_info);
+    if (saves.len != 0) {
+        fs.writeRewards(saves) catch |err| {
+            log_capture.err(.echo_refining, "failed to commit calabash batch refining: {t}", .{err});
+            txn.respond(.{ .ErrorCode = .InternalError });
+            return;
+        };
+    }
+    stage.commitSuccess(echo_comp);
+    stage_committed = true;
 
     try pushPhantomChanges(txn.conn, alloc, io, outcome.added_phantoms, outcome.removed_phantoms);
     txn.respond(.{
@@ -102,9 +134,13 @@ pub fn onPhantomBatchDirectRefiningRequest(
     const params = assets.tables.common_params;
     const now = (std.Io.Clock.real).now(io).toSeconds();
     const week = DailyResetScheduler.weekIndex(now);
-    const previous_week = echo_comp.calabash_info.direct_refine_week_index;
-    const previous_times = echo_comp.calabash_info.direct_refine_week_times;
-    if (previous_week != week) {
+
+    var stage = try echo_stage.Stage.begin(alloc, fs, echo_comp.player_id, echo_comp.echo_map, echo_comp.preset_info, echo_comp.calabash_info);
+    echo_comp.stage = &stage;
+    var stage_committed = false;
+    defer if (!stage_committed) stage.abort(echo_comp);
+
+    if (echo_comp.calabash_info.direct_refine_week_index != week) {
         echo_comp.calabash_info.direct_refine_week_index = week;
         echo_comp.calabash_info.direct_refine_week_times = 0;
     }
@@ -142,18 +178,8 @@ pub fn onPhantomBatchDirectRefiningRequest(
     }
 
     echo_comp.calabash_info.direct_refine_week_times += used_for_request;
-    PlayerEchoComponent.saveCalabash(alloc.gpa, fs, echo_comp.player_id, echo_comp.calabash_info) catch |err| {
-        echo_comp.calabash_info.direct_refine_week_index = previous_week;
-        echo_comp.calabash_info.direct_refine_week_times = previous_times;
-        log.err("failed to save direct refine week times for player {d}: {t}", .{ echo_comp.player_id, err });
-        txn.respond(.{
-            .ErrorCode = .InternalError,
-            .DirectRefineWeekTimes = echo_comp.calabash_info.direct_refine_week_times,
-        });
-        return;
-    };
 
-    const outcome = executeRefine(
+    const outcome = try executeRefine(
         alloc,
         fs,
         assets,
@@ -161,24 +187,27 @@ pub fn onPhantomBatchDirectRefiningRequest(
         txn.message.StackEntries.items,
         txn.message.TargetFetterGroupId,
         randomSeed(fs),
-    ) catch |err| {
-        echo_comp.calabash_info.direct_refine_week_times -= used_for_request;
-        PlayerEchoComponent.saveCalabash(alloc.gpa, fs, echo_comp.player_id, echo_comp.calabash_info) catch |save_err| {
-            log.err("failed to refund direct refine week times for player {d}: {t}", .{ echo_comp.player_id, save_err });
-        };
-        return err;
-    };
+    );
     if (outcome.error_code) |code| {
-        echo_comp.calabash_info.direct_refine_week_times -= used_for_request;
-        PlayerEchoComponent.saveCalabash(alloc.gpa, fs, echo_comp.player_id, echo_comp.calabash_info) catch |save_err| {
-            log.err("failed to refund direct refine week times for player {d}: {t}", .{ echo_comp.player_id, save_err });
-        };
         txn.respond(.{
             .ErrorCode = code,
             .DirectRefineWeekTimes = echo_comp.calabash_info.direct_refine_week_times,
         });
         return;
     }
+    const saves = try stage.buildSaves(alloc, echo_comp.echo_map, echo_comp.preset_info, echo_comp.calabash_info);
+    if (saves.len != 0) {
+        fs.writeRewards(saves) catch |err| {
+            log_capture.err(.echo_refining, "failed to commit direct refining: {t}", .{err});
+            txn.respond(.{
+                .ErrorCode = .InternalError,
+                .DirectRefineWeekTimes = echo_comp.calabash_info.direct_refine_week_times,
+            });
+            return;
+        };
+    }
+    stage.commitSuccess(echo_comp);
+    stage_committed = true;
 
     try pushPhantomChanges(txn.conn, alloc, io, outcome.added_phantoms, outcome.removed_phantoms);
     txn.respond(.{
@@ -394,7 +423,7 @@ fn executeRefine(
             echo.stack_count = before;
             return err;
         };
-        echo_stack.saveEchoFile(alloc, fs, echo_comp.player_id, entry.IncrId, echo.*) catch |err| {
+        echo_stack.saveEchoFile(alloc, fs, echo_comp, entry.IncrId, echo.*) catch |err| {
             echo.stack_count = before;
             return err;
         };
@@ -404,7 +433,7 @@ fn executeRefine(
     for (full_ids.items) |incr_id| {
         if (echo_comp.echo_map.getPtr(incr_id)) |echo| echo.deinit(alloc.gpa);
         _ = echo_comp.echo_map.orderedRemove(incr_id);
-        echo_stack.deleteEchoFile(alloc, fs, echo_comp.player_id, incr_id);
+        echo_stack.deleteEchoFile(alloc, fs, echo_comp, incr_id);
         try outcome.removed_phantoms.append(alloc.arena, incr_id);
     }
     echo_stack.clearPresetRefs(alloc, fs, echo_comp, outcome.removed_phantoms.items);
@@ -424,7 +453,7 @@ fn rollbackPartialChanges(
         const change = changes[index];
         if (echo_comp.echo_map.getPtr(change.incr_id)) |echo| {
             echo.stack_count = change.before;
-            echo_stack.saveEchoFile(alloc, fs, echo_comp.player_id, change.incr_id, echo.*) catch |err| {
+            echo_stack.saveEchoFile(alloc, fs, echo_comp, change.incr_id, echo.*) catch |err| {
                 log.err("failed to roll back stack count for echo {d} for player {d}: {t}", .{
                     change.incr_id,
                     echo_comp.player_id,

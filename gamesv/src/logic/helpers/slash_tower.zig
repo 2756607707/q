@@ -15,9 +15,10 @@ const reward = @import("reward.zig");
 
 const FileSystem = common.FileSystem;
 const log = std.log.scoped(.slash_tower);
+const season_schedule = @import("season_schedule.zig");
 
 const day_seconds: i64 = 24 * 60 * 60;
-pub const season_duration_seconds: i64 = 14 * day_seconds;
+pub const season_duration_seconds: i64 = season_schedule.period_28d_seconds;
 
 pub const SeasonChange = struct {
     updated: bool = false,
@@ -29,16 +30,7 @@ pub const ClaimOutcome = struct {
     reward_ids: std.ArrayList(i32) = .empty,
 };
 
-pub const ReviewOutcome = struct {
-    max_score: i32 = 0,
-    total_score: i32 = 0,
-    records: std.ArrayList(pb.SlashAndTowerReviewRecord) = .empty,
-};
 
-pub const HistoryOutcome = struct {
-    self_record: ?pb.SlashAndTowerHistory = null,
-    stage_record: ?pb.SlashAndTowerHistory = null,
-};
 
 pub fn loadInfo(gpa: std.mem.Allocator, fs: *FileSystem, player_id: i32) SlashAndTowerInfo {
     var scratch_state = std.heap.ArenaAllocator.init(gpa);
@@ -68,6 +60,11 @@ pub fn activeSeason(assets: *const Assets) i32 {
         if (row.Season > season) season = row.Season;
     }
     return season;
+}
+
+pub fn activeSeasonAt(now: i64) i32 {
+    const window = season_schedule.slashWindow(now);
+    return window.season_id;
 }
 
 pub fn ensureSeason(info: *SlashAndTowerInfo, gpa: std.mem.Allocator, current_season: i32) SeasonChange {
@@ -278,114 +275,29 @@ pub fn claimScoreRewards(
         try seen.append(alloc.arena, id);
     }
 
+    var items: std.ArrayList(reward.Item) = .empty;
     for (validated.items) |row| {
-        reward.grantReward(fs, conn, io, alloc, assets, inventory_comp, basic_comp, row.RewardId) catch |err| {
-            log.err("failed to grant slash tower reward {d} (rewardId {d}) for player {d}: {t}", .{
-                row.Id,
-                row.RewardId,
-                player_id,
-                err,
-            });
+        var resolved: std.ArrayList(reward.Item) = .empty;
+        try reward.resolveRewardAtWorldLevel(assets, row.RewardId, basic_comp.info.attributes.cur_world_level, &resolved, alloc.arena);
+        for (resolved.items) |it| {
+            if (it.id > 0 and it.count > 0) try items.append(alloc.arena, it);
+        }
+        _ = try info.addReward(alloc.gpa, row.Id);
+    }
+    if (items.items.len == 0) {
+        try saveInfo(fs, player_id, &info, alloc.arena);
+    } else {
+        const save: FileSystem.Save = .{
+            .path = try std.fmt.allocPrint(alloc.arena, "player/{d}/{s}", .{ player_id, SlashAndTowerInfo.data_path }),
+            .content = try file_util.serializeZon(alloc.arena, info),
+        };
+        reward.grantItems(fs, conn, io, alloc, assets, inventory_comp, basic_comp, stage_id, items.items, save) catch |err| {
+            log.err("failed to commit slash tower rewards for player {d}: {t}", .{ player_id, err });
             return err;
         };
     }
-    for (validated.items) |row| {
-        _ = try info.addReward(alloc.gpa, row.Id);
-    }
-    try saveInfo(fs, player_id, &info, alloc.arena);
 
     var claimed: std.ArrayList(i32) = .empty;
     try claimed.appendSlice(alloc.arena, seen.items);
     return .{ .code = .Success, .reward_ids = claimed };
-}
-
-pub fn buildReview(
-    alloc: mem.Alloc,
-    assets: *const Assets,
-    info: *const SlashAndTowerInfo,
-    season: i32,
-) !ReviewOutcome {
-    const rows = try collectSeasonRows(alloc.arena, assets, season);
-    var outcome: ReviewOutcome = .{};
-    try outcome.records.ensureTotalCapacity(alloc.arena, rows.items.len);
-    for (rows.items) |row| {
-        const record = info.findRecordConst(row.Id);
-        const score: i32 = if (record) |rec| recordTotal(rec) else 0;
-        const quick_pass: bool = if (record) |rec| rec.quick_pass else false;
-        if (score > outcome.max_score) outcome.max_score = score;
-        outcome.total_score = std.math.add(i32, outcome.total_score, @max(score, 0)) catch std.math.maxInt(i32);
-        outcome.records.appendAssumeCapacity(.{
-            .gG_ = row.Id,
-            .SMs = score,
-            .hLd = quick_pass,
-        });
-    }
-    return outcome;
-}
-
-fn buildTeam(
-    alloc: std.mem.Allocator,
-    roles: []const i32,
-    skills: []const i32,
-    buff: i32,
-) !pb.SlashAndTowerTeam {
-    var team: pb.SlashAndTowerTeam = .{ .AL_ = buff };
-    try team.RL_.appendSlice(alloc, roles);
-    try team.sjC.appendSlice(alloc, skills);
-    return team;
-}
-
-fn buildHistory(
-    alloc: std.mem.Allocator,
-    row: SlashAndTowerCfg,
-    record: *const SlashAndTowerInfo.StageRecord,
-) !pb.SlashAndTowerHistory {
-    const first_team = try buildTeam(alloc, record.first_roles, record.first_skills, record.first_buff);
-    const second_team = try buildTeam(alloc, record.second_roles, record.second_skills, record.second_buff);
-    return .{
-        .s5n = row.Id,
-        .LL_ = .{
-            .TL_ = first_team,
-            .tBs = @max(record.first_score, 0),
-            .bL_ = 0,
-            .cG_ = .empty,
-        },
-        .wL_ = .{
-            .TL_ = second_team,
-            .tBs = @max(record.second_score, 0),
-            .bL_ = 0,
-            .cG_ = .empty,
-        },
-        .uG_ = record.updated_at,
-    };
-}
-
-pub fn buildEndlessHistory(
-    alloc: mem.Alloc,
-    assets: *const Assets,
-    info: *const SlashAndTowerInfo,
-    season: i32,
-) !HistoryOutcome {
-    const rows = try collectSeasonRows(alloc.arena, assets, season);
-    var best_row: ?SlashAndTowerCfg = null;
-    var best_record: ?*const SlashAndTowerInfo.StageRecord = null;
-    var best_score: i32 = -1;
-
-    for (rows.items) |row| {
-        if (!row.EndLess) continue;
-        const record = info.findRecordConst(row.Id) orelse continue;
-        const score = recordTotal(record);
-        if (best_record == null or score > best_score) {
-            best_record = record;
-            best_row = row;
-            best_score = score;
-        }
-    }
-
-    const record = best_record orelse return .{};
-    if (recordTotal(record) <= 0 and record.first_roles.len == 0 and record.second_roles.len == 0) {
-        return .{};
-    }
-    const history = try buildHistory(alloc.arena, best_row.?, record);
-    return .{ .self_record = history };
 }

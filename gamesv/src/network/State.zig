@@ -2,7 +2,6 @@ const State = @This();
 const std = @import("std");
 const common = @import("common");
 const mem = @import("../mem.zig");
-const pb = @import("proto").pb;
 
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -15,7 +14,6 @@ const PlayerID = @import("../logic/PlayerID.zig");
 const PlayerComponentStorage = @import("../logic/component/player/PlayerComponentStorage.zig");
 const BuffTimerScheduler = @import("../logic/schedulers/BuffTimerScheduler.zig");
 const DirtySaveQueue = @import("../logic/schedulers/DirtySaveQueue.zig");
-const energy_persist = @import("../logic/helpers/energy_persist.zig");
 
 const log = std.log.scoped(.state);
 
@@ -29,7 +27,6 @@ scene: ?Scene,
 buff_timers: BuffTimerScheduler,
 dirty_saves: DirtySaveQueue,
 quest_next_tick_ms: i64 = 0,
-keepalive_next_ms: i64 = 0,
 
 pub fn init(
     gpa: Allocator,
@@ -50,14 +47,34 @@ pub fn init(
         .buff_timers = .{},
         .dirty_saves = .{},
         .quest_next_tick_ms = 0,
-        .keepalive_next_ms = 0,
     };
 }
 
 pub fn deinit(s: *State, gpa: Allocator, io: Io, fs: *FileSystem) void {
     const now_ms = (Io.Clock.awake).now(io).toMilliseconds();
     if (s.scene) |*scene| {
-        energy_persist.persistTeam(&s.player_components.role, scene, &s.dirty_saves, gpa, now_ms) catch |err| log.err("saving team energy failed: {t}", .{err});
+        if (s.assets.tables.instance_dungeon.getDataById(scene.instance_id)) |dungeon| {
+            if (dungeon.InstType == 1) {
+                const slice = scene.entities.slice();
+                for (slice.items(.config), slice.items(.attribute), slice.items(.entity_id)) |config, maybe_attr, entity| {
+                    if (config.entity_type != .player or config.config_type != .character) continue;
+                    // Mecha avatars carry the owner's BindToRole as config_id, so
+                    // they would write the suit's energy over the role's own value.
+                    if (config.entity_sub_type == .mecha) continue;
+                    if (scene.plot_party) |party| {
+                        if (std.mem.indexOfScalar(i64, party.temporary, entity.net_id) != null) continue;
+                    }
+                    const attr = maybe_attr orelse continue;
+                    const role = s.player_components.role.role_map.getPtr(config.config_id) orelse continue;
+                    const energy = attr.attributes[@intFromEnum(@import("proto").pb.EAttributeType.Energy)].current;
+                    if (role.world_energy == energy) continue;
+                    role.world_energy = energy;
+                    s.dirty_saves.markRole(gpa, config.config_id, now_ms) catch |err| {
+                        log.err("failed to queue world energy save: {t}", .{err});
+                    };
+                }
+            }
+        }
         DirtySaveQueue.saveAllBuffs(
             gpa,
             fs,
@@ -101,6 +118,7 @@ pub fn extract(s: *State, gpa: Allocator, io: Io, comptime T: type) !T {
     };
 
     if (T == *?Scene) return &s.scene;
+    if (T == ?*Scene) return if (s.scene) |*scene| scene else null;
     if (T == *Scene) return &(s.scene orelse return error.NotInScene);
     if (T == *BuffTimerScheduler) return &s.buff_timers;
     if (T == *DirtySaveQueue) return &s.dirty_saves;

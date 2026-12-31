@@ -1,4 +1,5 @@
 const std = @import("std");
+
 Id: i32,
 GroupId: i32 = 0,
 TrainType: i32 = 0,

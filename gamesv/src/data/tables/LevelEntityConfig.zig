@@ -1,3 +1,4 @@
+const std = @import("std");
 const Components = @import("entity_components/Components.zig");
 
 pub const Vector = struct {
@@ -9,10 +10,10 @@ pub const Vector = struct {
 Id: i32,
 EntityId: i64,
 BlueprintType: []const u8,
+Name: std.json.Value = .null,
 InSleep: bool,
 IsHidden: bool,
 MapId: i32,
 AreaId: i32,
 Transform: []Vector,
 ComponentsData: Components,
-Name: []const u8 = "",

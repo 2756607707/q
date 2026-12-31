@@ -39,6 +39,7 @@ pub fn onPayShopInfoRequest(
 
     var recommends: std.ArrayList(pb.ShopRecommend) = .empty;
     for (assets.tables.pay_shop_recommend.items) |row| {
+        const texture: []const u8 = if (row.RecommendTexture == .string) row.RecommendTexture.string else "";
         try recommends.append(alloc.arena, .{
             .Id = row.Id,
             .RecommendType = row.RecommendType,
@@ -47,7 +48,7 @@ pub fn onPayShopInfoRequest(
             .PrefabPath = row.PrefabPath,
             .Sort = row.Sort,
             .Show = row.Show,
-            .TabImage = row.RecommendTexture,
+            .TabImage = texture,
         });
     }
 
@@ -69,4 +70,33 @@ pub fn onPayShopInfoRequest(
         .PayShopTabData = tabs,
         .PayShopRecommendData = recommends,
     });
+}
+
+pub fn onPayShopUpdateRequest(
+    txn: *Transaction(pb.PayShopUpdateRequest),
+    assets: *const Assets,
+) !void {
+    const code: pb.ErrorCode = if (assets.tables.pay_shop.getDataById(txn.message.Id) != null)
+        .ErrPayShopGoodsNotExists
+    else
+        .ErrPayShopNotExists;
+    txn.respond(.{ .ErrorCode = code });
+}
+
+pub fn onPayShopItemUpdateRequest(
+    txn: *Transaction(pb.PayShopItemUpdateRequest),
+) !void {
+    txn.respond(.{ .ErrorCode = .ErrPayShopGoodsNotExists });
+}
+
+pub fn onPayShopBuyRequest(
+    txn: *Transaction(pb.PayShopBuyRequest),
+) !void {
+    txn.respond(.{ .ErrorCode = .ErrPayShopGoodsNotExists });
+}
+
+pub fn onPayShopDirectBuyRequest(
+    txn: *Transaction(pb.PayShopDirectBuyRequest),
+) !void {
+    txn.respond(.{ .ErrorCode = .ErrPayShopGoodsNotExists });
 }

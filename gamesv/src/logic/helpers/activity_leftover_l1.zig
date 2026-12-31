@@ -8,6 +8,10 @@ const activity_progress = @import("activity_progress.zig");
 const ActivityProgressInfo = @import("../../fs/ActivityProgressInfo.zig");
 const activity_reward = @import("activity_reward.zig");
 const simple_activity2 = @import("simple_activity2.zig");
+const item_txn = @import("item_txn.zig");
+const file_util = @import("../../fs/file_util.zig");
+const log_capture = @import("../../log_capture.zig");
+const condition_eval = @import("condition_eval.zig");
 
 const log = std.log.scoped(.activity_leftover_l1);
 const DataField = @FieldType(pb.ActivityData, "Data");
@@ -125,10 +129,15 @@ pub fn claimTowerDefenceScore(
     for (rows.items) |row| {
         info = try activity_progress.set(ctx.alloc.arena, info, activity_id, grp_td_score_claimed, row.Id, 1);
     }
-    if (!simple_activity2.saveInfo(ctx.fs, ctx.alloc.arena, ctx.player_id, info)) return .InternalError;
+    var drop_ids: std.ArrayList(i32) = .empty;
     for (rows.items) |row| {
-        if (row.RewardId > 0) activity_reward.grantDropOrLog(ctx.reward(), row.RewardId, "tower_defence_score");
+        if (row.RewardId > 0) try drop_ids.append(ctx.alloc.arena, row.RewardId);
     }
+    const save = activity_progress.prepareSave(ctx.alloc.arena, ctx.player_id, info) catch return .InternalError;
+    _ = activity_reward.grantDropsWithSaves(ctx.reward(), drop_ids.items, &.{save}) catch |err| {
+        log.err("failed to commit tower_defence_score: {t}", .{err});
+        return .InternalError;
+    };
     return .Success;
 }
 
@@ -160,10 +169,15 @@ pub fn claimTowerDefenceInstance(
     for (rows.items) |row| {
         info = try activity_progress.set(ctx.alloc.arena, info, activity_id, grp_td_instance_claimed, row.Id, 1);
     }
-    if (!simple_activity2.saveInfo(ctx.fs, ctx.alloc.arena, ctx.player_id, info)) return .InternalError;
+    var drop_ids: std.ArrayList(i32) = .empty;
     for (rows.items) |row| {
-        if (row.RewardId > 0) activity_reward.grantDropOrLog(ctx.reward(), row.RewardId, "tower_defence_instance");
+        if (row.RewardId > 0) try drop_ids.append(ctx.alloc.arena, row.RewardId);
     }
+    const save = activity_progress.prepareSave(ctx.alloc.arena, ctx.player_id, info) catch return .InternalError;
+    _ = activity_reward.grantDropsWithSaves(ctx.reward(), drop_ids.items, &.{save}) catch |err| {
+        log.err("failed to commit tower_defence_instance: {t}", .{err});
+        return .InternalError;
+    };
     return .Success;
 }
 
@@ -176,8 +190,9 @@ pub fn setTowerDefenceShowName(ctx: simple_activity2.Ctx, show: bool) !pb.ErrorC
     return .Success;
 }
 
-// Rank entries: ActPb_Snc {e8n configId, Cnc hidden flag, pnc role data{Cur,Score}}
-fn towerDefenceSelfRankEntry(assets: *const Assets, activity_id: i32, info: ActivityProgressInfo) ?pb.ActPb_Snc {
+// Rank entries: one OneTowerDefencePassInfo per cleared instance, carrying
+// the player's best score. Best score is what the client ranks by.
+fn towerDefenceSelfRankEntry(assets: *const Assets, activity_id: i32, info: ActivityProgressInfo, player_id: i32) ?pb.OneTowerDefencePassInfo {
     var best_id: i32 = 0;
     var best_score: i32 = 0;
     for (assets.tables.tower_defence_instance.items) |row| {
@@ -191,26 +206,26 @@ fn towerDefenceSelfRankEntry(assets: *const Assets, activity_id: i32, info: Acti
     }
     if (best_id == 0) return null;
     return .{
-        .F1 = best_id,
-        .F2 = false,
-        .F3 = .{
-            .F1 = .empty,
-            .F2 = best_score,
-            .F3 = 1,
-            .F4 = 0,
+        .ChallengeId = best_id,
+        .IsSingle = true,
+        .PassInfo = .{
+            .PassTime = 0,
+            .OwnerId = player_id,
+            .Score = best_score,
+            .PlayerPassInfo = .empty,
         },
     };
 }
 
-// 15513 Nhc {11 s5n activityId} -> 28825 Vhc {16 mnc self entries}
+// 23544 RandList {Id challenge/activity id} -> 15681 {Friends, Self, ShowName}
 pub fn towerDefenceSelfRank(
     ctx: simple_activity2.Ctx,
     activity_id_hint: i32,
-) !std.ArrayList(pb.ActPb_Snc) {
-    var out: std.ArrayList(pb.ActPb_Snc) = .empty;
+) !std.ArrayList(pb.OneTowerDefencePassInfo) {
+    var out: std.ArrayList(pb.OneTowerDefencePassInfo) = .empty;
     const activity_id = towerDefenceActivityId(ctx.assets, activity_id_hint);
     const info = simple_activity2.loadInfo(ctx.fs, ctx.alloc.arena, ctx.player_id);
-    if (towerDefenceSelfRankEntry(ctx.assets, activity_id, info)) |entry| {
+    if (towerDefenceSelfRankEntry(ctx.assets, activity_id, info, ctx.player_id)) |entry| {
         try out.append(ctx.alloc.arena, entry);
     }
     return out;
@@ -218,12 +233,11 @@ pub fn towerDefenceSelfRank(
 
 pub const TowerDefenceRankList = struct {
     code: pb.ErrorCode = .Success,
-    self_entries: std.ArrayList(pb.ActPb_Snc) = .empty,
-    friend_entries: std.ArrayList(pb.ActPb_Snc) = .empty,
+    self_entries: std.ArrayList(pb.OneTowerDefencePassInfo) = .empty,
+    friend_entries: std.ArrayList(pb.OneTowerDefencePassInfo) = .empty,
     show_name: bool = true,
 };
 
-// 16075 nnc {15 s5n activityId} -> 29510 snc {5 dnc friends, 9 mnc self, 3 lnc, 15 Q4n}
 pub fn towerDefenceRankList(
     ctx: simple_activity2.Ctx,
     activity_id_hint: i32,
@@ -232,7 +246,9 @@ pub fn towerDefenceRankList(
     result.self_entries = try towerDefenceSelfRank(ctx, activity_id_hint);
     const activity_id = towerDefenceActivityId(ctx.assets, activity_id_hint);
     const info = simple_activity2.loadInfo(ctx.fs, ctx.alloc.arena, ctx.player_id);
-    result.show_name = simple_activity2.getValue(info, activity_id, grp_td_show_name, 0) == 0;
+    // Stored 2 = shown, 1 = hidden; 0 means "never set", which the client's own
+    // ctor also treats as shown.
+    result.show_name = simple_activity2.getValue(info, activity_id, grp_td_show_name, 0) != 1;
     return result;
 }
 
@@ -252,32 +268,33 @@ pub fn towerDefenceQuit(ctx: simple_activity2.Ctx) !TowerDefenceQuit {
 // TowerGuide (Type 3 / TowerGuideNew Type 21)
 // =====================================================================
 
-fn towerGuideActivityOpen(assets: *const Assets, activity_id: i32) bool {
+fn towerGuideActivityConfig(assets: *const Assets, hint: i32) ?*const Assets.DataTables.Activity {
     const t3 = @intFromEnum(pb.ActivityType.TowerGuide);
     const t21 = @intFromEnum(pb.ActivityType.TowerGuideNew);
-    for (assets.tables.activity.items) |cfg| {
-        if (cfg.Id != activity_id) continue;
-        return cfg.Type == t3 or cfg.Type == t21;
+    if (hint > 0) {
+        for (assets.tables.activity.items) |*cfg| {
+            if (cfg.Id != hint) continue;
+            if (cfg.Type == t3 or cfg.Type == t21) return cfg;
+            return null;
+        }
+        return null;
     }
-    return false;
-}
-
-fn towerGuideActivityId(assets: *const Assets, hint: i32) i32 {
-    if (hint > 0 and towerGuideActivityOpen(assets, hint)) return hint;
-    const t3 = @intFromEnum(pb.ActivityType.TowerGuide);
-    const t21 = @intFromEnum(pb.ActivityType.TowerGuideNew);
-    for (assets.tables.activity.items) |cfg| {
+    var best: ?*const Assets.DataTables.Activity = null;
+    for (assets.tables.activity.items) |*cfg| {
         if (cfg.HideActivity) continue;
-        if (cfg.Type == t3 or cfg.Type == t21) return cfg.Id;
+        if (cfg.Type != t3 and cfg.Type != t21) continue;
+        if (best == null or cfg.Id > best.?.Id) best = cfg;
     }
-    return hint;
+    return best;
 }
 
 // The client renders its own difficulty list; the server only reports which
 // difficulties were already rewarded.
 pub fn towerGuideRewarded(ctx: simple_activity2.Ctx, activity_id_hint: i32) !std.ArrayList(i32) {
     var out: std.ArrayList(i32) = .empty;
-    const activity_id = towerGuideActivityId(ctx.assets, activity_id_hint);
+    const cfg = towerGuideActivityConfig(ctx.assets, activity_id_hint) orelse return out;
+    if (cfg.PreConditionGroupId != 0 and !condition_eval.evaluateGroup(ctx.conditionCtx(), cfg.PreConditionGroupId)) return out;
+    const activity_id = cfg.Id;
     const info = simple_activity2.loadInfo(ctx.fs, ctx.alloc.arena, ctx.player_id);
     for (ctx.assets.tables.tower_guide.items) |row| {
         if (simple_activity2.isClaimed(info, activity_id, grp_tg_claimed, row.Difficulty)) {
@@ -293,8 +310,11 @@ pub fn claimTowerGuide(
     activity_id_hint: i32,
     difficulty: i32,
 ) !pb.ErrorCode {
-    const activity_id = towerGuideActivityId(ctx.assets, activity_id_hint);
-    if (!towerGuideActivityOpen(ctx.assets, activity_id)) return .ErrActivityNotOpenTip;
+    const cfg = towerGuideActivityConfig(ctx.assets, activity_id_hint) orelse return .ErrActivityNotOpenTip;
+    if (cfg.PreConditionGroupId != 0 and !condition_eval.evaluateGroup(ctx.conditionCtx(), cfg.PreConditionGroupId)) {
+        return .ErrActivityNotOpenTip;
+    }
+    const activity_id = cfg.Id;
     var row: ?Assets.DataTables.TowerGuide = null;
     for (ctx.assets.tables.tower_guide.items) |entry| {
         if (entry.Difficulty == difficulty) {
@@ -308,18 +328,34 @@ pub fn claimTowerGuide(
         return .RequestParamError;
     }
     info = try activity_progress.set(ctx.alloc.arena, info, activity_id, grp_tg_claimed, difficulty, 1);
-    if (!simple_activity2.saveInfo(ctx.fs, ctx.alloc.arena, ctx.player_id, info)) return .InternalError;
+    var grants: std.ArrayList(item_txn.Item) = .empty;
     var it = guide.RewardItem.map.iterator();
     while (it.next()) |entry| {
         const item_id = entry.key_ptr.*;
         const count = entry.value_ptr.*;
         if (item_id <= 0 or count <= 0) continue;
-        const grant = [_]activity_reward.ItemGrant{.{ .id = item_id, .count = count }};
-        _ = activity_reward.grantItems(ctx.reward(), &grant) catch |err| {
-            log.err("tower guide reward failed {d}x{d}: {t}", .{ item_id, count, err });
-            return .InternalError;
-        };
+        try grants.append(ctx.alloc.arena, .{ .id = item_id, .count = count });
     }
+    const save = FileSystem.Save{
+        .path = try std.fmt.allocPrint(ctx.alloc.arena, "player/{d}/{s}", .{ ctx.player_id, ActivityProgressInfo.data_path }),
+        .content = try file_util.serializeZon(ctx.alloc.arena, info),
+    };
+    const extra_saves = [_]FileSystem.Save{save};
+    _ = item_txn.transact(
+        ctx.alloc,
+        ctx.fs,
+        ctx.conn,
+        ctx.io,
+        ctx.assets,
+        ctx.inventory_comp,
+        ctx.basic_comp,
+        &.{},
+        grants.items,
+        extra_saves[0..],
+    ) catch |err| {
+        log_capture.err(.activity_leftover_l1, "tower guide reward save failed: {t}", .{err});
+        return .InternalError;
+    };
     return .Success;
 }
 
@@ -384,13 +420,15 @@ pub fn claimArtemis(
         return result;
     }
     info = try activity_progress.set(ctx.alloc.arena, info, activity_id, grp_artemis_rewarded, 0, index);
-    if (!simple_activity2.saveInfo(ctx.fs, ctx.alloc.arena, ctx.player_id, info)) {
+    const save = activity_progress.prepareSave(ctx.alloc.arena, ctx.player_id, info) catch {
         result.code = .InternalError;
         return result;
-    }
-    // Record first, pay after: a save failure must not leave a paid-but-
-    // unrecorded claim that the next request would pay again.
-    if (artemis.DropId > 0) activity_reward.grantDropOrLog(ctx.reward(), artemis.DropId, "artemis");
+    };
+    _ = activity_reward.grantDropWithSaves(ctx.reward(), if (artemis.DropId > 0) artemis.DropId else 0, &.{save}) catch |err| {
+        log.err("failed to commit artemis: {t}", .{err});
+        result.code = .InternalError;
+        return result;
+    };
     result.rewarded_index = index;
     result.unlock_index = index;
     return result;
@@ -460,10 +498,15 @@ pub fn claimInfrThemeTasks(
     for (rows.items) |row| {
         info = try activity_progress.set(ctx.alloc.arena, info, activity_id, grp_infr_task_claimed, row.TaskId, 1);
     }
-    if (!simple_activity2.saveInfo(ctx.fs, ctx.alloc.arena, ctx.player_id, info)) return .InternalError;
+    var drop_ids: std.ArrayList(i32) = .empty;
     for (rows.items) |row| {
-        if (row.TaskReward > 0) activity_reward.grantDropOrLog(ctx.reward(), row.TaskReward, "infr_theme");
+        if (row.TaskReward > 0) try drop_ids.append(ctx.alloc.arena, row.TaskReward);
     }
+    const save = activity_progress.prepareSave(ctx.alloc.arena, ctx.player_id, info) catch return .InternalError;
+    _ = activity_reward.grantDropsWithSaves(ctx.reward(), drop_ids.items, &.{save}) catch |err| {
+        log.err("failed to commit infr_theme: {t}", .{err});
+        return .InternalError;
+    };
     return .Success;
 }
 

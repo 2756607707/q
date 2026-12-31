@@ -8,6 +8,7 @@ const PlayerEchoComponent = @import("../component/player/PlayerEchoComponent.zig
 const PlayerBasicComponent = @import("../component/player/PlayerBasicComponent.zig");
 const PlayerInventoryComponent = @import("../component/player/PlayerInventoryComponent.zig");
 const EchoInfo = @import("../../fs/EchoInfo.zig");
+const file_util = @import("../../fs/file_util.zig");
 const reward = @import("reward.zig");
 const achievement = @import("achievement.zig");
 const achievement_families = @import("achievement_families.zig");
@@ -95,7 +96,11 @@ fn conditionLevelLimit(cond: Assets.DataTables.Condition) ?i32 {
             return switch (value) {
                 .string => |text| std.fmt.parseInt(i32, text, 10) catch null,
                 .integer => |int| std.math.cast(i32, int),
-                .float => |float| @intFromFloat(float),
+                .float => |float| blk: {
+                    if (!std.math.isFinite(float)) break :blk null;
+                    if (float < @as(f64, @floatFromInt(std.math.minInt(i32))) or float > @as(f64, @floatFromInt(std.math.maxInt(i32)))) break :blk null;
+                    break :blk @as(i32, @intFromFloat(float));
+                },
                 .number_string => |text| std.fmt.parseInt(i32, text, 10) catch null,
                 else => null,
             };
@@ -569,10 +574,22 @@ pub fn absorbMonster(
         };
     }
 
-    PlayerEchoComponent.saveCalabash(gpa, fs, echo_comp.player_id, pending) catch |err| {
-        if (owned_unlocks) |owned| gpa.free(owned);
-        return err;
-    };
+    if (player_exp_gain > 0) {
+        const calabash_save: FileSystem.Save = .{
+            .path = try std.fmt.allocPrint(alloc.arena, "player/{d}/{s}", .{ echo_comp.player_id, EchoInfo.calabash_data_path }),
+            .content = try file_util.serializeZon(alloc.arena, pending),
+        };
+        const items = [_]reward.Item{.{ .id = 1, .count = player_exp_gain }};
+        reward.grantItems(fs, conn, io, alloc, assets, inventory_comp, basic_comp, 0, &items, calabash_save) catch |err| {
+            if (owned_unlocks) |owned| gpa.free(owned);
+            return err;
+        };
+    } else {
+        PlayerEchoComponent.saveCalabash(gpa, fs, echo_comp.player_id, pending) catch |err| {
+            if (owned_unlocks) |owned| gpa.free(owned);
+            return err;
+        };
+    }
     if (owned_unlocks) |owned| {
         if (echo_comp.calabash_info.develop_unlocks.len != 0) {
             gpa.free(echo_comp.calabash_info.develop_unlocks);
@@ -581,16 +598,6 @@ pub fn absorbMonster(
         _ = owned;
     } else {
         echo_comp.calabash_info = pending;
-    }
-
-    if (player_exp_gain > 0) {
-        reward.grantItem(fs, conn, io, alloc, assets, inventory_comp, basic_comp, 1, player_exp_gain) catch |err| {
-            log.err("failed to grant calabash player exp {d} for player {d}: {t}", .{
-                player_exp_gain,
-                echo_comp.player_id,
-                err,
-            });
-        };
     }
 
     if (pending.level != level_before) {

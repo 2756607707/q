@@ -9,9 +9,11 @@ const PlayerRoleComponent = @import("../../../logic/component/player/PlayerRoleC
 const PlayerEchoComponent = @import("../../../logic/component/player/PlayerEchoComponent.zig");
 const PlayerWeaponComponent = @import("../../../logic/component/player/PlayerWeaponComponent.zig");
 const PlayerInventoryComponent = @import("../../../logic/component/player/PlayerInventoryComponent.zig");
-const InventoryInfo = @import("../../../fs/InventoryInfo.zig");
-const comp_util = @import("../../../logic/component/comp_util.zig");
+const PlayerBasicComponent = @import("../../../logic/component/player/PlayerBasicComponent.zig");
 const EchoInfo = @import("../../../fs/EchoInfo.zig");
+const echo_stage = @import("../../../logic/helpers/echo_stage.zig");
+const item_txn = @import("../../../logic/helpers/item_txn.zig");
+const log_capture = @import("../../../log_capture.zig");
 const Entity = Scene.Entity;
 const BuffTimerScheduler = @import("../../../logic/schedulers/BuffTimerScheduler.zig");
 const shared = @import("shared.zig");
@@ -28,6 +30,25 @@ const rolesEquippingEcho = shared.rolesEquippingEcho;
 const appendRolesEquippingEcho = shared.appendRolesEquippingEcho;
 const pushRolePropUpdate = shared.pushRolePropUpdate;
 const refreshRoleEntities = shared.refreshRoleEntities;
+
+fn refreshRoleEntitiesCompat(
+    txn: anytype,
+    alloc: mem.Alloc,
+    fs: *FileSystem,
+    assets: *const Assets,
+    scene: *Scene,
+    role_comp: *PlayerRoleComponent,
+    echo_comp: *PlayerEchoComponent,
+    weapon_comp: *PlayerWeaponComponent,
+    query: anytype,
+    changed_roles: std.array_hash_map.Auto(i32, void),
+    buff_timers: *BuffTimerScheduler,
+    io: std.Io,
+    now_ms: i64,
+) !void {
+    const mechas: Scene.Query(&.{ Scene.Entity, *Scene.Entity.MechaComponent, *Scene.Entity.ConfigComponent, *Scene.Entity.PlayerIDComponent }) = .{ .iterator = .{ .entities = &scene.entities } };
+    try refreshRoleEntities(txn, alloc, fs, assets, scene, role_comp, echo_comp, weapon_comp, query, mechas, changed_roles, buff_timers, io, now_ms);
+}
 
 fn addConsumeChecked(
     gpa: std.mem.Allocator,
@@ -50,6 +71,7 @@ pub fn onPhantomLevelUpRequest(
     role_comp: *PlayerRoleComponent,
     echo_comp: *PlayerEchoComponent,
     inventory_comp: *PlayerInventoryComponent,
+    basic_comp: *PlayerBasicComponent,
     weapon_comp: *PlayerWeaponComponent,
     query: Scene.Query(&.{
         Entity,
@@ -233,6 +255,11 @@ pub fn onPhantomLevelUpRequest(
         }
     }
 
+    var stage = try echo_stage.Stage.begin(alloc, fs, echo_comp.player_id, echo_comp.echo_map, echo_comp.preset_info, echo_comp.calabash_info);
+    echo_comp.stage = &stage;
+    var stage_committed = false;
+    defer if (!stage_committed) stage.abort(echo_comp);
+
     var stack_split_info: ?pb.PhantomStackSplitInfo = null;
     {
         const current_item = echo_comp.echo_map.get(txn.message.IncId) orelse {
@@ -293,14 +320,10 @@ pub fn onPhantomLevelUpRequest(
         }
     }
 
-    // Persist the upgraded echo before charging materials: a failed or lost
-    // echo write must never consume exp items or tuners.
-    try PlayerEchoComponent.saveAll(alloc.gpa, fs, echo_comp.player_id, echo_comp.echo_map);
-
     for (exhausted_phantom_ids.items) |material_id| {
         if (echo_comp.echo_map.getPtr(material_id)) |material| material.deinit(alloc.gpa);
         _ = echo_comp.echo_map.orderedRemove(material_id);
-        echo_stack.deleteEchoFile(alloc, fs, echo_comp.player_id, material_id);
+        echo_stack.deleteEchoFile(alloc, fs, echo_comp, material_id);
     }
     if (exhausted_phantom_ids.items.len != 0) {
         echo_stack.clearPresetRefs(alloc, fs, echo_comp, exhausted_phantom_ids.items);
@@ -315,57 +338,47 @@ pub fn onPhantomLevelUpRequest(
             try phantom_removed.append(alloc.arena, kv.key_ptr.*);
         }
     }
-    if (phantom_added.items.len != 0) {
-        try txn.conn.push(alloc.gpa, io, pb.PhantomItemAddNotify{ .PhantomItemList = phantom_added });
-    }
-    if (phantom_removed.items.len != 0) {
-        try txn.conn.push(alloc.gpa, io, pb.PhantomItemRemoveNotify{ .PhantomItemIncrIdList = phantom_removed });
-    }
 
-    var normal_updates: std.ArrayList(pb.NormalItem) = .empty;
+    var transaction_items: std.ArrayList(item_txn.Item) = .empty;
     var spend_iterator = consumes.iterator();
     while (spend_iterator.next()) |consume| {
-        const consumed = InventoryInfo.consumeNormalItem(
-            &inventory_comp.info,
-            alloc.gpa,
-            consume.key_ptr.*,
-            consume.value_ptr.*,
-        ) catch false;
-        if (!consumed) {
-            std.log.scoped(.echo_upgrade).err(
-                "failed to consume item {d} after echo upgrade {d}",
-                .{ consume.key_ptr.*, txn.message.IncId },
-            );
-            continue;
-        }
-        try normal_updates.append(alloc.arena, .{
-            .Id = consume.key_ptr.*,
-            .Count = inventory_comp.info.normalItemCount(consume.key_ptr.*),
-            .ExpireTime = 0,
-        });
+        if (consume.value_ptr.* <= 0) continue;
+        try transaction_items.append(alloc.arena, .{ .id = consume.key_ptr.*, .count = consume.value_ptr.* });
     }
-    if (consumes.count() != 0) {
-        if (std.fmt.allocPrint(alloc.arena, "player/{d}/{s}", .{
-            inventory_comp.player_id,
-            InventoryInfo.data_path,
-        })) |inventory_path| {
-            comp_util.saveStruct(fs, inventory_comp.info, inventory_path, alloc.arena) catch |err| {
-                std.log.scoped(.echo_upgrade).err("failed to save inventory after echo upgrade: {t}", .{err});
-            };
-        } else |err| {
-            std.log.scoped(.echo_upgrade).err("failed to build inventory path after echo upgrade: {t}", .{err});
-        }
-    }
+    const echo_saves = try stage.buildSaves(alloc, echo_comp.echo_map, echo_comp.preset_info, echo_comp.calabash_info);
+    _ = item_txn.transact(
+        alloc,
+        fs,
+        txn.conn,
+        io,
+        assets,
+        inventory_comp,
+        basic_comp,
+        transaction_items.items,
+        &.{},
+        echo_saves,
+    ) catch |err| {
+        log_capture.err(.echo_upgrade, "failed to commit echo upgrade {d}: {t}", .{ txn.message.IncId, err });
+        txn.respond(.{ .ErrorCode = .InternalError });
+        return;
+    };
+    stage.commitSuccess(echo_comp);
+    stage_committed = true;
 
-    if (normal_updates.items.len != 0) {
-        try txn.conn.push(alloc.gpa, io, pb.NormalItemUpdateNotify{ .NormalItemList = normal_updates });
+    if (phantom_added.items.len != 0) {
+        txn.conn.push(alloc.gpa, io, pb.PhantomItemAddNotify{ .PhantomItemList = phantom_added }) catch |err|
+            log_capture.err(.echo_upgrade, "failed to push phantom add notify: {t}", .{err});
+    }
+    if (phantom_removed.items.len != 0) {
+        txn.conn.push(alloc.gpa, io, pb.PhantomItemRemoveNotify{ .PhantomItemIncrIdList = phantom_removed }) catch |err|
+            log_capture.err(.echo_upgrade, "failed to push phantom remove notify: {t}", .{err});
     }
 
     var changed_roles = try rolesEquippingEcho(echo_comp, alloc.gpa, txn.message.IncId);
     defer changed_roles.deinit(alloc.gpa);
     if (changed_roles.count() != 0) {
         try pushRolePropUpdate(txn, alloc, assets, role_comp, echo_comp, weapon_comp, changed_roles, io);
-        try refreshRoleEntities(txn, alloc, fs, assets, scene, role_comp, echo_comp, weapon_comp, query, changed_roles, buff_timers, io, now_ms);
+        try refreshRoleEntitiesCompat(txn, alloc, fs, assets, scene, role_comp, echo_comp, weapon_comp, query, changed_roles, buff_timers, io, now_ms);
     }
 
     const final_item = echo_comp.echo_map.getPtr(txn.message.IncId) orelse {
@@ -394,6 +407,7 @@ pub fn onPhantomIdentifyRequest(
     role_comp: *PlayerRoleComponent,
     echo_comp: *PlayerEchoComponent,
     inventory_comp: *PlayerInventoryComponent,
+    basic_comp: *PlayerBasicComponent,
     weapon_comp: *PlayerWeaponComponent,
     query: Scene.Query(&.{
         Entity,
@@ -423,7 +437,7 @@ pub fn onPhantomIdentifyRequest(
         txn.respond(.{ .ErrorCode = .ErrPhantomSubPropNotEnough });
         return;
     };
-    if (item.sub_prop.len >= max_sub_props or item.sub_prop.len + @as(usize, @intCast(txn.message.Count)) > max_sub_props) {
+    if (item.sub_prop.len >= max_sub_props or item.sub_prop.len +| @as(usize, @intCast(txn.message.Count)) > max_sub_props) {
         txn.respond(.{ .ErrorCode = .ErrPhantomSubPropNotEnough });
         return;
     }
@@ -431,7 +445,7 @@ pub fn onPhantomIdentifyRequest(
         txn.respond(.{ .ErrorCode = .ErrPhantomSubPropNotEnough });
         return;
     };
-    if (item.sub_prop.len + @as(usize, @intCast(txn.message.Count)) > unlocked_sub_props) {
+    if (item.sub_prop.len +| @as(usize, @intCast(txn.message.Count)) > unlocked_sub_props) {
         txn.respond(.{ .ErrorCode = .ErrPhantomSubPropNotEnough });
         return;
     }
@@ -461,6 +475,11 @@ pub fn onPhantomIdentifyRequest(
         }
     }
 
+    var stage = try echo_stage.Stage.begin(alloc, fs, echo_comp.player_id, echo_comp.echo_map, echo_comp.preset_info, echo_comp.calabash_info);
+    echo_comp.stage = &stage;
+    var stage_committed = false;
+    defer if (!stage_committed) stage.abort(echo_comp);
+
     const added = try item.appendSubProps(
         alloc.gpa,
         assets,
@@ -474,58 +493,37 @@ pub fn onPhantomIdentifyRequest(
         return;
     }
 
-    // Persist the new sub-props before charging tuners; a lost echo write
-    // must never leave the player charged without the sub-stat.
-    try PlayerEchoComponent.saveAll(alloc.gpa, fs, echo_comp.player_id, echo_comp.echo_map);
-
+    var transaction_items: std.ArrayList(item_txn.Item) = .empty;
     var spend_iterator = identify_costs.iterator();
     while (spend_iterator.next()) |cost| {
-        const consumed = InventoryInfo.consumeNormalItem(
-            &inventory_comp.info,
-            alloc.gpa,
-            cost.key_ptr.*,
-            cost.value_ptr.*,
-        ) catch false;
-        if (!consumed) {
-            std.log.scoped(.echo_upgrade).err(
-                "failed to consume identify cost {d} for echo {d}",
-                .{ cost.key_ptr.*, txn.message.IncrId },
-            );
-        }
+        if (cost.value_ptr.* <= 0) continue;
+        try transaction_items.append(alloc.arena, .{ .id = cost.key_ptr.*, .count = cost.value_ptr.* });
     }
-    if (identify_costs.count() != 0) {
-        if (std.fmt.allocPrint(alloc.arena, "player/{d}/{s}", .{
-            inventory_comp.player_id,
-            InventoryInfo.data_path,
-        })) |inventory_path| {
-            comp_util.saveStruct(fs, inventory_comp.info, inventory_path, alloc.arena) catch |err| {
-                std.log.scoped(.echo_upgrade).err("failed to save inventory after identify: {t}", .{err});
-            };
-        } else |err| {
-            std.log.scoped(.echo_upgrade).err("failed to build inventory path after identify: {t}", .{err});
-        }
-    }
-
-    if (identify_costs.count() != 0) {
-        try txn.conn.push(alloc.gpa, io, pb.NormalItemUpdateNotify{ .NormalItemList = blk: {
-            var list: std.ArrayList(pb.NormalItem) = .empty;
-            var notify_iterator = identify_costs.iterator();
-            while (notify_iterator.next()) |cost| {
-                try list.append(alloc.arena, .{
-                    .Id = cost.key_ptr.*,
-                    .Count = inventory_comp.info.normalItemCount(cost.key_ptr.*),
-                    .ExpireTime = 0,
-                });
-            }
-            break :blk list;
-        } });
-    }
+    const echo_saves = try stage.buildSaves(alloc, echo_comp.echo_map, echo_comp.preset_info, echo_comp.calabash_info);
+    _ = item_txn.transact(
+        alloc,
+        fs,
+        txn.conn,
+        io,
+        assets,
+        inventory_comp,
+        basic_comp,
+        transaction_items.items,
+        &.{},
+        echo_saves,
+    ) catch |err| {
+        log_capture.err(.echo_upgrade, "failed to commit echo identify {d}: {t}", .{ txn.message.IncrId, err });
+        txn.respond(.{ .ErrorCode = .InternalError });
+        return;
+    };
+    stage.commitSuccess(echo_comp);
+    stage_committed = true;
 
     var changed_roles = try rolesEquippingEcho(echo_comp, alloc.gpa, txn.message.IncrId);
     defer changed_roles.deinit(alloc.gpa);
     if (changed_roles.count() != 0) {
         try pushRolePropUpdate(txn, alloc, assets, role_comp, echo_comp, weapon_comp, changed_roles, io);
-        try refreshRoleEntities(txn, alloc, fs, assets, scene, role_comp, echo_comp, weapon_comp, query, changed_roles, buff_timers, io, now_ms);
+        try refreshRoleEntitiesCompat(txn, alloc, fs, assets, scene, role_comp, echo_comp, weapon_comp, query, changed_roles, buff_timers, io, now_ms);
     }
 
     txn.respond(.{
@@ -544,6 +542,7 @@ pub fn onPhantomPolishRequest(
     echo_comp: *PlayerEchoComponent,
     weapon_comp: *PlayerWeaponComponent,
     inventory_comp: *PlayerInventoryComponent,
+    basic_comp: *PlayerBasicComponent,
     query: Scene.Query(&.{
         Entity,
         *Entity.ConfigComponent,
@@ -593,6 +592,11 @@ pub fn onPhantomPolishRequest(
         }
     }
 
+    var stage = try echo_stage.Stage.begin(alloc, fs, echo_comp.player_id, echo_comp.echo_map, echo_comp.preset_info, echo_comp.calabash_info);
+    echo_comp.stage = &stage;
+    var stage_committed = false;
+    defer if (!stage_committed) stage.abort(echo_comp);
+
     var stack_split_info: ?pb.PhantomStackSplitInfo = null;
     var stack_merge_info: ?pb.PhantomStackMergeInfo = null;
     if (item.stackCount() > 1) {
@@ -610,40 +614,37 @@ pub fn onPhantomPolishRequest(
         return;
     }
 
-    try PlayerEchoComponent.saveAll(alloc.gpa, fs, echo_comp.player_id, echo_comp.echo_map);
-
+    var transaction_items: std.ArrayList(item_txn.Item) = .empty;
     var main_spend_iterator = main_polish_costs.iterator();
     while (main_spend_iterator.next()) |cost| {
-        const consumed = InventoryInfo.consumeNormalItem(
-            &inventory_comp.info,
-            alloc.gpa,
-            cost.key_ptr.*,
-            cost.value_ptr.*,
-        ) catch false;
-        if (!consumed) {
-            std.log.scoped(.echo_upgrade).err(
-                "failed to consume main polish cost {d} for echo {d}",
-                .{ cost.key_ptr.*, txn.message.IncrId },
-            );
-        }
+        if (cost.value_ptr.* <= 0) continue;
+        try transaction_items.append(alloc.arena, .{ .id = cost.key_ptr.*, .count = cost.value_ptr.* });
     }
-    if (main_polish_costs.count() != 0) {
-        const main_inventory_path = std.fmt.allocPrint(alloc.arena, "player/{d}/{s}", .{
-            inventory_comp.player_id,
-            InventoryInfo.data_path,
-        }) catch null;
-        if (main_inventory_path) |path| {
-            comp_util.saveStruct(fs, inventory_comp.info, path, alloc.arena) catch |err| {
-                std.log.scoped(.echo_upgrade).err("failed to save inventory after main polish: {t}", .{err});
-            };
-        }
-    }
+    const echo_saves = try stage.buildSaves(alloc, echo_comp.echo_map, echo_comp.preset_info, echo_comp.calabash_info);
+    _ = item_txn.transact(
+        alloc,
+        fs,
+        txn.conn,
+        io,
+        assets,
+        inventory_comp,
+        basic_comp,
+        transaction_items.items,
+        &.{},
+        echo_saves,
+    ) catch |err| {
+        log_capture.err(.echo_upgrade, "failed to commit echo main polish {d}: {t}", .{ txn.message.IncrId, err });
+        txn.respond(.{ .ErrorCode = .InternalError });
+        return;
+    };
+    stage.commitSuccess(echo_comp);
+    stage_committed = true;
 
     var changed_roles = try rolesEquippingEcho(echo_comp, alloc.gpa, txn.message.IncrId);
     defer changed_roles.deinit(alloc.gpa);
     if (changed_roles.count() != 0) {
         try pushRolePropUpdate(txn, alloc, assets, role_comp, echo_comp, weapon_comp, changed_roles, io);
-        try refreshRoleEntities(txn, alloc, fs, assets, scene, role_comp, echo_comp, weapon_comp, query, changed_roles, buff_timers, io, now_ms);
+        try refreshRoleEntitiesCompat(txn, alloc, fs, assets, scene, role_comp, echo_comp, weapon_comp, query, changed_roles, buff_timers, io, now_ms);
     }
 
     daily_progress.bump(.{
@@ -677,6 +678,8 @@ pub fn onPhantomBatchPolishRequest(
     scene: *Scene,
     role_comp: *PlayerRoleComponent,
     echo_comp: *PlayerEchoComponent,
+    inventory_comp: *PlayerInventoryComponent,
+    basic_comp: *PlayerBasicComponent,
     weapon_comp: *PlayerWeaponComponent,
     query: Scene.Query(&.{
         Entity,
@@ -731,6 +734,11 @@ pub fn onPhantomBatchPolishRequest(
         }
     }
 
+    var stage = try echo_stage.Stage.begin(alloc, fs, echo_comp.player_id, echo_comp.echo_map, echo_comp.preset_info, echo_comp.calabash_info);
+    echo_comp.stage = &stage;
+    var stage_committed = false;
+    defer if (!stage_committed) stage.abort(echo_comp);
+
     var split_infos: std.ArrayList(pb.PhantomStackSplitInfo) = .empty;
     var merge_infos: std.ArrayList(pb.PhantomStackMergeInfo) = .empty;
     var changed_roles: std.array_hash_map.Auto(i32, void) = .empty;
@@ -768,11 +776,31 @@ pub fn onPhantomBatchPolishRequest(
         try update_infos.append(alloc.arena, try item.toProto(inc_id, alloc.arena));
     }
 
-    try PlayerEchoComponent.saveAll(alloc.gpa, fs, echo_comp.player_id, echo_comp.echo_map);
+    const echo_saves = try stage.buildSaves(alloc, echo_comp.echo_map, echo_comp.preset_info, echo_comp.calabash_info);
+    if (echo_saves.len != 0) {
+        _ = item_txn.transact(
+            alloc,
+            fs,
+            txn.conn,
+            io,
+            assets,
+            inventory_comp,
+            basic_comp,
+            &.{},
+            &.{},
+            echo_saves,
+        ) catch |err| {
+            log_capture.err(.echo_upgrade, "failed to commit batch polish: {t}", .{err});
+            txn.respond(.{ .ErrorCode = .InternalError });
+            return;
+        };
+    }
+    stage.commitSuccess(echo_comp);
+    stage_committed = true;
 
     if (changed_roles.count() != 0) {
         try pushRolePropUpdate(txn, alloc, assets, role_comp, echo_comp, weapon_comp, changed_roles, io);
-        try refreshRoleEntities(txn, alloc, fs, assets, scene, role_comp, echo_comp, weapon_comp, query, changed_roles, buff_timers, io, now_ms);
+        try refreshRoleEntitiesCompat(txn, alloc, fs, assets, scene, role_comp, echo_comp, weapon_comp, query, changed_roles, buff_timers, io, now_ms);
     }
 
     txn.respond(.{
@@ -790,6 +818,7 @@ pub fn onPhantomVicePolishRequest(
     assets: *const Assets,
     echo_comp: *PlayerEchoComponent,
     inventory_comp: *PlayerInventoryComponent,
+    basic_comp: *PlayerBasicComponent,
     io: std.Io,
 ) !void {
     const item = echo_comp.echo_map.getPtr(txn.message.IncrId) orelse {
@@ -851,52 +880,40 @@ pub fn onPhantomVicePolishRequest(
         }
     }
 
+    var stage = try echo_stage.Stage.begin(alloc, fs, echo_comp.player_id, echo_comp.echo_map, echo_comp.preset_info, echo_comp.calabash_info);
+    echo_comp.stage = &stage;
+    var stage_committed = false;
+    defer if (!stage_committed) stage.abort(echo_comp);
+
     const new_props = try buildVicePolishProps(alloc.gpa, assets, item.*, item_config, lock_indices, randomSeed(fs));
     replacePropSlice(alloc.gpa, &item.unack_sub_prop, new_props);
     try replaceIntSlice(alloc.gpa, &item.lock_prop_index, txn.message.LockPropIndex.items);
 
-    // Persist the new roll before charging materials.
-    try PlayerEchoComponent.saveAll(alloc.gpa, fs, echo_comp.player_id, echo_comp.echo_map);
-
+    var transaction_items: std.ArrayList(item_txn.Item) = .empty;
     var spend_iterator = polish_costs.iterator();
     while (spend_iterator.next()) |cost| {
-        const consumed = InventoryInfo.consumeNormalItem(
-            &inventory_comp.info,
-            alloc.gpa,
-            cost.key_ptr.*,
-            cost.value_ptr.*,
-        ) catch false;
-        if (!consumed) {
-            std.log.scoped(.echo_upgrade).err(
-                "failed to consume polish cost {d} for echo {d}",
-                .{ cost.key_ptr.*, txn.message.IncrId },
-            );
-        }
+        if (cost.value_ptr.* <= 0) continue;
+        try transaction_items.append(alloc.arena, .{ .id = cost.key_ptr.*, .count = cost.value_ptr.* });
     }
-    if (polish_costs.count() != 0) {
-        if (std.fmt.allocPrint(alloc.arena, "player/{d}/{s}", .{
-            inventory_comp.player_id,
-            InventoryInfo.data_path,
-        })) |inventory_path| {
-            comp_util.saveStruct(fs, inventory_comp.info, inventory_path, alloc.arena) catch |err| {
-                std.log.scoped(.echo_upgrade).err("failed to save inventory after vice polish: {t}", .{err});
-            };
-        } else |err| {
-            std.log.scoped(.echo_upgrade).err("failed to build inventory path after vice polish: {t}", .{err});
-        }
-        try txn.conn.push(alloc.gpa, io, pb.NormalItemUpdateNotify{ .NormalItemList = blk: {
-            var list: std.ArrayList(pb.NormalItem) = .empty;
-            var notify_iterator = polish_costs.iterator();
-            while (notify_iterator.next()) |cost| {
-                try list.append(alloc.arena, .{
-                    .Id = cost.key_ptr.*,
-                    .Count = inventory_comp.info.normalItemCount(cost.key_ptr.*),
-                    .ExpireTime = 0,
-                });
-            }
-            break :blk list;
-        } });
-    }
+    const echo_saves = try stage.buildSaves(alloc, echo_comp.echo_map, echo_comp.preset_info, echo_comp.calabash_info);
+    _ = item_txn.transact(
+        alloc,
+        fs,
+        txn.conn,
+        io,
+        assets,
+        inventory_comp,
+        basic_comp,
+        transaction_items.items,
+        &.{},
+        echo_saves,
+    ) catch |err| {
+        log_capture.err(.echo_upgrade, "failed to commit vice polish {d}: {t}", .{ txn.message.IncrId, err });
+        txn.respond(.{ .ErrorCode = .InternalError });
+        return;
+    };
+    stage.commitSuccess(echo_comp);
+    stage_committed = true;
 
     txn.respond(.{
         .ErrorCode = .Success,
@@ -934,6 +951,11 @@ pub fn onPhantomVicePolishAckRequest(
         return;
     }
 
+    var stage = try echo_stage.Stage.begin(alloc, fs, echo_comp.player_id, echo_comp.echo_map, echo_comp.preset_info, echo_comp.calabash_info);
+    echo_comp.stage = &stage;
+    var stage_committed = false;
+    defer if (!stage_committed) stage.abort(echo_comp);
+
     if (txn.message.Ack) {
         clearPropSlice(alloc.gpa, &item.sub_prop);
         item.sub_prop = item.unack_sub_prop;
@@ -943,14 +965,23 @@ pub fn onPhantomVicePolishAckRequest(
     }
     clearIntSlice(alloc.gpa, &item.lock_prop_index);
 
-    try PlayerEchoComponent.saveAll(alloc.gpa, fs, echo_comp.player_id, echo_comp.echo_map);
+    const echo_saves = try stage.buildSaves(alloc, echo_comp.echo_map, echo_comp.preset_info, echo_comp.calabash_info);
+    if (echo_saves.len != 0) {
+        fs.writeRewards(echo_saves) catch |err| {
+            log_capture.err(.echo_upgrade, "failed to commit vice polish ack {d}: {t}", .{ txn.message.IncrId, err });
+            txn.respond(.{ .ErrorCode = .InternalError });
+            return;
+        };
+    }
+    stage.commitSuccess(echo_comp);
+    stage_committed = true;
 
     if (txn.message.Ack) {
         var changed_roles = try rolesEquippingEcho(echo_comp, alloc.gpa, txn.message.IncrId);
         defer changed_roles.deinit(alloc.gpa);
         if (changed_roles.count() != 0) {
             try pushRolePropUpdate(txn, alloc, assets, role_comp, echo_comp, weapon_comp, changed_roles, io);
-            try refreshRoleEntities(txn, alloc, fs, assets, scene, role_comp, echo_comp, weapon_comp, query, changed_roles, buff_timers, io, now_ms);
+            try refreshRoleEntitiesCompat(txn, alloc, fs, assets, scene, role_comp, echo_comp, weapon_comp, query, changed_roles, buff_timers, io, now_ms);
         }
     }
 
@@ -1130,8 +1161,9 @@ fn clearPropSlice(gpa: std.mem.Allocator, target: *[]EchoInfo.Prop) void {
 }
 
 fn replaceIntSlice(gpa: std.mem.Allocator, target: *[]i32, data: []const i32) !void {
+    const next = try gpa.dupe(i32, data);
     clearIntSlice(gpa, target);
-    target.* = try gpa.dupe(i32, data);
+    target.* = next;
 }
 
 fn clearIntSlice(gpa: std.mem.Allocator, target: *[]i32) void {

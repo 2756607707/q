@@ -74,5 +74,6 @@ pub fn onTimeCheckRequest(
         .ServerCombatTime = now_ms,
         .ServerStopTime = now_ms,
         .ServerFlowTimestamp = flow_ts,
+        .ErrorCode = .Success,
     });
 }

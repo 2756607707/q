@@ -32,29 +32,50 @@ pub fn loadInfo(gpa: std.mem.Allocator, arena: std.mem.Allocator, fs: *FileSyste
     );
 }
 
+/// Reads the store without creating anything: a player who never trained a
+/// team yields null, exactly as the client's ctor default (level 1, no
+/// attributes) would.
+pub fn readInfo(arena: std.mem.Allocator, fs: *FileSystem, player_id: i32) ?MoonTeamInfo {
+    return file_util.loadOrCreateZon(
+        MoonTeamInfo,
+        arena,
+        arena,
+        fs,
+        "player/{}/moon_team_info",
+        .{player_id},
+    ) catch null;
+}
+
+
+/// Releases the store's backing slice; the arena-backed load means callers
+/// whose data lives in a per-request arena can pass any allocator.
+pub fn deinitInfo(info: MoonTeamInfo, gpa: std.mem.Allocator) void {
+    // The entry slice is arena-owned until the first getOrCreate; freeing the
+    // arena copy would double-free. The caller's arena reclaims everything.
+    _ = .{ info, gpa };
+}
+
 pub fn saveInfo(fs: *FileSystem, info: MoonTeamInfo, arena: std.mem.Allocator, player_id: i32) !void {
     const path = try std.fmt.allocPrint(arena, "player/{}/moon_team_info", .{player_id});
     try comp_util.saveStruct(fs, info, path, arena);
 }
 
-/// The `KGs{Q6n,F1; GGs,F2; OGs,F3; kGs,F4; F6n,F5}` body for one team.
-pub fn teamBody(info: ?*const MoonTeamInfo, role_id: i32) pb.ActPb_KGs {
-    const level = if (info) |saved| MoonTeamInfo.levelOf(saved, role_id) else 1;
-    const attr = if (info) |saved| MoonTeamInfo.attrOf(saved, role_id) else [3]i32{ 0, 0, 0 };
+/// One `EntrustRoleInfo{Level, RoleAttr{RoleId, PropertyA/B/C, Level}}` entry,
+/// carrying the saved level/attributes. The client copies these verbatim into
+/// `EditTeamData` and never derives them, so an untrained team answers 1 / 0,0,0
+/// - the ctor's exact default.
+pub fn teamEntry(info: ?*const MoonTeamInfo, role: Assets.DataTables.EntrustRole) pb.EntrustRoleInfo {
+    const level = levelOf(info, role.Id);
+    const attr = roleAttr(info, role.Id);
     return .{
-        .F1 = role_id,
-        .F2 = attr[0],
-        .F3 = attr[1],
-        .F4 = attr[2],
-        .F5 = level,
-    };
-}
-
-/// One `$Gs{F6n: id, BGs: KGs{...}}` entry, carrying the saved level/attributes.
-pub fn teamEntry(info: ?*const MoonTeamInfo, role: Assets.DataTables.EntrustRole) pb.ActPb_DGs {
-    return .{
-        .F1 = role.Id,
-        .F2 = teamBody(info, role.Id),
+        .Level = level,
+        .RoleAttr = .{
+            .RoleId = role.Id,
+            .PropertyA = attr[0],
+            .PropertyB = attr[1],
+            .PropertyC = attr[2],
+            .Level = level,
+        },
     };
 }
 
@@ -79,6 +100,13 @@ pub fn levelOf(info: ?*const MoonTeamInfo, role_id: i32) i32 {
 pub fn teamPower(info: ?*const MoonTeamInfo, role_id: i32) i32 {
     const a = roleAttr(info, role_id);
     return a[0] + a[1] + a[2];
+}
+
+/// Cumulative training "like" (EntrustRoleLevel.NeedLike unit); separate from
+/// teamPower because the three attrs are capped at 250 and can never reach the
+/// thousands-sized NeedLike ladder.
+pub fn likeOf(info: *const MoonTeamInfo, role_id: i32) i32 {
+    return MoonTeamInfo.likeOf(info, role_id);
 }
 
 pub fn logMissing(err: anyerror) void {

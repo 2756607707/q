@@ -8,6 +8,7 @@ const ActivityProgressInfo = @import("../../fs/ActivityProgressInfo.zig");
 const InventoryInfo = @import("../../fs/InventoryInfo.zig");
 const activity_progress = @import("activity_progress.zig");
 const activity_reward = @import("activity_reward.zig");
+const item_txn = @import("item_txn.zig");
 const condition_eval = @import("condition_eval.zig");
 const simple_activity2 = @import("simple_activity2.zig");
 const PlayerDungeonComponent = @import("../component/player/PlayerDungeonComponent.zig");
@@ -26,6 +27,10 @@ pub const group_mow_reward_claimed: i32 = 2402;
 pub const group_mow_buff: i32 = 2403;
 pub const group_mow_first_roles: i32 = 2404;
 pub const group_mow_second_roles: i32 = 2405;
+pub const group_mow_first_kill: i32 = 2406;
+pub const group_mow_first_time: i32 = 2407;
+pub const group_mow_second_kill: i32 = 2408;
+pub const group_mow_second_time: i32 = 2409;
 
 // BossRush: 2410-2419
 pub const group_boss_level_score: i32 = 2410;
@@ -81,7 +86,7 @@ fn stateRaw(info: ActivityProgressInfo, activity_id: i32, group: i32, key: i32) 
     return simple_activity2.getValue(info, activity_id, group, key);
 }
 
-fn state32(info: ActivityProgressInfo, activity_id: i32, group: i32, key: i32) i32 {
+pub fn state32(info: ActivityProgressInfo, activity_id: i32, group: i32, key: i32) i32 {
     return clampI32(stateRaw(info, activity_id, group, key));
 }
 
@@ -89,13 +94,16 @@ fn slotKey(base: i32, slot: i32) i32 {
     return base * 8 + slot;
 }
 
-fn findActivityIdByType(assets: *const Assets, activity_type: pb.ActivityType) i32 {
-    const type_int = @intFromEnum(activity_type);
+fn findActivityIdByType(assets: *const Assets, activity_type: pb.ActivityType) i32 {    const type_int = @intFromEnum(activity_type);
     for (assets.tables.activity.items) |cfg| {
         if (cfg.HideActivity) continue;
         if (cfg.Type == type_int) return cfg.Id;
     }
     return 0;
+}
+
+pub fn bossRushActivityId(assets: *const Assets) i32 {
+    return findActivityIdByType(assets, .BossRushActivity);
 }
 
 fn buildCondCtx(ctx: simple_activity2.BuildContext) ?condition_eval.Ctx {
@@ -254,28 +262,9 @@ fn buildMowTowerLevels(
 fn pushMowTowerNotify(ctx: simple_activity2.Ctx, info: ActivityProgressInfo, activity_id: i32) void {
     const levels = buildMowTowerLevels(ctx.alloc.arena, ctx.assets, info, activity_id) catch return;
     if (levels.items.len == 0) return;
-    var list: std.ArrayList(pb.ActPb_Iw_) = .empty;
-    for (levels.items) |lvl| {
-        var reward_entries: std.ArrayList(pb.MapEntry(i32, i32)) = .empty;
-        for (lvl.LevelRewardStatus.items) |entry| {
-            reward_entries.append(ctx.alloc.arena, .{
-                .key = entry.key,
-                .value = @intFromEnum(entry.value),
-            }) catch return;
-        }
-        list.append(ctx.alloc.arena, .{
-            .F1 = lvl.BabelTowerLevelId,
-            .F2 = lvl.UnlockTime,
-            .F3 = lvl.IsUnlock,
-            .F4 = lvl.FirstScore,
-            .F5 = reward_entries,
-            .F6 = lvl.HardLevelBuffs,
-            .F7 = lvl.FirstRoleSelection,
-            .F8 = lvl.SecondRoleSelection,
-            .F9 = lvl.SecondScore,
-        }) catch return;
-    }
-    ctx.conn.push(ctx.alloc.gpa, ctx.io, pb.Act16031Notify{ .F13 = list }) catch |err| {
+    ctx.conn.push(ctx.alloc.gpa, ctx.io, pb.MowTowerLevelsInfoUpdateNotify{
+        .MowTowerLevelsInfos = levels,
+    }) catch |err| {
         log.warn("failed to push mow tower notify for {d}: {t}", .{ activity_id, err });
     };
 }
@@ -321,36 +310,117 @@ pub fn mowTowerClaim(ctx: simple_activity2.Ctx, reward_id: i32) !pb.ErrorCode {
     if (total < reward.Score) return .RequestParamError;
 
     info = try activity_progress.set(ctx.alloc.arena, info, activity_id, group_mow_reward_claimed, reward.Id, 1);
-    if (!simple_activity2.saveInfo(ctx.fs, ctx.alloc.arena, ctx.player_id, info)) return .InternalError;
-    if (reward.RewardId > 0) {
-        activity_reward.grantDropOrLog(ctx.reward(), reward.RewardId, "mow tower reward");
-    }
+    const save = activity_progress.prepareSave(ctx.alloc.arena, ctx.player_id, info) catch return .InternalError;
+    _ = activity_reward.grantDropWithSaves(ctx.reward(), if (reward.RewardId > 0) reward.RewardId else 0, &.{save}) catch |err| {
+        log.err("failed to commit mow tower reward: {t}", .{err});
+        return .InternalError;
+    };
     pushMowTowerNotify(ctx, info, activity_id);
     return .Success;
 }
 
-pub fn mowTowerSettle(ctx: simple_activity2.Ctx) !pb.ErrorCode {
-    var info = simple_activity2.loadInfo(ctx.fs, ctx.alloc.arena, ctx.player_id);
-    var changed_ids: std.ArrayList(i32) = .empty;
-    const type_int = @intFromEnum(pb.ActivityType.MowTower);
-    for (ctx.assets.tables.activity.items) |cfg| {
-        if (cfg.HideActivity or cfg.Type != type_int) continue;
-        var advanced = false;
-        for (ctx.assets.tables.mow_tower_levels_re.items) |row| {
-            if (row.ActivityId != cfg.Id) continue;
-            if (!mowLevelIsUnlocked(ctx.assets, info, cfg.Id, row.PreLevel)) continue;
-            const target = mowLevelTargetScore(ctx.assets, row.Id, row.PassScore);
-            if (state32(info, cfg.Id, group_mow_first_score, row.Id) >= target) continue;
-            info = try activity_progress.set(ctx.alloc.arena, info, cfg.Id, group_mow_first_score, row.Id, target);
-            advanced = true;
+pub fn mowTowerSettle(_: simple_activity2.Ctx) !pb.ErrorCode {
+    // 4.0's MowTowerSettlementRequest carries no level or score (the in-run
+    // score arrives on MowTowerResultNotify, recorded per run by
+    // `mowTowerRecordResult`), so settlement is only an acknowledgement. It
+    // must never invent a first score: unlocking a level is real progress.
+    return .Success;
+}
+
+pub const MowTowerRunResult = struct {
+    levels_id: i32,
+    activity_id: i32,
+    first_kill: i32,
+    first_time: i32,
+    second_kill: i32,
+    second_time: i32,
+    first_score: i32,
+    second_score: i32,
+    high_score: i32,
+    first_was_best: bool,
+    second_was_best: bool,
+};
+
+fn clampMowScore(v: i32) i32 {
+    return @max(v, 0);
+}
+
+/// Persists the best per-run scores and pass states for a MowTower run.
+/// `slot` is 0 for the first team and 1 for the second team. Returns null when
+/// the level is unknown; any error code goes to `out`.
+pub fn mowTowerRecordResult(
+    ctx: simple_activity2.Ctx,
+    levels_id: i32,
+    slot: i32,
+    kill_score: i32,
+    time_score: i32,
+    out: *pb.ErrorCode,
+) !?MowTowerRunResult {
+    out.* = .Success;
+    var level_row: ?Assets.DataTables.MowTowerLevelsRe = null;
+    for (ctx.assets.tables.mow_tower_levels_re.items) |row| {
+        if (row.Id == levels_id) {
+            level_row = row;
             break;
         }
-        if (advanced) try changed_ids.append(ctx.alloc.arena, cfg.Id);
     }
-    if (changed_ids.items.len == 0) return .Success;
-    if (!simple_activity2.saveInfo(ctx.fs, ctx.alloc.arena, ctx.player_id, info)) return .InternalError;
-    for (changed_ids.items) |aid| pushMowTowerNotify(ctx, info, aid);
-    return .Success;
+    const row = level_row orelse {
+        out.* = .RequestParamError;
+        return null;
+    };
+    const activity_id = row.ActivityId;
+    if (activity_id <= 0) {
+        out.* = .RequestParamError;
+        return null;
+    }
+    const cfg = ctx.assets.tables.activity.getDataById(activity_id) orelse {
+        out.* = .RequestParamError;
+        return null;
+    };
+    if (cfg.Type != @intFromEnum(pb.ActivityType.MowTower)) {
+        out.* = .RequestParamError;
+        return null;
+    }
+    const kill = clampMowScore(kill_score);
+    const time = clampMowScore(time_score);
+    const run_best = satAdd(kill, time);
+    const is_first = slot == 0;
+    var info = simple_activity2.loadInfo(ctx.fs, ctx.alloc.arena, ctx.player_id);
+    const prev_first = state32(info, activity_id, group_mow_first_score, row.Id);
+    const prev_second = state32(info, activity_id, group_mow_second_score, row.Id);
+    const cur = if (is_first) prev_first else prev_second;
+    var first_was_best = false;
+    var second_was_best = false;
+    if (run_best > cur) {
+        info = try activity_progress.set(
+            ctx.alloc.arena,
+            info,
+            activity_id,
+            if (is_first) group_mow_first_score else group_mow_second_score,
+            row.Id,
+            run_best,
+        );
+        if (!simple_activity2.saveInfo(ctx.fs, ctx.alloc.arena, ctx.player_id, info)) {
+            out.* = .InternalError;
+            return null;
+        }
+        if (is_first) first_was_best = true else second_was_best = true;
+    }
+    const new_first = state32(info, activity_id, group_mow_first_score, row.Id);
+    const new_second = state32(info, activity_id, group_mow_second_score, row.Id);
+    return .{
+        .levels_id = row.Id,
+        .activity_id = activity_id,
+        .first_kill = if (is_first) kill else state32(info, activity_id, group_mow_first_kill, row.Id),
+        .first_time = if (is_first) time else state32(info, activity_id, group_mow_first_time, row.Id),
+        .second_kill = if (is_first) state32(info, activity_id, group_mow_second_kill, row.Id) else kill,
+        .second_time = if (is_first) state32(info, activity_id, group_mow_second_time, row.Id) else time,
+        .first_score = new_first,
+        .second_score = new_second,
+        .high_score = @max(new_first, new_second),
+        .first_was_best = first_was_best,
+        .second_was_best = second_was_best,
+    };
 }
 
 // ---------------------------------------------------------------------------
@@ -378,6 +448,23 @@ fn bossRushTotalScore(assets: *const Assets, info: ActivityProgressInfo, activit
         total = satAdd(total, state32(info, activity_id, group_boss_level_score, row.Id));
     }
     return total;
+}
+
+/// Public read for the BossRushScore condition: total of every level score
+/// under one activity, the same number the activity payload reports.
+pub fn bossRushTotalScoreOf(assets: *const Assets, info: ActivityProgressInfo, activity_id: i32) i32 {
+    return bossRushTotalScore(assets, info, activity_id);
+}
+
+/// Public read for the BossRushScore condition when it names a single instance:
+/// the level row whose Id matches inside that activity.
+pub fn bossRushLevelScore(assets: *const Assets, info: ActivityProgressInfo, activity_id: i32, instance_id: i32) i32 {
+    for (assets.tables.boss_rush_activity.items) |row| {
+        if (row.ActivityId != activity_id) continue;
+        if (row.Id != instance_id) continue;
+        return state32(info, activity_id, group_boss_level_score, row.Id);
+    }
+    return 0;
 }
 
 fn buildBossRushLevels(
@@ -511,38 +598,48 @@ fn pushBossRushNotify(ctx: simple_activity2.Ctx, info: ActivityProgressInfo, act
     const levels = buildBossRushLevels(ctx.alloc.arena, ctx.assets, info, activity_id) catch return;
     const rewards = buildBossRushScores(ctx.alloc.arena, ctx.assets, info, activity_id, total) catch return;
 
-    var rks: std.ArrayList(pb.ActPb_Rks) = .empty;
+    var rks: std.ArrayList(pb.BossRushScoreRewardData) = .empty;
     for (rewards.items) |reward| {
         rks.append(ctx.alloc.arena, .{
-            .F1 = reward.RewardDataId,
-            .F2 = @intFromEnum(reward.State orelse .Incomplete),
+            .RewardDataId = reward.RewardDataId,
+            .State = reward.State orelse .Incomplete,
         }) catch return;
     }
 
-    var lks: std.ArrayList(pb.ActPb_Lks) = .empty;
+    var lks: std.ArrayList(pb.BossRushLevelData) = .empty;
     for (levels.items) |lvl| {
-        var dks: std.ArrayList(pb.ActPb_Dks) = .empty;
+        var dks: std.ArrayList(pb.HardLevelBuffs) = .empty;
         for (lvl.BuffInfo.items) |b| {
             dks.append(ctx.alloc.arena, .{
-                .F1 = b.BuffId,
-                .F2 = b.Slot,
-                .F3 = @intFromEnum(b.State orelse .BuffEmpty),
+                .BuffId = b.BuffId,
+                .Slot = b.Slot,
+                .State = b.State orelse .BuffEmpty,
             }) catch return;
         }
-        var yms: std.ArrayList(i32) = .empty;
+        var yms: std.ArrayList(pb.BossRushRewardClaimStatus) = .empty;
         for (lvl.LevelScoreRewardStatus.items) |st| {
-            yms.append(ctx.alloc.arena, @intFromEnum(st)) catch return;
+            yms.append(ctx.alloc.arena, st) catch return;
+        }
+        var roles: std.ArrayList(i32) = .empty;
+        for (lvl.RoleInfo.items) |rid| roles.append(ctx.alloc.arena, rid) catch return;
+        var buffsel: std.ArrayList(pb.BuffSelection) = .empty;
+        for (lvl.BuffInfo.items) |b| {
+            buffsel.append(ctx.alloc.arena, .{
+                .BuffId = b.BuffId,
+                .Slot = b.Slot,
+                .BuffSelectionStatus = b.State orelse .BuffEmpty,
+            }) catch return;
         }
         lks.append(ctx.alloc.arena, .{
-            .F1 = lvl.InstId,
-            .F2 = lvl.StartTime,
-            .F3 = lvl.IsOpen,
-            .F4 = lvl.Score,
-            .F5 = lvl.RoleInfo,
-            .F6 = dks,
-            .F7 = if (lvl.LevelRewardClaimStatus) |st| @intFromEnum(st) else 0,
-            .F8 = lvl.SelectScoreBuffs,
-            .F9 = yms,
+            .InstId = lvl.InstId,
+            .StartTime = lvl.StartTime,
+            .IsOpen = lvl.IsOpen,
+            .Score = lvl.Score,
+            .CharacterSelectionRecord = roles,
+            .BuffSelectionRecord = buffsel,
+            .LevelRewardClaimStatus = lvl.LevelRewardClaimStatus,
+            .ScoreBuff = lvl.SelectScoreBuffs,
+            .LevelScoreRewardStatus = yms,
         }) catch return;
     }
 
@@ -554,11 +651,11 @@ fn pushBossRushNotify(ctx: simple_activity2.Ctx, info: ActivityProgressInfo, act
         }
     }
 
-    ctx.conn.push(ctx.alloc.gpa, ctx.io, pb.Act28132Notify{
-        .F4 = rks,
-        .F8 = activity_id,
-        .F9 = lks,
-        .F14 = mms,
+    ctx.conn.push(ctx.alloc.gpa, ctx.io, pb.BossRushLevelInfoNotify{
+        .ActivityId = activity_id,
+        .BossRushLevelInfo = lks,
+        .BossRushScoreScoreRewardInfo = rks,
+        .UnlockedBuffIndices = mms,
     }) catch |err| {
         log.warn("failed to push boss rush notify for {d}: {t}", .{ activity_id, err });
     };
@@ -567,7 +664,7 @@ fn pushBossRushNotify(ctx: simple_activity2.Ctx, info: ActivityProgressInfo, act
 fn pushBossRushTaskNotify(ctx: simple_activity2.Ctx, info: ActivityProgressInfo, activity_id: i32) void {
     const tasks = buildBossRushTasks(ctx.alloc.arena, ctx.assets, info, activity_id) catch return;
     if (tasks.items.len == 0) return;
-    ctx.conn.push(ctx.alloc.gpa, ctx.io, pb.Act28139Notify{ .F9 = tasks }) catch |err| {
+    ctx.conn.push(ctx.alloc.gpa, ctx.io, pb.BossRushTaskUpdateNotify{ .ActivityTasks = tasks }) catch |err| {
         log.warn("failed to push boss rush task notify for {d}: {t}", .{ activity_id, err });
     };
 }
@@ -595,10 +692,11 @@ pub fn bossRushClaimTasks(
         const drop_id = ctx.assets.tables.boss_rush_task_config.items[idx].DropId;
         if (drop_id > 0) try drops.append(ctx.alloc.arena, drop_id);
     }
-    if (!simple_activity2.saveInfo(ctx.fs, ctx.alloc.arena, ctx.player_id, info)) return .InternalError;
-    for (drops.items) |drop_id| {
-        activity_reward.grantDropOrLog(ctx.reward(), drop_id, "boss rush task");
-    }
+    const save = activity_progress.prepareSave(ctx.alloc.arena, ctx.player_id, info) catch return .InternalError;
+    _ = activity_reward.grantDropsWithSaves(ctx.reward(), drops.items, &.{save}) catch |err| {
+        log.err("failed to commit boss rush task: {t}", .{err});
+        return .InternalError;
+    };
     pushBossRushTaskNotify(ctx, info, activity_id);
     return .Success;
 }
@@ -665,10 +763,11 @@ pub fn bossRushClaimScoreReward(
     if (total < score_row.Score) return .RequestParamError;
 
     info = try activity_progress.set(ctx.alloc.arena, info, activity_id, group_boss_score_claimed, score_row.Id, 1);
-    if (!simple_activity2.saveInfo(ctx.fs, ctx.alloc.arena, ctx.player_id, info)) return .InternalError;
-    if (score_row.RewardId > 0) {
-        activity_reward.grantDropOrLog(ctx.reward(), score_row.RewardId, "boss rush score reward");
-    }
+    const save = activity_progress.prepareSave(ctx.alloc.arena, ctx.player_id, info) catch return .InternalError;
+    _ = activity_reward.grantDropWithSaves(ctx.reward(), if (score_row.RewardId > 0) score_row.RewardId else 0, &.{save}) catch |err| {
+        log.err("failed to commit boss rush score reward: {t}", .{err});
+        return .InternalError;
+    };
     pushBossRushNotify(ctx, info, activity_id);
     return .Success;
 }
@@ -701,10 +800,11 @@ pub fn bossRushClaimLevelReward(
         if (stateRaw(info, activity_id, group_boss_level_score_claimed, key) > 0) return .RequestParamError;
         if (score < entry.Item1) return .RequestParamError;
         info = try activity_progress.set(ctx.alloc.arena, info, activity_id, group_boss_level_score_claimed, key, 1);
-        if (!simple_activity2.saveInfo(ctx.fs, ctx.alloc.arena, ctx.player_id, info)) return .InternalError;
-        if (entry.Item2 > 0) {
-            activity_reward.grantDropOrLog(ctx.reward(), entry.Item2, "boss rush level score reward");
-        }
+        const save = activity_progress.prepareSave(ctx.alloc.arena, ctx.player_id, info) catch return .InternalError;
+        _ = activity_reward.grantDropWithSaves(ctx.reward(), if (entry.Item2 > 0) entry.Item2 else 0, &.{save}) catch |err| {
+            log.err("failed to commit boss rush level score reward: {t}", .{err});
+            return .InternalError;
+        };
         pushBossRushNotify(ctx, info, activity_id);
         return .Success;
     }
@@ -713,8 +813,11 @@ pub fn bossRushClaimLevelReward(
         if (stateRaw(info, activity_id, group_boss_level_claimed, row.Id) > 0) return .RequestParamError;
         if (score < row.RewardScore) return .RequestParamError;
         info = try activity_progress.set(ctx.alloc.arena, info, activity_id, group_boss_level_claimed, row.Id, 1);
-        if (!simple_activity2.saveInfo(ctx.fs, ctx.alloc.arena, ctx.player_id, info)) return .InternalError;
-        activity_reward.grantDropOrLog(ctx.reward(), row.RewardId, "boss rush level reward");
+        const save = activity_progress.prepareSave(ctx.alloc.arena, ctx.player_id, info) catch return .InternalError;
+        _ = activity_reward.grantDropWithSaves(ctx.reward(), row.RewardId, &.{save}) catch |err| {
+            log.err("failed to commit boss rush level reward: {t}", .{err});
+            return .InternalError;
+        };
         pushBossRushNotify(ctx, info, activity_id);
         return .Success;
     }
@@ -803,6 +906,15 @@ pub fn bossRushChooseBuff(ctx: simple_activity2.Ctx, index: i32) !pb.ErrorCode {
 // ---------------------------------------------------------------------------
 // MotorFight (ActivityType.MotorFight = 78)
 // ---------------------------------------------------------------------------
+/// Whether that MotorFight level row was cleared (group 2421, keyed by
+/// MotorFightLevel.Id). motorFightSettle writes exactly this key, so the
+/// MotorFightPassLevel gate reads the same bit the payload does.
+pub fn motorFightLevelCleared(assets: *const Assets, info: ActivityProgressInfo, activity_id: i32, level_id: i32) bool {
+    if (level_id <= 0) return false;
+    _ = assets;
+    return stateRaw(info, activity_id, group_motor_cleared, level_id) > 0;
+}
+
 fn motorLevelUnlocked(
     info: ActivityProgressInfo,
     activity_id: i32,
@@ -922,7 +1034,7 @@ fn pushMotorTalentNotify(ctx: simple_activity2.Ctx, info: ActivityProgressInfo, 
     for (talents.items) |t| {
         list.append(ctx.alloc.arena, .{ .F1 = t.Id, .F3 = t.Unlock, .F4 = t.InUse }) catch return;
     }
-    ctx.conn.push(ctx.alloc.gpa, ctx.io, pb.Act21599Notify{ .F1 = list }) catch |err| {
+    ctx.conn.push(ctx.alloc.gpa, ctx.io, pb.MotorFightTalentTreeUpdateNotify{ .Talent = list }) catch |err| {
         log.warn("failed to push motor fight talent notify: {t}", .{err});
     };
 }
@@ -930,7 +1042,7 @@ fn pushMotorTalentNotify(ctx: simple_activity2.Ctx, info: ActivityProgressInfo, 
 fn pushMotorTaskNotify(ctx: simple_activity2.Ctx, info: ActivityProgressInfo, activity_id: i32) void {
     const tasks = buildMotorFightTasksList(ctx.alloc.arena, ctx.assets, info, activity_id) catch return;
     if (tasks.items.len == 0) return;
-    ctx.conn.push(ctx.alloc.gpa, ctx.io, pb.Act28108Notify{ .F5 = tasks }) catch |err| {
+    ctx.conn.push(ctx.alloc.gpa, ctx.io, pb.MotorFightTaskUpdateNotify{ .Task = tasks }) catch |err| {
         log.warn("failed to push motor fight task notify: {t}", .{err});
     };
 }
@@ -938,7 +1050,7 @@ fn pushMotorTaskNotify(ctx: simple_activity2.Ctx, info: ActivityProgressInfo, ac
 pub const MotorFightSettleResult = struct {
     code: pb.ErrorCode = .Success,
     win: bool = false,
-    xgg: pb.ActPb_xgg = .{},
+    result: pb.MotorFightResult = .{},
     now: i64 = 0,
 };
 
@@ -985,26 +1097,27 @@ pub fn motorFightSettle(ctx: simple_activity2.Ctx) !MotorFightSettleResult {
     info = try activity_progress.set(ctx.alloc.arena, info, activity_id, group_motor_best_score, target_id, score);
     info = try activity_progress.set(ctx.alloc.arena, info, activity_id, group_motor_cleared, target_id, 1);
     info = try activity_progress.set(ctx.alloc.arena, info, activity_id, group_motor_last_role, target_id, role_id);
-    if (!simple_activity2.saveInfo(ctx.fs, ctx.alloc.arena, ctx.player_id, info)) {
+    const save = activity_progress.prepareSave(ctx.alloc.arena, ctx.player_id, info) catch {
         return .{ .code = .InternalError, .now = now };
-    }
-    if (!was_cleared and reward_id > 0) {
-        activity_reward.grantDropOrLog(ctx.reward(), reward_id, "motor fight level");
-    }
+    };
+    const grant_drop: i32 = if (!was_cleared and reward_id > 0) reward_id else 0;
+    _ = activity_reward.grantDropWithSaves(ctx.reward(), grant_drop, &.{save}) catch |err| {
+        log.err("failed to commit motor fight level: {t}", .{err});
+        return .{ .code = .InternalError, .now = now };
+    };
 
     return .{
         .code = .Success,
         .win = true,
         .now = now,
-        .xgg = .{
-            .F1 = target_id,
-            .F3 = wave_num,
-            .F4 = role_id,
-            .F5 = .empty,
-            .F6 = score,
-            .F7 = null,
-            .F8 = 0,
-            .F9 = 0,
+        .result = .{
+            .ResultCommon = .{
+                .LevelId = target_id,
+                .PassedWaveNum = wave_num,
+                .RoleId = role_id,
+                .TotalScore = score,
+            },
+            .CostTime = 0,
         },
     };
 }
@@ -1066,9 +1179,27 @@ pub fn motorFightUnlockTalent(ctx: simple_activity2.Ctx, talent_id: i32) !pb.Err
     }
 
     info = try activity_progress.set(ctx.alloc.arena, info, activity_id, group_motor_talent_unlocked, talent_id, 1);
-    if (!simple_activity2.saveInfo(ctx.fs, ctx.alloc.arena, ctx.player_id, info)) return .InternalError;
+    const save = activity_progress.prepareSave(ctx.alloc.arena, ctx.player_id, info) catch return .InternalError;
     if (trow.Consume > 0 and coin_item > 0) {
-        _ = consumeItem(ctx, coin_item, trow.Consume);
+        const consumes = [_]item_txn.Item{.{ .id = coin_item, .count = trow.Consume }};
+        _ = item_txn.transact(
+            ctx.alloc,
+            ctx.fs,
+            ctx.conn,
+            ctx.io,
+            ctx.assets,
+            ctx.inventory_comp,
+            ctx.basic_comp,
+            &consumes,
+            &.{},
+            &.{save},
+        ) catch |err| {
+            if (err == error.ConsumeNotEnough) return .RequestParamError;
+            log.err("failed to commit motor fight talent {d}: {t}", .{ talent_id, err });
+            return .InternalError;
+        };
+    } else {
+        if (!simple_activity2.saveInfo(ctx.fs, ctx.alloc.arena, ctx.player_id, info)) return .InternalError;
     }
     pushMotorTalentNotify(ctx, info, activity_id);
     return .Success;
@@ -1095,10 +1226,11 @@ pub fn motorFightClaimTasks(ctx: simple_activity2.Ctx, task_ids: []const i32) !p
         const drop_id = ctx.assets.tables.motor_fight_task.items[idx].DropId;
         if (drop_id > 0) try drops.append(ctx.alloc.arena, drop_id);
     }
-    if (!simple_activity2.saveInfo(ctx.fs, ctx.alloc.arena, ctx.player_id, info)) return .InternalError;
-    for (drops.items) |drop_id| {
-        activity_reward.grantDropOrLog(ctx.reward(), drop_id, "motor fight task");
-    }
+    const save = activity_progress.prepareSave(ctx.alloc.arena, ctx.player_id, info) catch return .InternalError;
+    _ = activity_reward.grantDropsWithSaves(ctx.reward(), drops.items, &.{save}) catch |err| {
+        log.err("failed to commit motor fight task: {t}", .{err});
+        return .InternalError;
+    };
     pushMotorTaskNotify(ctx, info, activity_id);
     return .Success;
 }
@@ -1230,10 +1362,11 @@ pub fn edgeRunnerClaimScore(ctx: simple_activity2.Ctx, reward_id: i32) !pb.Error
     }
 
     info = try activity_progress.set(ctx.alloc.arena, info, activity_id, group_edge_score_reward, 0, row.Id);
-    if (!simple_activity2.saveInfo(ctx.fs, ctx.alloc.arena, ctx.player_id, info)) return .InternalError;
-    if (row.DropId > 0) {
-        activity_reward.grantDropOrLog(ctx.reward(), row.DropId, "edge runner score reward");
-    }
+    const save = activity_progress.prepareSave(ctx.alloc.arena, ctx.player_id, info) catch return .InternalError;
+    _ = activity_reward.grantDropWithSaves(ctx.reward(), if (row.DropId > 0) row.DropId else 0, &.{save}) catch |err| {
+        log.err("failed to commit edge runner score reward: {t}", .{err});
+        return .InternalError;
+    };
     return .Success;
 }
 
@@ -1266,10 +1399,11 @@ pub fn edgeRunnerClaimTasks(
         info = try activity_progress.set(ctx.alloc.arena, info, activity_id, group_edge_task_claimed, row.Id, 1);
         if (row.DropId > 0) try drops.append(ctx.alloc.arena, row.DropId);
     }
-    if (!simple_activity2.saveInfo(ctx.fs, ctx.alloc.arena, ctx.player_id, info)) return .InternalError;
-    for (drops.items) |drop_id| {
-        activity_reward.grantDropOrLog(ctx.reward(), drop_id, "edge runner task reward");
-    }
+    const save = activity_progress.prepareSave(ctx.alloc.arena, ctx.player_id, info) catch return .InternalError;
+    _ = activity_reward.grantDropsWithSaves(ctx.reward(), drops.items, &.{save}) catch |err| {
+        log.err("failed to commit edge runner task reward: {t}", .{err});
+        return .InternalError;
+    };
     return .Success;
 }
 
@@ -1328,17 +1462,17 @@ fn buildGiant(ctx: simple_activity2.BuildContext) !pb.GiantActivityInfo {
 }
 
 fn pushGiantStateNotify(ctx: simple_activity2.Ctx, info: ActivityProgressInfo, activity_id: i32) void {
-    var ecos: std.ArrayList(pb.ActPb_Rby) = .empty;
+    var ecos: std.ArrayList(pb.GiantEcoInfoPb) = .empty;
     var eco: i32 = 0;
     while (eco < 3) : (eco += 1) {
         const row = ctx.assets.tables.giant_delivery_reward.getDataById(eco) orelse continue;
         const stable = state32(info, activity_id, group_giant_eco_stable, eco);
         const max_claimed = stateRaw(info, activity_id, group_giant_eco_max_claimed, eco) > 0;
         ecos.append(ctx.alloc.arena, .{
-            .F1 = eco,
-            .F2 = giantLevelFor(row, stable),
-            .F3 = stable,
-            .F4 = giantStatusFor(row, stable, max_claimed),
+            .GiantEcoType = std.enums.fromInt(pb.GiantEcoNetType, eco),
+            .Level = giantLevelFor(row, stable),
+            .StableValue = stable,
+            .Status = std.enums.fromInt(pb.GiantEcoNetStatus, giantStatusFor(row, stable, max_claimed)),
         }) catch return;
     }
     var unlocked: std.ArrayList(i32) = .empty;
@@ -1347,13 +1481,13 @@ fn pushGiantStateNotify(ctx: simple_activity2.Ctx, info: ActivityProgressInfo, a
             unlocked.append(ctx.alloc.arena, item_id) catch return;
         }
     }
-    const access: std.ArrayList(pb.ActPb_rtS) = .empty;
-    ctx.conn.push(ctx.alloc.gpa, ctx.io, pb.Act29120Notify{
-        .F4 = access,
-        .F5 = unlocked,
-        .F11 = false,
-        .F12 = ecos,
-        .F13 = 0,
+    const access: std.ArrayList(pb.GiantItemAccessPb) = .empty;
+    ctx.conn.push(ctx.alloc.gpa, ctx.io, pb.GiantSystemInfoNotify{
+        .DisableGiantModel = false,
+        .GiantIdleType = null,
+        .GiantEcoInfos = ecos,
+        .UnlockItemIds = unlocked,
+        .GiantItemAccessPbs = access,
     }) catch |err| {
         log.warn("failed to push giant state notify: {t}", .{err});
     };
@@ -1405,16 +1539,11 @@ pub fn giantStableValue(ctx: simple_activity2.Ctx, claim_ids: []const i32) !Gian
         }
     }
 
-    if (!simple_activity2.saveInfo(ctx.fs, ctx.alloc.arena, ctx.player_id, info)) return .{ .code = .InternalError };
-    for (drops.items) |drop_id| {
-        activity_reward.grantDropOrLog(ctx.reward(), drop_id, "giant total progress");
-    }
-    if (starter_count > 0) {
-        _ = activity_reward.grantItems(ctx.reward(), starter_grants[0..starter_count]) catch |err| blk: {
-            log.warn("failed to grant giant starter items: {t}", .{err});
-            break :blk false;
-        };
-    }
+    const save = activity_progress.prepareSave(ctx.alloc.arena, ctx.player_id, info) catch return .{ .code = .InternalError };
+    _ = activity_reward.grantDropsAndItemsWithSaves(ctx.reward(), drops.items, starter_grants[0..starter_count], &.{save}) catch |err| {
+        log.err("failed to commit giant total progress: {t}", .{err});
+        return .{ .code = .InternalError };
+    };
 
     var result: GiantStableResult = .{};
     for (ctx.assets.tables.giant_total_progress.items) |row| {
@@ -1475,7 +1604,7 @@ pub fn giantDeliver(
             break :blk false;
         };
         if (!ok) continue;
-        added_i64 += @as(i64, @max(item_row.AddStableValue, 0)) * @as(i64, take);
+        added_i64 +|= @as(i64, @max(item_row.AddStableValue, 0)) * @as(i64, take);
         try consumed_items.append(ctx.alloc.arena, .{
             .Id = entry.key,
             .Count = ctx.inventory_comp.info.normalItemCount(entry.key),
@@ -1521,10 +1650,11 @@ pub fn giantDeliver(
     const status = giantStatusFor(row, new_stable, max_claimed);
     info = try activity_progress.set(ctx.alloc.arena, info, activity_id, group_giant_eco_status, eco_id, status);
 
-    if (!simple_activity2.saveInfo(ctx.fs, ctx.alloc.arena, ctx.player_id, info)) return .{ .code = .InternalError };
-    for (drops.items) |drop_id| {
-        activity_reward.grantDropOrLog(ctx.reward(), drop_id, "giant delivery");
-    }
+    const save = activity_progress.prepareSave(ctx.alloc.arena, ctx.player_id, info) catch return .{ .code = .InternalError };
+    _ = activity_reward.grantDropsWithSaves(ctx.reward(), drops.items, &.{save}) catch |err| {
+        log.err("failed to commit giant delivery: {t}", .{err});
+        return .{ .code = .InternalError };
+    };
 
     return .{
         .code = .Success,

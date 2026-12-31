@@ -10,7 +10,7 @@ pub const bot_details: pb.PlayerDetails = .{
     .Level = 90,
     .OriginWorldLevel = 8,
     .CurWorldLevel = 8,
-    .HeadId = 82001412,
+    .HeadId = 82001512,
     .HeadFrameId = 0,
     .Signature = "here to help!",
     .IsOnline = true,
@@ -63,8 +63,5 @@ pub fn onPlayerBasicInfoGetRequest(
         });
         return;
     }
-    // Any other id has no profile on this single-player server. The client
-    // retries a request that is never answered in a tight loop, so always
-    // answer, even if only with an error.
     txn.respond(.{ .ErrorCode = .ErrPlayerBasicInfoRequestLimit });
 }

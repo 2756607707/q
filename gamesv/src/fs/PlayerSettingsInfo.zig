@@ -72,6 +72,7 @@ input: InputSettingData = .{},
 mobile_buttons: []const MobileButtonSetting = &.{},
 language: i32 = -1,
 role_voices: []const RoleVoiceEntry = &.{},
+advice_show: bool = true,
 
 pub const default: PlayerSettingsInfo = .{};
 

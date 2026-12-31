@@ -37,18 +37,9 @@ pub fn createPlayerSceneEntity(
     alloc: mem.Alloc,
     player_id: i32,
     assets: *const Assets,
-    motorcycle_entity_id: i64,
 ) !Entity {
-    const followers = try alloc.gpa.dupe(Entity.FollowerComponent.Entry, &[_]Entity.FollowerComponent.Entry{
-        .{ .Type = @intFromEnum(pb.FollowerType.EPlayerFollowerDefault) },
-        .{ .Type = @intFromEnum(pb.FollowerType.EPlayerFollowerExploreSkill) },
-        .{ .Type = @intFromEnum(pb.FollowerType.EPlayerFollowerAuxiliary) },
-        .{ .Type = @intFromEnum(pb.FollowerType.EPlayerFollowerSpecialItem) },
-        .{ .Type = @intFromEnum(pb.FollowerType.EPlayerFollowerMotor), .EntityId = motorcycle_entity_id },
-        .{ .Type = @intFromEnum(pb.FollowerType.EPlayerFollowerMax) },
-    });
     const entity = try scene.spawn(alloc.gpa, fs, .{
-        Entity.FollowerComponent{ .list = followers },
+        Entity.FollowerComponent{},
         try Entity.AttributeComponent.create(try assets.tables.getProps(390077025, alloc.arena)),
         Entity.ConfigComponent{
             .camp = 0,
@@ -98,7 +89,10 @@ pub fn createMotorcycleEntity(
             .config_type = .template,
             .config_id = motorcycle_config_id,
         },
-        Entity.VehicleComponent{},
+        // Same kind string quest_spawn.vehicleKind derives for scene vehicles,
+        // so CheckVehicleCondition{VehicleType:"Motorcycle"} sees the player's
+        // own summoned bike instead of an empty kind.
+        Entity.VehicleComponent{ .kind = "Motorcycle" },
         Entity.TagComponent{
             .gameplay_tags = gameplay_tags,
             .init_gameplay_tag = true,

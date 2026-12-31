@@ -155,16 +155,43 @@ pub fn rolloverIfNeeded(
     const week = DailyResetScheduler.weekIndex(now);
     if (state.week_index == week) return false;
 
-    state.week_index = week;
-    state.claimed_ids = &.{};
-    try saveState(ctx.fs, ctx.player_id, state.*, ctx.alloc.arena);
-
+    var next = state.*;
+    next.week_index = week;
+    next.claimed_ids = &.{};
     const score_item = scoreItemId(ctx.assets);
-    if (score_item > 0 and ctx.inventory_comp.info.normalItemCount(score_item) > 0) {
+    const has_score = score_item > 0 and ctx.inventory_comp.info.normalItemCount(score_item) > 0;
+
+    var saves: std.ArrayList(FileSystem.Save) = .empty;
+    if (has_score) {
+        const count = ctx.inventory_comp.info.normal_items.len;
+        const remaining = if (count > 0) count - 1 else 0;
+        const next_items = try ctx.alloc.arena.alloc(InventoryInfo.NormalItem, remaining);
+        var write_index: usize = 0;
+        for (ctx.inventory_comp.info.normal_items) |item| {
+            if (item.id == score_item) continue;
+            if (write_index < remaining) {
+                next_items[write_index] = item;
+                write_index += 1;
+            }
+        }
+        var next_inv = ctx.inventory_comp.info;
+        next_inv.normal_items = next_items[0..write_index];
+        try saves.append(ctx.alloc.arena, .{
+            .path = try std.fmt.allocPrint(ctx.alloc.arena, "player/{d}/{s}", .{ ctx.player_id, InventoryInfo.data_path }),
+            .content = try file_util.serializeZon(ctx.alloc.arena, next_inv),
+        });
+    }
+    try saves.append(ctx.alloc.arena, .{
+        .path = try std.fmt.allocPrint(ctx.alloc.arena, "player/{d}/{s}", .{ ctx.player_id, WeeklyFrameworkState.data_path }),
+        .content = try file_util.serializeZon(ctx.alloc.arena, next),
+    });
+    try ctx.fs.writeRewards(saves.items);
+
+    if (has_score) {
         _ = try ctx.inventory_comp.info.removeNormalItem(ctx.alloc.gpa, score_item);
-        try saveInventory(ctx);
         pushScoreCleared(ctx, score_item);
     }
+    state.* = next;
     return true;
 }
 
@@ -220,30 +247,35 @@ pub fn claimScoreRewards(
         try grants.append(ctx.alloc.arena, drop_package_id);
     }
 
-    const next = try ctx.scratch.alloc(i32, state.claimed_ids.len + ids.len);
-    @memcpy(next[0..state.claimed_ids.len], state.claimed_ids);
-    @memcpy(next[state.claimed_ids.len..], ids);
-    state.claimed_ids = next;
-    try saveState(ctx.fs, ctx.player_id, state.*, ctx.alloc.arena);
-
+    var items: std.ArrayList(Reward.Item) = .empty;
     for (grants.items) |drop_package_id| {
-        Reward.grantReward(
-            ctx.fs,
-            ctx.conn,
-            ctx.io,
-            ctx.alloc,
-            ctx.assets,
-            ctx.inventory_comp,
-            ctx.basic_comp,
-            drop_package_id,
-        ) catch |err| {
-            log.err("failed to grant weekly reward package {d} for player {d}: {t}", .{
-                drop_package_id,
-                ctx.player_id,
-                err,
-            });
-        };
+        const before = items.items.len;
+        try Reward.resolveReward(ctx.assets, drop_package_id, &items, ctx.alloc.arena);
+        if (items.items.len == before) return .WeeklyFrameScoreAwardNoConf;
     }
+
+    const next_ids = try ctx.alloc.arena.alloc(i32, state.claimed_ids.len + ids.len);
+    @memcpy(next_ids[0..state.claimed_ids.len], state.claimed_ids);
+    @memcpy(next_ids[state.claimed_ids.len..], ids);
+    var next = state.*;
+    next.claimed_ids = next_ids;
+    const save: FileSystem.Save = .{
+        .path = try std.fmt.allocPrint(ctx.alloc.arena, "player/{d}/{s}", .{ ctx.player_id, WeeklyFrameworkState.data_path }),
+        .content = try file_util.serializeZon(ctx.alloc.arena, next),
+    };
+    try Reward.grantItems(
+        ctx.fs,
+        ctx.conn,
+        ctx.io,
+        ctx.alloc,
+        ctx.assets,
+        ctx.inventory_comp,
+        ctx.basic_comp,
+        grants.items[0],
+        items.items,
+        save,
+    );
+    state.* = next;
     return .Success;
 }
 
@@ -255,7 +287,7 @@ pub fn pushInfoNotify(ctx: *const Context, state: WeeklyFrameworkState, now: i64
         });
         return;
     };
-    ctx.conn.push(ctx.alloc.gpa, ctx.io, pb.WeeklyFrameworkInfoNotify{
+    ctx.conn.push(ctx.alloc.gpa, ctx.io, pb.WeeklyFrameworkInfoUpdateNotify{
         .FrameworkInfo = info,
     }) catch |err| {
         log.err("failed to push weekly framework notify: {t}", .{err});

@@ -132,6 +132,7 @@ pub fn claimRogueResCollectionBatch(ctx: simple_activity2.Ctx, activity_id_hint:
         return result;
     }
     var info = simple_activity2.loadInfo(ctx.fs, ctx.alloc.arena, ctx.player_id);
+    var pending_drops: std.ArrayList(i32) = .empty;
     for (id_keys) |id_key| {
         var drop_id: i32 = 0;
         var found = false;
@@ -144,12 +145,17 @@ pub fn claimRogueResCollectionBatch(ctx: simple_activity2.Ctx, activity_id_hint:
         if (!found) continue;
         if (simple_activity2.getValue(info, activity_id, grp_rr_collection, id_key) > 0) continue;
         info = try activity_progress.set(ctx.alloc.arena, info, activity_id, grp_rr_collection, id_key, 1);
-        if (drop_id > 0) activity_reward.grantDropOrLog(ctx.reward(), drop_id, "rogue_res_collection_batch");
+        if (drop_id > 0) try pending_drops.append(ctx.alloc.arena, drop_id);
     }
-    if (!simple_activity2.saveInfo(ctx.fs, ctx.alloc.arena, ctx.player_id, info)) {
+    const save = activity_progress.prepareSave(ctx.alloc.arena, ctx.player_id, info) catch {
         result.code = .InternalError;
         return result;
-    }
+    };
+    _ = activity_reward.grantDropsWithSaves(ctx.reward(), pending_drops.items, &.{save}) catch |err| {
+        log.err("failed to commit rogue_res_collection_batch: {t}", .{err});
+        result.code = .InternalError;
+        return result;
+    };
     return result;
 }
 
@@ -242,11 +248,15 @@ pub fn claimRogueResEnd(
         return result;
     }
     info = try activity_progress.set(ctx.alloc.arena, info, activity_id, grp_rr_end_claimed, award_id, 1);
-    if (!simple_activity2.saveInfo(ctx.fs, ctx.alloc.arena, ctx.player_id, info)) {
+    const save = activity_progress.prepareSave(ctx.alloc.arena, ctx.player_id, info) catch {
         result.code = .InternalError;
         return result;
-    }
-    if (drop_id > 0) activity_reward.grantDropOrLog(ctx.reward(), drop_id, "rogue_res_end");
+    };
+    _ = activity_reward.grantDropWithSaves(ctx.reward(), if (drop_id > 0) drop_id else 0, &.{save}) catch |err| {
+        log.err("failed to commit rogue_res_end: {t}", .{err});
+        result.code = .InternalError;
+        return result;
+    };
     try result.claimed_ids.append(ctx.alloc.arena, award_id);
     return result;
 }
@@ -277,11 +287,15 @@ pub fn claimRogueResCollection(ctx: simple_activity2.Ctx, activity_id_hint: i32,
         return result;
     }
     info = try activity_progress.set(ctx.alloc.arena, info, activity_id, grp_rr_collection, id_key, 1);
-    if (!simple_activity2.saveInfo(ctx.fs, ctx.alloc.arena, ctx.player_id, info)) {
+    const save = activity_progress.prepareSave(ctx.alloc.arena, ctx.player_id, info) catch {
         result.code = .InternalError;
         return result;
-    }
-    if (drop_id > 0) activity_reward.grantDropOrLog(ctx.reward(), drop_id, "rogue_res_collection");
+    };
+    _ = activity_reward.grantDropWithSaves(ctx.reward(), if (drop_id > 0) drop_id else 0, &.{save}) catch |err| {
+        log.err("failed to commit rogue_res_collection: {t}", .{err});
+        result.code = .InternalError;
+        return result;
+    };
     try result.claimed_ids.append(ctx.alloc.arena, id_key);
     return result;
 }
@@ -443,11 +457,15 @@ pub fn claimRacingBetsReward(ctx: simple_activity2.Ctx, activity_id_hint: i32, r
         return result;
     }
     info = try activity_progress.set(ctx.alloc.arena, info, activity_id, grp_bets_reward_claimed, reward_id, 1);
-    if (!simple_activity2.saveInfo(ctx.fs, ctx.alloc.arena, ctx.player_id, info)) {
+    const save = activity_progress.prepareSave(ctx.alloc.arena, ctx.player_id, info) catch {
         result.code = .InternalError;
         return result;
-    }
-    if (drop_id > 0) activity_reward.grantDropOrLog(ctx.reward(), drop_id, "racing_bets_reward");
+    };
+    _ = activity_reward.grantDropWithSaves(ctx.reward(), if (drop_id > 0) drop_id else 0, &.{save}) catch |err| {
+        log.err("failed to commit racing_bets_reward: {t}", .{err});
+        result.code = .InternalError;
+        return result;
+    };
     return result;
 }
 

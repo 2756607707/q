@@ -1,4 +1,4 @@
-﻿const std = @import("std");
+const std = @import("std");
 const pb = @import("proto").pb;
 const common = @import("common");
 const mem = @import("../../mem.zig");
@@ -17,6 +17,7 @@ const liveness_helper = @import("../../logic/helpers/liveness.zig");
 const achievement = @import("../../logic/helpers/achievement.zig");
 const achievement_families = @import("../../logic/helpers/achievement_families.zig");
 const daily_progress = @import("../../logic/helpers/daily_progress.zig");
+const log_capture = @import("../../log_capture.zig");
 
 const FileSystem = common.FileSystem;
 const log = std.log.scoped(.liveness_handler);
@@ -134,8 +135,8 @@ pub fn onLivenessTakeRequest(
     }
 }
 
-pub fn onDailyActivityTaskRewardRequest(
-    txn: *Transaction(pb.DailyActivityTaskRewardRequest),
+pub fn onLivenessTaskClaimRequest(
+    txn: *Transaction(pb.LivenessTaskClaimRequest),
     alloc: mem.Alloc,
     io: std.Io,
     fs: *FileSystem,
@@ -165,58 +166,26 @@ pub fn onDailyActivityTaskRewardRequest(
         map_comp,
     );
     const now = nowSeconds(io);
-    _ = try liveness_helper.ensureDaily(&ctx, now);
-
-    const prepared = try liveness_helper.prepareTaskClaim(&ctx, txn.message.TaskIds.items);
-    if (prepared.code != .Success) {
-        txn.respond(.{ .ErrorCode = prepared.code, .TaskIds = .empty });
+    _ = liveness_helper.ensureDaily(&ctx, now) catch |err| {
+        log_capture.err(.liveness_handler, "failed to prepare daily liveness for player {d}: {t}", .{ liveness_comp.player_id, err });
+        txn.respond(.{ .ErrorCode = .InternalError });
         return;
+    };
+    const resp = liveness_helper.claimTasks(&ctx, txn.message.TaskIds.items) catch |err| {
+        log_capture.err(.liveness_handler, "failed to commit liveness task claim for player {d}: {t}", .{ liveness_comp.player_id, err });
+        txn.respond(.{ .ErrorCode = .InternalError });
+        return;
+    };
+    if (resp.ErrorCode) |code| {
+        if (code != .Success) {
+            txn.respond(.{ .ErrorCode = code });
+            return;
+        }
     }
-
-    // Persist taken flags and liveness count before granting extras.
-    try liveness_helper.applyTaskClaim(&ctx, prepared.task_ids.items, prepared.points);
-
-    if (prepared.task_ids.items.len > 0) {
-        daily_progress.bump(.{
-            .gpa = alloc.gpa,
-            .arena = alloc.arena,
-            .fs = fs,
-            .player_id = liveness_comp.player_id,
-        }, .daily_task_claim, @intCast(prepared.task_ids.items.len));
-        achievement.advanceSilent(
-            alloc.gpa,
-            fs,
-            assets,
-            liveness_comp.player_id,
-            &achievement_families.daily_quest_achievements,
-            @intCast(prepared.task_ids.items.len),
-        );
-    }
-
-    for (prepared.grants.items) |grant| {
-        Reward.grantItem(
-            fs,
-            txn.conn,
-            io,
-            alloc,
-            assets,
-            inventory_comp,
-            basic_comp,
-            grant.item_id,
-            grant.count,
-        ) catch |err| {
-            log.err("failed to grant liveness task item {d} for player {d}: {t}", .{
-                grant.item_id,
-                liveness_comp.player_id,
-                err,
-            });
-        };
-    }
-
-    liveness_helper.pushCount(&ctx);
-    liveness_helper.pushUpdate(&ctx, now);
-
-    var claimed: std.ArrayList(i32) = .empty;
-    try claimed.appendSlice(alloc.arena, prepared.task_ids.items);
-    txn.respond(.{ .ErrorCode = .Success, .TaskIds = claimed });
+    txn.respond(.{
+        .ErrorCode = .Success,
+        .TaskIds = resp.TaskIds,
+        .LivenessInfo = liveness_helper.buildInfoPb(&ctx, now) catch null,
+        .LivenessCount = liveness_comp.info.liveness_count,
+    });
 }

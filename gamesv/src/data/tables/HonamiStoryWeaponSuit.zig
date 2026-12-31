@@ -1,0 +1,7 @@
+Id: i32,
+WeaponPluginType: i32 = 0,
+NeedNum: i32 = 0,
+BuffTempId: []const i32 = &.{},
+EnhanceLevel: i32 = 0,
+Name: []const u8 = "",
+Desc: []const u8 = "",

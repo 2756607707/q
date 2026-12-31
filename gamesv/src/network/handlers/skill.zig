@@ -24,10 +24,12 @@ pub fn SkillRequest(
     fs: *FileSystem,
     alloc: mem.Alloc,
     quest: *PlayerQuestComponent,
+    dungeon: *@import("../../logic/component/player/PlayerDungeonComponent.zig"),
 ) !void {
     if (commonEntityId(txn.common)) |entity| {
         if (skillId(txn.payload.UseSkillInfo)) |id| {
             _ = try quest_runner.onQuestSkill(quest, scene, assets, basic_comp, fs, alloc, entity, id);
+            quest_runner.onDungeonSkill(quest, scene, dungeon, assets, entity, id);
         }
     }
     txn.respond(.{ .ErrorCode = .Success });
@@ -42,6 +44,7 @@ pub fn UseSkillRequest(
     assets: *const Assets,
     basic_comp: *const PlayerBasicComponent,
     quest: *PlayerQuestComponent,
+    dungeon: *@import("../../logic/component/player/PlayerDungeonComponent.zig"),
 ) !void {
     const request: pb.UseSkillRequest = txn.payload;
     var skill_id: ?i32 = null;
@@ -49,6 +52,7 @@ pub fn UseSkillRequest(
         if (skillId(request.UseSkillInfo)) |id| {
             skill_id = id;
             _ = try quest_runner.onQuestSkill(quest, scene, assets, basic_comp, fs, alloc, entity_id, id);
+            quest_runner.onDungeonSkill(quest, scene, dungeon, assets, entity_id, id);
             try scene.noteFsmSkillStart(alloc.gpa, entity_id, id, queryNow(io));
         }
     }

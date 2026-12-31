@@ -1,3 +1,4 @@
+const std = @import("std");
 Id: i32,
 ActivityType: i32,
 Name: []const u8 = "",
@@ -5,7 +6,7 @@ Tag: []const []const u8 = &.{},
 BgPic: []const u8 = "",
 ItemColor: []const u8 = "",
 HelpId: i32 = 0,
-Score: []const u8 = "",
+Score: std.json.Value = .null,
 Time: []const u8 = "",
 Sort: i32 = 0,
 UnlockCondition: i64 = 0,

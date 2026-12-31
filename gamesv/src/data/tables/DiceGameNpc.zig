@@ -1,0 +1,7 @@
+Id: i32,
+ActivityId: i32 = 0,
+RankLevel: i32 = 0,
+SortIndex: i32 = 0,
+IsBoss: bool = false,
+MapId: i32 = 0,
+Visible: i32 = 0,

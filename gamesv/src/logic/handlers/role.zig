@@ -5,6 +5,9 @@ const Assets = @import("../../data/Assets.zig");
 const EventQueue = @import("../EventQueue.zig");
 const Connection = @import("../../network/Connection.zig");
 const PlayerRoleComponent = @import("../component/player/PlayerRoleComponent.zig");
+const PlayerQuestComponent = @import("../component/player/PlayerQuestComponent.zig");
+const PlayerSideQuestComponent = @import("../component/player/PlayerSideQuestComponent.zig");
+const RoleFavor = @import("../helpers/role_favor.zig");
 const PlayerBasicComponent = @import("../component/player/PlayerBasicComponent.zig");
 const PlayerWeaponComponent = @import("../component/player/PlayerWeaponComponent.zig");
 const PlayerEchoComponent = @import("../component/player/PlayerEchoComponent.zig");
@@ -122,6 +125,8 @@ pub fn pushData(
     echo_comp: *PlayerEchoComponent,
     cosmetic_comp: *PlayerCosmeticComponent,
     inventory_comp: *PlayerInventoryComponent,
+    quest_comp: *const PlayerQuestComponent,
+    side_quest_comp: *const PlayerSideQuestComponent,
     io: std.Io,
 ) !void {
     try conn.push(alloc.gpa, io, pb.NormalItemUpdateNotify{
@@ -194,7 +199,7 @@ pub fn pushData(
     }
 
     try conn.push(alloc.gpa, io, notify);
-    try pushFavorList(conn, alloc, assets, role_comp, io);
+    try pushFavorList(conn, alloc, assets, role_comp, quest_comp, side_quest_comp, io);
     try pushMotionList(conn, alloc, assets, role_comp, io);
 }
 
@@ -203,53 +208,11 @@ fn pushFavorList(
     alloc: mem.Alloc,
     assets: *const Assets,
     role_comp: *PlayerRoleComponent,
+    quest_comp: *const PlayerQuestComponent,
+    side_quest_comp: *const PlayerSideQuestComponent,
     io: std.Io,
 ) !void {
-    var favor_list: std.ArrayList(pb.RoleFavor) = .empty;
-
-    var iterator = role_comp.role_map.iterator();
-    while (iterator.next()) |role_entry| {
-        const role_id = role_entry.key_ptr.*;
-
-        var role_favor: pb.RoleFavor = .{
-            .RoleId = role_id,
-            .Level = 5,
-            .Exp = 16800,
-        };
-
-        for (assets.tables.favor_word.items) |word| {
-            if (word.RoleId == role_id) {
-                try role_favor.WordIds.append(alloc.arena, .{
-                    .Id = word.Id,
-                    .Status = .ItemUnLocked,
-                });
-            }
-        }
-
-        for (assets.tables.favor_story.items) |story| {
-            if (story.RoleId == role_id) {
-                try role_favor.StoryIds.append(alloc.arena, .{
-                    .Id = story.Id,
-                    .Status = .ItemUnLocked,
-                });
-            }
-        }
-
-        for (assets.tables.favor_goods.items) |goods| {
-            if (goods.RoleId == role_id) {
-                try role_favor.GoodsIds.append(alloc.arena, .{
-                    .Id = goods.Id,
-                    .Status = .ItemUnLocked,
-                });
-            }
-        }
-
-        try favor_list.append(alloc.arena, role_favor);
-    }
-
-    try conn.push(alloc.gpa, io, pb.RoleFavorListNotify{
-        .FavorList = favor_list,
-    });
+    try RoleFavor.pushList(conn, alloc, assets, role_comp, quest_comp, side_quest_comp, io);
 }
 
 fn pushMotionList(

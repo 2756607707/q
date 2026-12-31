@@ -31,19 +31,7 @@ pub fn handleAuthGroupRequest(
     pending_reconnect: *?PendingReconnect,
 ) !void {
     if (std.meta.activeTag(message.header) != .request) return error.InvalidMessageType;
-    std.log.scoped(.auth).info("auth req msg={d} rpc={d} len={d}", .{
-        message.header.request.msg_id,
-        message.header.request.rpc_id,
-        message.payload.len,
-    });
-    const auth_message_type = std.enums.fromInt(AuthMessageType, message.header.request.msg_id) orelse {
-        std.log.scoped(.auth).warn("unknown auth request msg={d} rpc={d} len={d}", .{
-            message.header.request.msg_id,
-            message.header.request.rpc_id,
-            message.payload.len,
-        });
-        return error.UnexpectedMessageId;
-    };
+    const auth_message_type = std.enums.fromInt(AuthMessageType, message.header.request.msg_id) orelse return error.UnexpectedMessageId;
 
     switch (auth_message_type) {
         inline else => |msg| {
@@ -143,13 +131,30 @@ pub fn handleProtoKeyRequest(ac: AuthContext(pb.ProtoKeyRequest), arena: Allocat
 pub fn handleLoginRequest(ac: AuthContext(pb.LoginRequest), arena: Allocator, fs: *FileSystem, gpa: Allocator, io: Io) !void {
     const log = std.log.scoped(.login);
     log.debug("request: {}", .{ac.request});
+    const now = Io.Clock.real.now(fs.io).toMilliseconds();
+
+    if (!Account.validateName(ac.request.Account)) {
+        try ac.respond(gpa, io, pb.LoginResponse{
+            .ErrorCode = .AccountInputErr,
+            .Timestamp = now,
+        });
+        return;
+    }
+    if (!try Account.validateLoginToken(arena, fs, ac.request.Account, ac.request.Token)) {
+        log.warn("login rejected: invalid or missing account token", .{});
+        try ac.respond(gpa, io, pb.LoginResponse{
+            .ErrorCode = .InvalidToken,
+            .Timestamp = now,
+        });
+        return;
+    }
 
     const account = try Account.loadOrCreate(arena, fs, ac.request.Account);
     ac.player_id.* = account.player_id;
 
     try ac.respond(gpa, io, pb.LoginResponse{
         .ReconnectToken = try issueReconnectToken(arena, fs, account.player_id),
-        .Timestamp = Io.Clock.real.now(fs.io).toMilliseconds(),
+        .Timestamp = now,
     });
 }
 
@@ -159,7 +164,7 @@ pub fn handleReconnectRequest(ac: AuthContext(pb.ReconnectRequest), arena: Alloc
 
     if (ac.request.PlayerId <= 0) {
         try ac.respond(gpa, io, pb.ReconnectResponse{
-            .ErrorCode = .ErrReconnectGwgetGatePlayerFailed,
+            .ErrorCode = .ErrReconnectGWGetGatePlayerFailed,
             .Timestamp = Io.Clock.real.now(fs.io).toMilliseconds(),
             .IsPermittedSilentLogin = true,
         });
@@ -169,7 +174,7 @@ pub fn handleReconnectRequest(ac: AuthContext(pb.ReconnectRequest), arena: Alloc
     const basic_info_path = try std.fmt.allocPrint(arena, "player/{}/basic_info", .{ac.request.PlayerId});
     if (try fs.readFile(arena, basic_info_path) == null) {
         try ac.respond(gpa, io, pb.ReconnectResponse{
-            .ErrorCode = .ErrReconnectGwgetGatePlayerFailed,
+            .ErrorCode = .ErrReconnectGWGetGatePlayerFailed,
             .Timestamp = Io.Clock.real.now(fs.io).toMilliseconds(),
             .IsPermittedSilentLogin = true,
         });
@@ -178,7 +183,7 @@ pub fn handleReconnectRequest(ac: AuthContext(pb.ReconnectRequest), arena: Alloc
 
     if (!try validateReconnectToken(arena, fs, ac.request.PlayerId, ac.request.ReconnectToken)) {
         try ac.respond(gpa, io, pb.ReconnectResponse{
-            .ErrorCode = .ErrReconnectGwgetGatePlayerFailed,
+            .ErrorCode = .ErrReconnectGWGetGatePlayerFailed,
             .Timestamp = Io.Clock.real.now(fs.io).toMilliseconds(),
             .IsPermittedSilentLogin = true,
         });
@@ -191,11 +196,6 @@ pub fn handleReconnectRequest(ac: AuthContext(pb.ReconnectRequest), arena: Alloc
         .rpc_id = ac.rpc_id,
         .last_server_seq_no = ac.request.LastSvrSeqNo,
     };
-}
-
-pub fn handleHeartbeatRequest(ac: AuthContext(pb.HeartbeatRequest), _: Allocator, _: *FileSystem, gpa: Allocator, io: Io) !void {
-    if (ac.player_id.* == null) return error.UnexpectedMessageId;
-    try ac.respond(gpa, io, pb.HeartbeatResponse{});
 }
 
 pub fn handleEnterGameRequest(ac: AuthContext(pb.EnterGameRequest), _: Allocator, fs: *FileSystem, gpa: Allocator, io: Io) !void {

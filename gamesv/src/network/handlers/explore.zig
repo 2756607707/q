@@ -44,8 +44,6 @@ pub fn onEnterAreaRequest(
             try map_comp.save(fs, alloc.arena);
         }
     }
-    // AreaController treats any Q4n other than KRs / PlayerNotInTheScene as a
-    // failure and opens an error tip, so ErrorCode must be explicit.
     txn.respond(.{ .ErrorCode = .Success, .Id = txn.message.Id });
 }
 
@@ -93,8 +91,6 @@ pub fn onVisionExploreSkillSetRequest(
     }
 
     try scene.save(fs, alloc.gpa);
-    // RouletteController branches on G9n === KRs to accept the new explore
-    // skill; a dropped Optional leaves it undefined and fails every set.
     txn.respond(.{ .ErrorCode = .Success, .SkillId = txn.message.SkillId });
 }
 
@@ -117,22 +113,32 @@ pub fn onExploreSkillRouletteSetRequest(
     if (selected_roulette) |roulette| {
         switch (roulette_type) {
             .Explore => {
+                const next = try ownedRouletteSkillIds(alloc.gpa, roulette.SkillIds.items);
                 if (scene.explore_tools_info.roulette.len != 0) alloc.gpa.free(scene.explore_tools_info.roulette);
-                scene.explore_tools_info.roulette = try ownedRouletteSkillIds(alloc.gpa, roulette.SkillIds.items);
+                scene.explore_tools_info.roulette = next;
                 scene.explore_tools_info.explore_extra_item_id = roulette.ExtraItemId;
                 scene.explore_tools_info.active_explore_skill = roulette.ExploreSkill;
             },
             .Function => {
+                const next = try ownedRouletteSkillIds(alloc.gpa, roulette.SkillIds.items);
                 if (scene.explore_tools_info.function_roulette.len != 0) alloc.gpa.free(scene.explore_tools_info.function_roulette);
-                scene.explore_tools_info.function_roulette = try ownedRouletteSkillIds(alloc.gpa, roulette.SkillIds.items);
+                scene.explore_tools_info.function_roulette = next;
                 scene.explore_tools_info.function_extra_item_id = roulette.ExtraItemId;
                 scene.explore_tools_info.active_function_skill = roulette.ExploreSkill;
             },
             .Motorcycle => {
+                const next = try ownedRouletteSkillIds(alloc.gpa, roulette.SkillIds.items);
                 if (scene.explore_tools_info.motorcycle_roulette.len != 0) alloc.gpa.free(scene.explore_tools_info.motorcycle_roulette);
-                scene.explore_tools_info.motorcycle_roulette = try ownedRouletteSkillIds(alloc.gpa, roulette.SkillIds.items);
+                scene.explore_tools_info.motorcycle_roulette = next;
                 scene.explore_tools_info.motorcycle_extra_item_id = roulette.ExtraItemId;
                 scene.explore_tools_info.active_motorcycle_skill = roulette.ExploreSkill;
+            },
+            .Mecha => {
+                const next = try ownedRouletteSkillIds(alloc.gpa, roulette.SkillIds.items);
+                if (scene.explore_tools_info.mecha_roulette.len != 0) alloc.gpa.free(scene.explore_tools_info.mecha_roulette);
+                scene.explore_tools_info.mecha_roulette = next;
+                scene.explore_tools_info.mecha_extra_item_id = roulette.ExtraItemId;
+                scene.explore_tools_info.active_mecha_skill = roulette.ExploreSkill;
             },
             .TrapDefense => {},
         }
@@ -157,6 +163,11 @@ pub fn onExploreSkillRouletteSetRequest(
         .SkillIds = try rouletteSkillIds(alloc.arena, scene.explore_tools_info.motorcycle_roulette),
         .ExtraItemId = scene.explore_tools_info.motorcycle_extra_item_id,
         .ExploreSkill = scene.explore_tools_info.active_motorcycle_skill,
+    });
+    try roulette_info.append(alloc.arena, .{
+        .SkillIds = try rouletteSkillIds(alloc.arena, scene.explore_tools_info.mecha_roulette),
+        .ExtraItemId = scene.explore_tools_info.mecha_extra_item_id,
+        .ExploreSkill = scene.explore_tools_info.active_mecha_skill,
     });
 
     try txn.conn.push(alloc.gpa, io, pb.ExploreSkillRouletteUpdateNotify{

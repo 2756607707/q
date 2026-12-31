@@ -1,7 +1,6 @@
 const std = @import("std");
 const pb = @import("proto").pb;
 const Transaction = @import("../handlers.zig").Transaction;
-const Connection = @import("../Connection.zig");
 const Scene = @import("../../logic/Scene.zig");
 const PlayerID = @import("../../logic/PlayerID.zig");
 const mem = @import("../../mem.zig");
@@ -10,15 +9,10 @@ const PositionComponent = @import("../../logic/component/entity/PositionComponen
 const FileSystem = @import("common").FileSystem;
 const Assets = @import("../../data/Assets.zig");
 const BuffTimerScheduler = @import("../../logic/schedulers/BuffTimerScheduler.zig");
-const DailyResetScheduler = @import("../../logic/schedulers/DailyResetScheduler.zig");
 const entity_proto = @import("../../logic/helpers/entity_proto.zig");
-const tower_flow = @import("../../logic/helpers/tower_flow.zig");
+const DailyResetScheduler = @import("../../logic/schedulers/DailyResetScheduler.zig");
 const daily_progress = @import("../../logic/helpers/daily_progress.zig");
 const PlayerBasicComponent = @import("../../logic/component/player/PlayerBasicComponent.zig");
-
-// PlayerMotionRequest.Motion: 8 = 极限闪避, 9 = 逆势回击.
-const motion_limit_dodge: i32 = 8;
-const motion_counter_attack: i32 = 9;
 
 pub fn onSceneTraceRequest(txn: *Transaction(pb.SceneTraceRequest)) !void {
     const log = std.log.scoped(.scene_trace);
@@ -36,7 +30,7 @@ pub fn onUpdateSceneDateRequest(
     const real_now = (std.Io.Clock.real).now(io);
     const now = real_now.toSeconds();
     const base_day = DailyResetScheduler.dayIndex(now);
-    const add_days: i64 = @intCast(txn.message.AddDays);
+    const add_days: i64 = std.math.clamp(@as(i64, txn.message.AddDays), -7, 7);
     const day_i64 = base_day + add_days;
     const curr_date: u32 = if (day_i64 <= 0)
         0
@@ -52,9 +46,6 @@ pub fn onUpdateSceneDateRequest(
             .owner_clock_time_span = real_now.toMilliseconds(),
         };
     }
-    std.log.scoped(.scene_date).debug("scene date update add_days={d} hour={d} minute={d} reason={?} date={d}", .{
-        txn.message.AddDays, txn.message.Hour, txn.message.Minute, txn.message.Reason, curr_date,
-    });
     txn.respond(.{ .ErrorCode = .Success, .CurrDate = curr_date });
 }
 
@@ -70,7 +61,10 @@ pub fn onEntityActiveRequest(
     const log = std.log.scoped(.entity_active);
     log.debug("request id: {d}", .{txn.message.EntityId});
 
-    const entity = entities.byNetId(txn.message.EntityId) orelse return error.EntityNotFound;
+    const entity = entities.byNetId(txn.message.EntityId) orelse {
+        txn.respond(.{ .ErrorCode = .ErrSceneEntityNotExist });
+        return;
+    };
     const scene_entity: Scene.Entity = entity[0];
 
     const now_ms = (std.Io.Clock.awake).now(io).toMilliseconds();
@@ -84,8 +78,6 @@ pub fn onEntityActiveRequest(
     );
 
     txn.respond(.{
-        // CreatureController opens an error tip and skips SetEntityEnable when
-        // Q4n !== KRs, which would leave the entity dormant on every activation.
         .ErrorCode = .Success,
         .IsVisible = entity_pb.IsVisible,
         .Rot = entity_pb.Rot,
@@ -101,8 +93,7 @@ pub fn onPlayerMotionRequest(
     basic_comp: *const PlayerBasicComponent,
 ) !void {
     if (txn.message.Motion) |motion| {
-        const motion_id = @intFromEnum(motion);
-        if (motion_id == motion_limit_dodge or motion_id == motion_counter_attack) {
+        if (motion == .LimitDodge or motion == .CounterAttack) {
             daily_progress.bump(.{
                 .gpa = alloc.gpa,
                 .arena = alloc.arena,
@@ -111,22 +102,16 @@ pub fn onPlayerMotionRequest(
             }, .dodge_counter, 1);
         }
     }
-    // PlayerMotionResponse declares ErrorId@8; the callback ignores it, but a
-    // client-side `undefined` error id on a motion reply is still a false
-    // failure signal, so answer with Success.
     txn.respond(.{ .ErrorId = .Success });
 }
 
-/// The client asks for the position of one entity by its config id
-/// (`MapUtil.GetEntityPosition` → `RequestEntityPosition(instanceId, pbDataId)`),
-/// e.g. to aim a quest tracker arrow. The request carries the config id in
-/// `ConfigId` and the dungeon in `DungeonInstanceId`. Answering with the player's
-/// own position (what this used to do) points every tracker back at the player.
-pub fn onEntityPositionRequest(
-    txn: *Transaction(pb.EntityPositionRequest),
+pub fn onTraceEntityPosRequest(
+    txn: *Transaction(pb.TraceEntityPosRequest),
     scene: *Scene,
     position_entities: Scene.Query(&.{ Scene.Entity, *Scene.Entity.ConfigComponent, *Scene.Entity.PositionComponent }),
 ) !void {
+    // 4.0 renamed EntityPositionRequest to TraceEntityPosRequest; ConfigId keeps
+    // wire number 5 and DungeonInstanceId (#6) became DungeonId.
     const wanted = txn.message.ConfigId;
     if (wanted != 0) {
         var it = position_entities.iterator;
@@ -165,21 +150,50 @@ pub fn onSceneLoadingFinishRequest(
     alloc: mem.Alloc,
     io: std.Io,
 ) !void {
-    // CreatureController.SceneLoadingFinishRequest opens an error tip whenever
-    // Q4n !== KRs, and a null Optional ErrorCode is dropped from the wire
-    // (undefined !== 0), so every scene entry would raise one. Set it.
     txn.respond(.{ .ErrorCode = .Success });
-    const js = try std.Io.Dir.readFileAlloc(std.Io.Dir.cwd(), fs.io, "assets/scripts/misc_patches/flow_ender.js", alloc.gpa, std.Io.Limit.unlimited);
-    defer alloc.gpa.free(js);
-    try conn.push(alloc.gpa, io, pb.JSPatchNotify{ .Content = js });
+    if (std.Io.Dir.readFileAlloc(std.Io.Dir.cwd(), fs.io, "assets/scripts/misc_patches/flow_ender.js", alloc.gpa, std.Io.Limit.unlimited)) |js| {
+        defer alloc.gpa.free(js);
+        conn.push(alloc.gpa, io, pb.JSPatchNotify{ .Content = js }) catch |err| {
+            std.log.scoped(.scene).warn("failed to push flow_ender.js patch: {t}", .{err});
+        };
+    } else |err| {
+        std.log.scoped(.scene).warn("flow_ender.js unavailable ({t}); continuing quest resume", .{err});
+    }
+    // Scene entry sets PlayerQuestComponent.scene_loading and only the
+    // quest_resume event runs onSceneLoaded to clear it and re-send any flow
+    // held during loading; this request is its sole trigger.
     try events.enqueue(.quest_resume, .{});
+}
+
+// The occupant id the vehicle seat ledger stores for a connected player: the
+// controlled role's net id (what CheckVehicleCondition reads), falling back to
+// the player id only when the role is not spawned yet.
+fn roleOccupantId(
+    scene: *Scene,
+    player_id: i32,
+    controlled_roles: Scene.Query(&.{ Scene.Entity, *Scene.Entity.ConfigComponent, *Scene.Entity.PositionComponent, *Scene.Entity.DirectControlMarker }),
+) i64 {
+    const formation_idx = std.math.cast(usize, scene.formation_info.cur_formation) orelse return player_id;
+    if (formation_idx >= scene.formation_info.formations.len) return player_id;
+    const cur_role = scene.formation_info.formations[formation_idx].cur_role;
+    var it = controlled_roles.iterator;
+    while (it.next()) |comps| {
+        const config = comps[1];
+        if (config.entity_type != .player or config.config_type != .character) continue;
+        if (cur_role != 0 and config.config_id != cur_role) continue;
+        const net = comps[0].net_id;
+        if (net > 0 and scene.net_id_map.get(net) != null) return net;
+    }
+    return player_id;
 }
 
 fn currentRolePosition(
     scene: *Scene,
     controlled_roles: Scene.Query(&.{ Scene.Entity, *Scene.Entity.ConfigComponent, *Scene.Entity.PositionComponent, *Scene.Entity.DirectControlMarker }),
 ) ?*Scene.Entity.PositionComponent {
-    const cur_role = scene.formation_info.formations[@intCast(scene.formation_info.cur_formation)].cur_role;
+    const formation_idx = std.math.cast(usize, scene.formation_info.cur_formation) orelse return null;
+    if (formation_idx >= scene.formation_info.formations.len) return null;
+    const cur_role = scene.formation_info.formations[formation_idx].cur_role;
     var it = controlled_roles.iterator;
     while (it.next()) |comps| {
         const config = comps[1];
@@ -190,21 +204,28 @@ fn currentRolePosition(
     return null;
 }
 
-pub fn onVehicleManipulateRequest(
-    txn: *Transaction(pb.VehicleManipulateRequest),
+pub fn onVehicleRequest(
+    txn: *Transaction(pb.VehicleRequest),
     scene: *Scene,
     alloc: mem.Alloc,
     fs: *FileSystem,
+    sender: PlayerID,
     vehicles: Scene.Query(&.{ Scene.Entity, *Scene.Entity.PositionComponent, *Scene.Entity.VehicleComponent }),
     controlled_roles: Scene.Query(&.{ Scene.Entity, *Scene.Entity.ConfigComponent, *Scene.Entity.PositionComponent, *Scene.Entity.DirectControlMarker }),
 ) !void {
+    // 4.0 renamed VehicleManipulateRequest to VehicleRequest; Seat (#3) became
+    // SeatId and IsEntering (#12) became IsGetOn, wire numbers unchanged.
     const vehicle, const vehicle_position, const vehicle_comp = vehicles.byNetId(txn.message.EntityId) orelse {
         txn.respond(.{ .ErrorCode = .ErrVehicleEntityNotExist });
         return;
     };
 
-    vehicle_comp.occupied = txn.message.IsEntering;
-    if (txn.message.IsEntering) {
+    // This request names only the vehicle; the caller is whoever is connected,
+    // which is enough for PlayerInVehicle. Leaving clears the caller's claim,
+    // not the whole vehicle (other passengers keep their seats).
+    const occupant = roleOccupantId(scene, sender.id, controlled_roles);
+    vehicle_comp.setSeat(alloc.gpa, txn.message.SeatId, occupant, txn.message.IsGetOn) catch {};
+    if (txn.message.IsGetOn) {
         if (currentRolePosition(scene, controlled_roles)) |role_position| {
             vehicle_position.location = role_position.location;
             vehicle_position.rotation = role_position.rotation;
@@ -224,14 +245,24 @@ pub fn onEntityEnterVehicleRequest(
     alloc: mem.Alloc,
     fs: *FileSystem,
     scene: *Scene,
+    sender: PlayerID,
     vehicles: Scene.Query(&.{ Scene.Entity, *Scene.Entity.VehicleComponent }),
+    controlled_roles: Scene.Query(&.{ Scene.Entity, *Scene.Entity.ConfigComponent, *Scene.Entity.PositionComponent, *Scene.Entity.DirectControlMarker }),
 ) !void {
     const vehicle, const vehicle_comp = vehicles.byNetId(txn.message.VehicleCreatureId) orelse {
         txn.respond(.{ .ErrorCode = .ErrVehicleEntityNotExist });
         return;
     };
 
-    vehicle_comp.occupied = txn.message.IsEntering;
+    // EntityId is the occupant the request names (a player or an NPC actor);
+    // that is exactly what UsingVehicle's TargetVehicle check needs. Falling
+    // back to the controlled role keeps leaving working when it is zero; the
+    // seat ledger is read against role net ids, never the player id.
+    const occupant: i64 = if (txn.message.EntityId != 0)
+        txn.message.EntityId
+    else
+        roleOccupantId(scene, sender.id, controlled_roles);
+    vehicle_comp.setSeat(alloc.gpa, txn.message.Seat, occupant, txn.message.IsEntering) catch {};
     try scene.saveComponents(fs, alloc.gpa, vehicle, &.{Scene.Entity.VehicleComponent});
     txn.respond(.{ .ErrorCode = .Success });
 }
@@ -242,6 +273,8 @@ pub fn onMovePackagePush(
     controlled_entities: Scene.Query(&.{ Scene.Entity, *Scene.Entity.DirectControlMarker }),
     scene: *Scene,
     sender: PlayerID,
+    qc: *@import("../../logic/component/player/PlayerQuestComponent.zig"),
+    dc: *@import("../../logic/component/player/PlayerDungeonComponent.zig"),
     events: *EventQueue,
 ) !void {
     const log = std.log.scoped(.client_movement);
@@ -268,6 +301,9 @@ pub fn onMovePackagePush(
             if (controlled_by_player) {
                 for (scene.instance.players) |*player| {
                     if (player.id == sender.id) {
+                        if (scene.instance_id == 1526 or scene.instance_id == 1541) {
+                            @import("../../logic/quest_runner.zig").onDungeonWalk(scene, qc, dc, data.EntityId, last_move_replay, player.location);
+                        }
                         player.location = .{ location.X, location.Y, location.Z };
                     }
                 }
@@ -275,10 +311,6 @@ pub fn onMovePackagePush(
             position_comp.location = .{ location.X, location.Y, location.Z };
 
             if (last_move_replay.Rotation) |rotation| {
-                log.info("move rot entity={d} roll={d:.1} pitch={d:.1} yaw={d:.1} loc=({d:.0},{d:.0},{d:.0})", .{
-                    data.EntityId, rotation.Roll, rotation.Pitch, rotation.Yaw,
-                    location.X, location.Y, location.Z,
-                });
                 if (controlled_by_player) {
                     for (scene.instance.players) |*player| {
                         if (player.id == sender.id) {
@@ -294,13 +326,67 @@ pub fn onMovePackagePush(
     }
 }
 
+pub fn onEntitySimplyMoveInfoPackagePush(
+    txn: *Transaction(pb.EntitySimplyMoveInfoPackagePush),
+    movable_entities: Scene.Query(&.{ Scene.Entity, *Scene.Entity.PositionComponent }),
+    controlled_entities: Scene.Query(&.{ Scene.Entity, *Scene.Entity.DirectControlMarker }),
+    scene: *Scene,
+    sender: PlayerID,
+    events: *EventQueue,
+) !void {
+    const log = std.log.scoped(.client_movement);
+
+    for (txn.message.MoveInfos.items) |data| {
+        const entity, const position_comp = movable_entities.byNetId(data.EntityId) orelse {
+            log.warn(
+                "entity with id {d} is not movable (simply move push, sender: {d})",
+                .{ data.EntityId, sender.id },
+            );
+            continue;
+        };
+        const controlled_by_player = controlled_entities.byNetId(data.EntityId) != null;
+
+        if (data.Location) |location| {
+            if (controlled_by_player) {
+                for (scene.instance.players) |*player| {
+                    if (player.id == sender.id) {
+                        player.location = .{ location.X, location.Y, location.Z };
+                    }
+                }
+            }
+            position_comp.location = .{ location.X, location.Y, location.Z };
+
+            if (data.Rotation) |rotation| {
+                if (controlled_by_player) {
+                    for (scene.instance.players) |*player| {
+                        if (player.id == sender.id) {
+                            player.rotation = .{ rotation.Roll, rotation.Pitch, rotation.Yaw };
+                        }
+                    }
+                }
+                position_comp.rotation = .{ rotation.Roll, rotation.Pitch, rotation.Yaw };
+            }
+
+            try events.enqueue(.entity_movement, .{ .entity = entity });
+        } else if (data.Rotation) |rotation| {
+            if (controlled_by_player) {
+                for (scene.instance.players) |*player| {
+                    if (player.id == sender.id) {
+                        player.rotation = .{ rotation.Roll, rotation.Pitch, rotation.Yaw };
+                    }
+                }
+            }
+            position_comp.rotation = .{ rotation.Roll, rotation.Pitch, rotation.Yaw };
+            try events.enqueue(.entity_movement, .{ .entity = entity });
+        }
+    }
+}
+
 pub fn onApplySceneClientEntityIncIdRequest(
     txn: *Transaction(pb.ApplySceneClientEntityIncIdRequest),
     scene: *Scene,
     alloc: mem.Alloc,
     fs: *FileSystem,
-    assets: *const Assets,
-    basic_comp: *const PlayerBasicComponent,
     sender: @import("../../logic/PlayerID.zig"),
     config_entities: Scene.Query(&.{ Scene.Entity, *Scene.Entity.ConfigComponent }),
 ) !void {
@@ -308,13 +394,6 @@ pub fn onApplySceneClientEntityIncIdRequest(
     for (txn.message.EntityConfigId.items, 0..) |config_id, i| {
         log.debug("received entity config id [{d}]: {d}", .{ i, config_id });
     }
-
-    const babel_level = tower_flow.findBabelLevelByInstId(assets, scene.instance_id);
-    const slash_stage = tower_flow.findActiveSlashStageForInstance(assets, scene.instance_id);
-    const tower_inst = assets.tables.instance_dungeon.getDataById(scene.instance_id);
-    const in_babel = babel_level != null and tower_inst != null;
-    const in_slash = slash_stage != null and tower_inst != null;
-    const tower_sim = in_babel or in_slash;
 
     var client_entity_info_list: std.ArrayList(pb.ClientEntityInfoPb) = .empty;
 
@@ -328,25 +407,6 @@ pub fn onApplySceneClientEntityIncIdRequest(
             if (config.config_id == config_id) {
                 found_net_id = entity.net_id;
                 break;
-            }
-        }
-
-        if (found_net_id == null) {
-            if (in_babel and tower_inst != null) {
-                if (tower_flow.findBabelKillable(assets, tower_inst.?, config_id)) |killable| {
-                    const entity = try tower_flow.spawnBabelKillable(
-                        scene,
-                        fs,
-                        assets,
-                        basic_comp,
-                        alloc,
-                        &killable,
-                        tower_inst.?.EntityLevel,
-                        sender.id,
-                    );
-                    log.debug("spawned babel killable config_id={d} net_id={d}", .{ config_id, entity.net_id });
-                    found_net_id = entity.net_id;
-                }
             }
         }
 
@@ -375,14 +435,14 @@ pub fn onApplySceneClientEntityIncIdRequest(
             .EntityConfigId = config_id,
             .IsClientEntityConfig = true,
             .DOLLARFy = .{ .IncId = net_id },
-            .WFy = .{ .ServerRealExist = !tower_sim },
+            .WFy = .{ .ServerRealExist = true },
         };
 
         try client_entity_info_list.append(alloc.arena, info);
     }
 
     txn.respond(.{
-        .ErrorCode = 0,
+        .ErrorCode = .Success,
         .InstId = scene.instance_id,
         .ClientEntityInfo = client_entity_info_list,
     });

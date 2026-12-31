@@ -1,0 +1,5 @@
+Id: i32,
+PropId: i32 = 0,
+AddType: i32 = 0,
+StandardProperty: i32 = 0,
+ShowPercent: bool = false,

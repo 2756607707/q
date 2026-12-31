@@ -1,0 +1,5 @@
+Id: i32,
+SceneId: []const u8,
+UnLockCondition: i32,
+SceneName: []const u8,
+SceneIcon: []const u8,

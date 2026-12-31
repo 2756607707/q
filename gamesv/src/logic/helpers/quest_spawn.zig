@@ -46,15 +46,15 @@ fn useAiRuntime(entity_type: ConfigComponent.EntityType) bool {
 }
 
 fn findBlueprintConfig(assets: *const Assets, blueprint_type: []const u8) ?BlueprintConfig {
-    for (assets.tables.blueprint_config.items) |bp_cfg| {
-        if (std.mem.eql(u8, bp_cfg.BlueprintType, blueprint_type)) return bp_cfg;
+    if (assets.blueprint_by_type.get(blueprint_type)) |idx| {
+        return assets.tables.blueprint_config.items[idx];
     }
     return null;
 }
 
 fn findTemplateConfig(assets: *const Assets, blueprint_type: []const u8) ?TemplateConfig {
-    for (assets.tables.template_config.items) |tp_cfg| {
-        if (std.mem.eql(u8, tp_cfg.BlueprintType, blueprint_type)) return tp_cfg;
+    if (assets.template_by_type.get(blueprint_type)) |idx| {
+        return assets.tables.template_config.items[idx];
     }
     return null;
 }
@@ -65,23 +65,34 @@ fn selectEntityConfig(assets: *const Assets, entity_id: i64, map_id: i32) ?Spawn
     // 2502). Handing back another map's row spawns the wrong character at
     // another map's coordinates, so a miss is the safer answer -- the caller
     // logs it and the clip simply has one fewer prop.
-    for (assets.tables.level_entity_config.items) |cfg| {
-        if (cfg.EntityId != entity_id) continue;
-        if (cfg.MapId != map_id) continue;
-
-        const blueprint_config = findBlueprintConfig(assets, cfg.BlueprintType) orelse continue;
-        var template_config = findTemplateConfig(assets, cfg.BlueprintType) orelse continue;
-        var entity_config = cfg;
-        template_config.ComponentsData.mergeInto(&entity_config.ComponentsData);
-
-        return .{
-            .entity_config = entity_config,
-            .blueprint_config = blueprint_config,
-            .template_config = template_config,
-        };
+    if (map_id == 4021 and entity_id >= 1901000000 and entity_id < 1901000100) {
+        for (assets.prefab_monsters) |cfg| {
+            if (cfg.EntityId != entity_id or cfg.MapId != map_id) continue;
+            const blueprint_config = findBlueprintConfig(assets, cfg.BlueprintType) orelse continue;
+            var template_config = findTemplateConfig(assets, cfg.BlueprintType) orelse continue;
+            var entity_config = cfg;
+            template_config.ComponentsData.mergeInto(&entity_config.ComponentsData);
+            return .{
+                .entity_config = entity_config,
+                .blueprint_config = blueprint_config,
+                .template_config = template_config,
+            };
+        }
+        return null;
     }
 
-    return null;
+    const idx = assets.lec_by_map_entity.get(.{ .map_id = map_id, .entity_id = entity_id }) orelse return null;
+    const cfg = assets.tables.level_entity_config.items[idx];
+    const blueprint_config = findBlueprintConfig(assets, cfg.BlueprintType) orelse return null;
+    var template_config = findTemplateConfig(assets, cfg.BlueprintType) orelse return null;
+    var entity_config = cfg;
+    template_config.ComponentsData.mergeInto(&entity_config.ComponentsData);
+
+    return .{
+        .entity_config = entity_config,
+        .blueprint_config = blueprint_config,
+        .template_config = template_config,
+    };
 }
 
 const SpawnConfig = struct {
@@ -89,6 +100,26 @@ const SpawnConfig = struct {
     blueprint_config: BlueprintConfig,
     template_config: TemplateConfig,
 };
+
+pub fn findMergedEntityConfig(assets: *const Assets, entity_id: i64, map_id: i32) ?LevelEntityConfig {
+    const selected = selectEntityConfig(assets, entity_id, map_id) orelse return null;
+    return selected.entity_config;
+}
+
+// The 底座 that authored this ElementalBoxDefine core on this map. Mirrors
+// quest_runner.boxHolderConfigId, kept here so story/nucleus helpers that only
+// know the box id can find the entity without importing quest_runner.
+pub fn findFoundationByBoxId(assets: *const Assets, map_id: i32, box_id: i32) ?LevelEntityConfig {
+    if (box_id <= 0) return null;
+    var it = assets.lec_by_map_entity.iterator();
+    while (it.next()) |entry| {
+        if (entry.key_ptr.*.map_id != map_id) continue;
+        const row = assets.tables.level_entity_config.items[entry.value_ptr.*];
+        const foundation = row.ComponentsData.ElementalBoxFoundationComponent orelse continue;
+        if (foundation.InitialActiveElementalBoxId == box_id) return findMergedEntityConfig(assets, row.EntityId, map_id);
+    }
+    return null;
+}
 
 fn templateCamp(template_config: *const TemplateConfig) ?i32 {
     if (template_config.ComponentsData.BaseInfoComponent) |base_info| return base_info.Camp;
@@ -163,8 +194,8 @@ fn useRepeatBossStartup(ai_id: ?i32, assets: *const Assets) bool {
 fn parseOptionalInt(value: ?std.json.Value) i32 {
     const raw = value orelse return 0;
     return switch (raw) {
-        .integer => |v| @intCast(v),
-        .float => |v| @intFromFloat(v),
+        .integer => |v| std.math.cast(i32, v) orelse 0,
+        .float => |v| if (std.math.isFinite(v) and v >= @as(f64, @floatFromInt(std.math.minInt(i32))) and v <= @as(f64, @floatFromInt(std.math.maxInt(i32)))) @as(i32, @intFromFloat(v)) else 0,
         .number_string => |v| std.fmt.parseInt(i32, v, 10) catch 0,
         .string => |v| std.fmt.parseInt(i32, v, 10) catch 0,
         else => 0,
@@ -176,6 +207,68 @@ pub const SpawnResult = struct {
     map_id: i32,
 };
 
+// CheckVehicleCondition compares a string VehicleType. The client's
+// VehicleInfoDefines.ConvertToVehicleTypeInt defines the ten kinds; the
+// authored config Name/BlueprintType is the only place the server can read
+// which kind a scene entity is.
+pub fn vehicleKind(config: *const LevelEntityConfig) []const u8 {
+    const name: []const u8 = if (config.Name == .string) config.Name.string else "";
+    const bp = config.BlueprintType;
+    if (containsAny(name, bp, &.{ "Motorcycle", "摩托" })) return "Motorcycle";
+    if (containsAny(name, bp, &.{"木牛流马"})) return "WoodenOxenAndFlowingHorses";
+    if (containsAny(name, bp, &.{"缆车"})) return "CableCar";
+    if (containsAny(name, bp, &.{"Thunderbird", "雷鸟"})) return "Thunderbird";
+    if (containsAny(name, bp, &.{"声骸车", "共乘车"})) return "SceneItemAutoMoveVehicle";
+    if (containsAny(name, bp, &.{ "FishingBoat", "渔船", "钓鱼船" })) return "FishingBoat";
+    if (containsAny(name, bp, &.{ "Cyberpunk", "赛博朋克" })) return "CyberpunkShareEmptyVehicle";
+    if (containsAny(name, bp, &.{"CoBathing"})) return "CoBathingEmptyVehicle";
+    if (containsAny(name, bp, &.{ "Gongduola", "贡多拉" })) return "Gongduola";
+    return "";
+}
+
+fn containsAny(a: []const u8, b: []const u8, needles: []const []const u8) bool {
+    for (needles) |needle| {
+        if (std.mem.indexOf(u8, a, needle) != null) return true;
+        if (std.mem.indexOf(u8, b, needle) != null) return true;
+    }
+    return false;
+}
+
+// Instances whose MapConfigId != Id (e.g. story instance 1548 uses world map
+// 8) store their LevelEntityConfig rows under MapConfigId, not under the
+// instance id -- but only when they hold none of their own. 36 shipped
+// instances hold rows under their OWN id and also redirect (8003 -> 8002, 1613
+// -> 916, 8210 -> 8101); those are the authored home and must resolve to
+// themselves, not to the parent map.
+//
+// Nor is jumping to the end of the chain right: 1617/1620/1621/1622/1623/1630
+// chain 1617 -> 1613 -> 916, and their story gates resolve against 1613's 907
+// rows, not 916's 248 different ones.
+//
+// Rule: own rows win; otherwise follow MapConfigId and stop at the first map
+// that actually holds rows (17 -> 9 -> 8, since 9 holds none and 8 holds
+// 129,537). Measured over all 2407 shipped instances this loses no rows at
+// the map any caller would otherwise have used.
+pub fn resolveMapId(assets: *const Assets, instance_id: i32) i32 {
+    if (mapHasEntityRows(assets, instance_id)) return instance_id;
+    var current = instance_id;
+    var hops: usize = 0;
+    while (hops < 8) : (hops += 1) {
+        const dungeon = assets.tables.instance_dungeon.getDataById(current) orelse return current;
+        if (dungeon.MapConfigId <= 0 or dungeon.MapConfigId == current) return current;
+        current = dungeon.MapConfigId;
+        if (mapHasEntityRows(assets, current)) return current;
+    }
+    return current;
+}
+
+/// O(1) per-map row presence (Assets builds maps_with_lec once at load).
+/// resolveMapId runs once per spawn and level_play_range asks it every 2 s, so
+/// a linear scan over 237,847 rows is not acceptable.
+fn mapHasEntityRows(assets: *const Assets, map_id: i32) bool {
+    return assets.maps_with_lec.contains(map_id);
+}
+
 pub fn spawnQuestEntity(
     scene: *Scene,
     fs: *FileSystem,
@@ -186,10 +279,25 @@ pub fn spawnQuestEntity(
     io: std.Io,
     entity_id: i64,
 ) !?SpawnResult {
+    return spawnQuestEntityAt(scene, fs, assets, conn, basic_comp, alloc, io, entity_id, null);
+}
+
+pub fn spawnQuestEntityAt(
+    scene: *Scene,
+    fs: *FileSystem,
+    assets: *const Assets,
+    conn: *Connection,
+    basic_comp: *const PlayerBasicComponent,
+    alloc: mem.Alloc,
+    io: std.Io,
+    entity_id: i64,
+    spawn_pos: ?[3]f32,
+) !?SpawnResult {
     const log = std.log.scoped(.quest_spawn);
 
-    const selected = selectEntityConfig(assets, entity_id, scene.instance_id) orelse {
-        log.warn("quest entity {d} has no level config in map {d}", .{ entity_id, scene.instance_id });
+    const map_id = resolveMapId(assets, scene.instance_id);
+    const selected = selectEntityConfig(assets, entity_id, map_id) orelse {
+        log.warn("quest entity {d} has no level config in map {d}", .{ entity_id, map_id });
         return null;
     };
 
@@ -226,7 +334,7 @@ pub fn spawnQuestEntity(
         &selected.entity_config,
         selected.blueprint_config,
         selected.template_config,
-        location,
+        spawn_pos orelse location,
         rotation,
         true,
     );
@@ -321,21 +429,18 @@ pub fn spawnLevelEntityWithConfig(
             }
         }
         var state: Entity.StateTagComponent = .{ .state_tag_id = initial_state_id };
-        if (components_data.LiftComponent) |lift| {
-            if (lift.Disabled != true) state.lift_floor = lift.InitialFloor orelse 1;
-        }
+        // 4.0's StateTagComponent carries only the state id. Teleporter
+        // activation is persisted in TeleportState (see teleport_unlock.zig);
+        // the visual "activated" tag is applied from that save below, and the
+        // client drives its own elevator floors.
         if (blueprint_config.EntityType == .Teleporter) {
             const teleport = @import("teleport_unlock.zig");
             if (teleport.findTeleporterByConfig(assets, entity_config.EntityId, entity_config.MapId)) |tp| {
                 const saved = try teleport.loadState(alloc.gpa, alloc.arena, fs, basic_comp.player_id);
                 defer saved.deinit(alloc.gpa);
-                state.beacon_tracking = !saved.has(tp.Id);
-                if (!state.beacon_tracking.?) state.state_tag_id = try gameplay_tags.idFromName(&assets.tables.gameplay_tag_remap, "关卡.Common.状态.激活");
+                if (saved.has(tp.Id)) state.state_tag_id = try gameplay_tags.idFromName(&assets.tables.gameplay_tag_remap, "关卡.Common.状态.激活");
             }
         }
-        if (state.lift_floor > 0 or state.beacon_tracking != null or
-            entity_config.EntityId == 118003823 or entity_config.EntityId == 143800001)
-            state.position_sender = basic_comp.player_id;
         state_tag_component = state;
         if (tag_component == null) {
             tag_component = try initialTagComponent(
@@ -355,6 +460,57 @@ pub fn spawnLevelEntityWithConfig(
         try part.syncActiveTags(tags, alloc.gpa);
     }
 
+    const destructible_component: ?Entity.DestructibleComponent = blk: {
+        const item = components_data.DestructibleItem orelse break :blk null;
+        if (item.Disabled orelse false) break :blk null;
+        const max_durability: i32 = @max(0, item.Durability orelse 0);
+        break :blk .{ .durability = max_durability, .max_durability = max_durability };
+    };
+
+    // A box's core is an authored starting state: the 底座 begins holding
+    // InitialActiveElementalBoxId, so the first CheckIsTargetHoldElementalBox on
+    // its own "still held" branch is already true before anyone interacts.
+    var elemental_foundation_component: ?Entity.ElementalFoundationStateComponent = null;
+    if (components_data.ElementalBoxFoundationComponent) |foundation| {
+        if (foundation.InitialActiveElementalBoxId) |initial| {
+            if (initial > 0) {
+                const box_row = assets.tables.elemental_box_define.getDataById(initial);
+                elemental_foundation_component = .{
+                    .elemental_box_id = initial,
+                    .source_entity_id = std.math.cast(i32, entity_config.EntityId) orelse 0,
+                    .state = if (box_row) |row| row.InitState else "",
+                    .elemental_type = if (box_row) |row| row.ElementalType else "",
+                    .priority = if (box_row) |row| row.Priority else 1,
+                };
+            }
+        }
+    }
+
+    var elemental_holder_component: ?Entity.ElementalHolderStateComponent = null;
+    if (components_data.ElementalHolderComponent) |holder| {
+        const nested_active = if (holder.AbilityConfig) |ability| ability.IsInitialActive orelse false else false;
+        if ((holder.IsInitialActive orelse false) or nested_active) {
+            elemental_holder_component = .{ .box_id = 0 };
+        }
+    }
+
+    // Scene-item attribute tags start from the entity's authored DefaultTags.
+    // Mechanics that raise/lower one tag at story time
+    // (ModifySceneItemAttributeTag) write through the same component once the
+    // entity exists.
+    var attribute_ids_component: ?Entity.AttributeIdsComponent = null;
+    if (components_data.SceneItemAttributeComponent) |attr| {
+        if (attr.DefaultTags) |defaults| {
+            if (defaults.len > 0) {
+                var comp: Entity.AttributeIdsComponent = .{};
+                for (defaults) |tag| {
+                    _ = comp.add(alloc.gpa, tag) catch continue;
+                }
+                if (comp.attribute_ids.items.len > 0) attribute_ids_component = comp else comp.deinit(alloc.gpa);
+            }
+        }
+    }
+
     const entity = try scene.spawn(alloc.gpa, fs, .{
         Entity.ConfigComponent{
             .camp = final_camp,
@@ -362,7 +518,9 @@ pub fn spawnLevelEntityWithConfig(
             .config_type = spawn_base.config_type,
             .entity_type = spawn_base.entity_type,
             .state = spawn_base.entity_state,
+            .has_condition_listener = components_data.ConditionListenerComponent != null,
         },
+        if (spawn_base.entity_type == .vehicle) Entity.VehicleComponent{ .kind = vehicleKind(entity_config) } else null,
         Entity.ActorVisibleMarker{},
         Entity.VisibleMarker{},
         Entity.PositionComponent{
@@ -383,11 +541,16 @@ pub fn spawnLevelEntityWithConfig(
         part_component,
         fsm_component,
         state_tag_component,
+        destructible_component,
+        elemental_foundation_component,
+        elemental_holder_component,
+        attribute_ids_component,
     });
     fsm_component = null;
     attribute_component = null;
     tag_component = null;
     part_component = null;
+    attribute_ids_component = null;
 
     var entity_pbs: std.ArrayList(pb.EntityPb) = try .initCapacity(alloc.gpa, 1);
     defer entity_pbs.deinit(alloc.gpa);

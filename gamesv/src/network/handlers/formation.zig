@@ -78,19 +78,23 @@ pub fn onUpdateFormationRequest(
     role_comp: *PlayerRoleComponent,
     weapon_comp: *PlayerWeaponComponent,
     echo_comp: *PlayerEchoComponent,
-    dirty_saves: *@import("../../logic/schedulers/DirtySaveQueue.zig"),
     buff_timers: *BuffTimerScheduler,
+    dirty_saves: *@import("../../logic/schedulers/DirtySaveQueue.zig"),
+    mechas: Scene.Query(&.{ Scene.Entity, *Scene.Entity.MechaComponent, *Scene.Entity.ConfigComponent, *Scene.Entity.PlayerIDComponent }),
     io: std.Io,
 ) !void {
     const log = std.log.scoped(.formation_update);
     const now_ms = (std.Io.Clock.awake).now(io).toMilliseconds();
 
-    // The client submits the entire edit in one request. Validate before
-    // changing slots or removing actors, even if the bad row is the last.
     const formations = &scene.formation_info.formations;
-    const old_formation = formations[@intCast(scene.formation_info.cur_formation)];
+    const cur_formation_idx = std.math.cast(usize, scene.formation_info.cur_formation) orelse
+        return txn.respond(.{ .ErrorCode = .ErrFormationIdOutOfRange });
+    if (cur_formation_idx >= formations.len)
+        return txn.respond(.{ .ErrorCode = .ErrFormationIdOutOfRange });
+    const old_formation = formations[cur_formation_idx];
     var seen = [_]bool{false} ** formations.len;
     var switching = false;
+    var final_current_slot: usize = cur_formation_idx;
     for (txn.message.Formations.items) |row| {
         if (row.FormationId < 1 or row.FormationId > formations.len)
             return txn.respond(.{ .ErrorCode = .ErrFormationIdOutOfRange });
@@ -98,7 +102,10 @@ pub fn onUpdateFormationRequest(
         if (seen[slot] or (switching and row.IsCurrent))
             return txn.respond(.{ .ErrorCode = .ErrStateCannotChangeFormation });
         seen[slot] = true;
-        if (row.IsCurrent) switching = true;
+        if (row.IsCurrent) {
+            switching = true;
+            final_current_slot = slot;
+        }
         const ids = row.RoleIds.items;
         if (ids.len > old_formation.roles.len)
             return txn.respond(.{ .ErrorCode = .ErrFormationRoleCountOut });
@@ -107,21 +114,23 @@ pub fn onUpdateFormationRequest(
         for (ids, 0..) |id, i| {
             if (std.mem.indexOfScalar(i32, ids[0..i], id) != null)
                 return txn.respond(.{ .ErrorCode = .ErrFormationRoleRepeat });
-            if (row.IsCurrent) {
-                const role = role_comp.role_map.get(id) orelse
-                    return txn.respond(.{ .ErrorCode = .ErrFormationRoleNotActive });
-                if (!weapon_comp.weapon_map.contains(role.weapon))
-                    return txn.respond(.{ .ErrorCode = .ErrFormationRoleNotActive });
-            }
+            const role = role_comp.role_map.get(id) orelse
+                return txn.respond(.{ .ErrorCode = .ErrFormationRoleNotActive });
+            if (!weapon_comp.weapon_map.contains(role.weapon))
+                return txn.respond(.{ .ErrorCode = .ErrFormationRoleNotActive });
         }
     }
+    for (txn.message.Formations.items) |row| {
+        if (!row.IsCurrent and @as(usize, @intCast(row.FormationId - 1)) == final_current_slot)
+            return txn.respond(.{ .ErrorCode = .ErrStateCannotChangeFormation });
+    }
 
+    if (switching) try dirty_saves.captureWorldEnergy(alloc.gpa, scene, assets, role_comp, now_ms);
     for (txn.message.Formations.items) |fight_formation| {
         const idx: usize = @intCast(fight_formation.FormationId - 1);
         const is_current = fight_formation.IsCurrent;
 
         if (is_current) {
-            try @import("../../logic/helpers/energy_persist.zig").persistTeam(role_comp, scene, dirty_saves, alloc.gpa, now_ms);
             scene.formation_info.cur_formation = @intCast(idx);
             const current_formation = &scene.formation_info.formations[idx];
             var roles: [3]?FormationInfo.Formation.Role = .{ null, null, null };
@@ -308,6 +317,16 @@ pub fn onUpdateFormationRequest(
                     .OnStageWithoutControl = false,
                 });
             }
+            var it = mechas.iterator;
+            while (it.next()) |comps| {
+                const entity: Scene.Entity, _, const config: *Scene.Entity.ConfigComponent, const player_id: *Scene.Entity.PlayerIDComponent = comps;
+                if (player_id.id != scene.player_id) continue;
+                try fight_role_infos.append(alloc.gpa, .{
+                    .RoleId = config.config_id,
+                    .EntityId = entity.net_id,
+                    .OnStageWithoutControl = false,
+                });
+            }
             log.debug("fight_role_infos: {any}", .{fight_role_infos});
 
             var fight_role_infos_wrapper: std.ArrayList(pb.FightRoleInfos) = .empty;
@@ -352,7 +371,7 @@ pub fn onUpdateFormationRequest(
     buff_timers.syncAllLeftDurations(scene, now_ms);
     try scene.save(fs, alloc.gpa);
     try events.enqueue(.update_formations, .{});
-    txn.respond(.{});
+    txn.respond(.{ .ErrorCode = .Success });
 }
 
 pub fn onFormationDataRequest(
@@ -362,7 +381,7 @@ pub fn onFormationDataRequest(
 ) !void {
     const fight_formations: std.ArrayList(pb.FightFormation) = try build_fight_formations(alloc, scene);
 
-    txn.respond(.{ .Formations = fight_formations });
+    txn.respond(.{ .ErrorCode = .Success, .Formations = fight_formations });
 }
 
 pub fn onRenameFormationRequest(
@@ -374,8 +393,14 @@ pub fn onRenameFormationRequest(
 ) !void {
     if (txn.message.FormationId < 1 or txn.message.FormationId > scene.formation_info.formations.len)
         return txn.respond(.{ .ErrorCode = .ErrFormationIdOutOfRange });
+    if (txn.message.Name.len > 64)
+        return txn.respond(.{ .ErrorCode = .ErrFightFormationNameLength });
     const idx: usize = @intCast(txn.message.FormationId - 1);
-    scene.formation_info.formations[idx].name = try alloc.gpa.dupe(u8, txn.message.Name);
+    const next_name = try alloc.gpa.dupe(u8, txn.message.Name);
+    if (scene.formation_info.formations[idx].name) |old_name| {
+        if (old_name.len != 0) alloc.gpa.free(old_name);
+    }
+    scene.formation_info.formations[idx].name = next_name;
     try scene.save(fs, alloc.gpa);
     try events.enqueue(.update_formations, .{});
     txn.respond(.{ .ErrorCode = .Success });

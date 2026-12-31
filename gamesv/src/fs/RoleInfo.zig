@@ -10,6 +10,7 @@ pub const default: RoleInfo = .{};
 pub const data_dir = "role";
 
 level: i32 = 1,
+world_energy: i32 = 0,
 exp: i32 = 0,
 breakthrough: i32 = 0,
 skills: ArrayIntInt = &.{},
@@ -34,10 +35,6 @@ ornaments: []OrnamentEquip = &.{},
 calabash_skin_id: i32 = 0, // we are keeping it in roleinfo just incase kuro decides to do more than just rover!
 enable_self_bgm: bool = false,
 voice_language: i32 = 0,
-// Resonance energy carried over between scenes and logins. The combat
-// attribute Energy only lives on the spawned entity, so without this the
-// liberation gauge resets to empty every relog.
-energy: i32 = 0,
 
 pub const Reson = struct {
     id: i32,
@@ -233,9 +230,8 @@ fn scaleProperty(value: *i32, ratio: i32) void {
 }
 
 pub fn addDefaults(gpa: Allocator, assets: *const Assets, map: *std.array_hash_map.Auto(i32, RoleInfo)) !void {
-    const starter_roles = [_]i32{ 1501, 1502, 1402, 1202, 1103 };
-    for (starter_roles) |role_id| {
-        try map.put(gpa, role_id, try createDefault(gpa, assets, role_id));
+    for (assets.tables.role_info.items) |info| {
+        try map.put(gpa, info.Id, try createDefault(gpa, assets, info.Id));
     }
 }
 
@@ -269,7 +265,23 @@ pub fn addDefaultSkills(info: *RoleInfo, gpa: Allocator, assets: *const Assets, 
 pub fn createDefault(gpa: Allocator, assets: *const Assets, id: i32) !RoleInfo {
     const info = assets.tables.role_info.getDataById(id) orelse return error.RoleNotFound;
     var role: RoleInfo = .{
+        .level = info.MaxLevel,
+        .breakthrough = 6,
+        .skill_branch = info.DefaultSkillBranchId,
+        .role_skin_id = info.SkinId,
+    };
+    errdefer role.deinit(gpa);
+
+    try role.resetProperties(gpa, assets, id);
+    try role.addDefaultSkills(gpa, assets, id);
+    return role;
+}
+
+pub fn createFresh(gpa: Allocator, assets: *const Assets, id: i32) !RoleInfo {
+    const info = assets.tables.role_info.getDataById(id) orelse return error.RoleNotFound;
+    var role: RoleInfo = .{
         .level = 1,
+        .exp = 0,
         .breakthrough = 0,
         .skill_branch = info.DefaultSkillBranchId,
         .role_skin_id = info.SkinId,

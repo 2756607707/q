@@ -212,6 +212,8 @@ fn refreshRoleOrnamentEntity(
         const stale_ornament_buffs = try CosmeticsHelper.buildOrnamentBuffsForIds(assets, stale_ornament_ids, alloc.arena);
         const ornament_buffs = try CosmeticsHelper.buildOrnamentBuffsForIds(assets, ornament_ids, alloc.arena);
         const ornament_born_buff_ids = try CosmeticsHelper.buildOrnamentBornBuffIdsForIds(assets, ornament_ids, alloc.gpa);
+        var born_buffs_owned = false;
+        defer if (!born_buffs_owned) alloc.gpa.free(ornament_born_buff_ids);
         const entity: Scene.Entity = .{
             .index = i,
             .net_id = slice.items(.entity_id)[i].net_id,
@@ -307,6 +309,7 @@ fn refreshRoleOrnamentEntity(
             }
             if (buffs.born_buff_ids.len != 0) alloc.gpa.free(buffs.born_buff_ids);
             buffs.born_buff_ids = ornament_born_buff_ids;
+            born_buffs_owned = true;
             buffs.born_message_id = if (ornament_born_buff_ids.len == 0) 0 else slice.items(.entity_id)[i].net_id;
         }
 
@@ -563,8 +566,8 @@ pub fn onFlySkinWearAllRoleRequest(
     });
 }
 
-pub fn onSendEquipSkinRequest(
-    txn: *Transaction(pb.SendEquipSkinRequest),
+pub fn onEquipSkinUnLoadRequest(
+    txn: *Transaction(pb.EquipSkinUnLoadRequest),
     events: *EventQueue,
     alloc: mem.Alloc,
     fs: *FileSystem,
@@ -572,18 +575,20 @@ pub fn onSendEquipSkinRequest(
     role_comp: *PlayerRoleComponent,
     io: std.Io,
 ) !void {
+    // 4.0 renamed SendEquipSkinRequest to EquipSkinUnLoadRequest; RoleId (#6)
+    // became RoleID at the same wire number.
     const request = txn.message;
-    const role = role_comp.role_map.getPtr(request.RoleId) orelse {
+    const role = role_comp.role_map.getPtr(request.RoleID) orelse {
         txn.respond(.{ .ErrorCode = .RequestParamError });
         return;
     };
 
     role.weapon_skin_id = 0;
-    try events.enqueue(.role_info_modified, .{ .role_id = request.RoleId });
+    try events.enqueue(.role_info_modified, .{ .role_id = request.RoleID });
     try events.enqueue(.update_formations, .{});
-    try pushEntityWeaponSkinChange(txn, alloc, fs, scene, request.RoleId, 0, io);
+    try pushEntityWeaponSkinChange(txn, alloc, fs, scene, request.RoleID, 0, io);
     try txn.conn.push(alloc.gpa, io, pb.WeaponSkinDeleteNotify{
-        .RoleId = request.RoleId,
+        .RoleId = request.RoleID,
         .SkinId = 0,
     });
     txn.respond(.{ .ErrorCode = .Success });
@@ -601,6 +606,7 @@ pub fn onRoleSkinChangeRequest(
     weapon_comp: *PlayerWeaponComponent,
     echo_comp: *PlayerEchoComponent,
     buff_timers: *BuffTimerScheduler,
+    mechas: Scene.Query(&.{ Scene.Entity, *Scene.Entity.MechaComponent, *Scene.Entity.ConfigComponent, *Scene.Entity.PlayerIDComponent }),
     io: std.Io,
 ) !void {
     const now_ms = (std.Io.Clock.awake).now(io).toMilliseconds();
@@ -651,6 +657,7 @@ pub fn onRoleSkinChangeRequest(
         &.{request.RoleId},
         buff_timers,
         now_ms,
+        mechas,
         io,
     );
 

@@ -88,19 +88,22 @@ fn findMergeTarget(
 pub fn saveEchoFile(
     alloc: mem.Alloc,
     fs: *FileSystem,
-    player_id: i32,
+    echo_comp: *PlayerEchoComponent,
     incr_id: i32,
     echo: EchoInfo,
 ) !void {
+    if (echo_comp.stage != null) return;
     const path = try std.fmt.allocPrint(alloc.arena, "player/{d}/{s}/{d}", .{
-        player_id,
+        echo_comp.player_id,
         EchoInfo.data_dir,
         incr_id,
     });
     try comp_util.saveStruct(fs, echo, path, alloc.arena);
 }
 
-pub fn deleteEchoFile(alloc: mem.Alloc, fs: *FileSystem, player_id: i32, incr_id: i32) void {
+pub fn deleteEchoFile(alloc: mem.Alloc, fs: *FileSystem, echo_comp: *PlayerEchoComponent, incr_id: i32) void {
+    if (echo_comp.stage != null) return;
+    const player_id = echo_comp.player_id;
     const path = std.fmt.allocPrint(alloc.arena, "player/{d}/{s}/{d}", .{
         player_id,
         EchoInfo.data_dir,
@@ -115,6 +118,11 @@ pub fn deleteEchoFile(alloc: mem.Alloc, fs: *FileSystem, player_id: i32, incr_id
     };
 }
 
+fn allocateIncrId(alloc: mem.Alloc, fs: *FileSystem, echo_comp: *PlayerEchoComponent) !i32 {
+    if (echo_comp.stage) |stage| return stage.allocateNextId();
+    return special_item_incr.next(alloc.gpa, fs, echo_comp.player_id);
+}
+
 pub fn removeEchoEntry(
     alloc: mem.Alloc,
     fs: *FileSystem,
@@ -123,7 +131,7 @@ pub fn removeEchoEntry(
 ) void {
     if (echo_comp.echo_map.getPtr(incr_id)) |stored| stored.deinit(alloc.gpa);
     _ = echo_comp.echo_map.orderedRemove(incr_id);
-    deleteEchoFile(alloc, fs, echo_comp.player_id, incr_id);
+    deleteEchoFile(alloc, fs, echo_comp, incr_id);
 }
 
 /// Takes ownership of `echo`, including on failure.
@@ -149,7 +157,7 @@ pub fn addOrMergeEcho(
                 target.stack_count = before;
                 return err;
             };
-            saveEchoFile(alloc, fs, echo_comp.player_id, target_id, target.*) catch |err| {
+            saveEchoFile(alloc, fs, echo_comp, target_id, target.*) catch |err| {
                 target.stack_count = before;
                 return err;
             };
@@ -165,14 +173,14 @@ pub fn addOrMergeEcho(
     }
 
     item.stack_count = item.stackCount();
-    const incr_id = try special_item_incr.next(gpa, fs, echo_comp.player_id);
+    const incr_id = try allocateIncrId(alloc, fs, echo_comp);
     const proto = try item.toProto(incr_id, alloc.arena);
-    saveEchoFile(alloc, fs, echo_comp.player_id, incr_id, item) catch |err| {
-        deleteEchoFile(alloc, fs, echo_comp.player_id, incr_id);
+    saveEchoFile(alloc, fs, echo_comp, incr_id, item) catch |err| {
+        deleteEchoFile(alloc, fs, echo_comp, incr_id);
         return err;
     };
     echo_comp.echo_map.put(gpa, incr_id, item) catch |err| {
-        deleteEchoFile(alloc, fs, echo_comp.player_id, incr_id);
+        deleteEchoFile(alloc, fs, echo_comp, incr_id);
         return err;
     };
     owned = false;
@@ -192,7 +200,7 @@ pub fn rollbackAdd(
     if (outcome.merged) {
         const target = echo_comp.echo_map.getPtr(outcome.incr_id) orelse return;
         target.stack_count = if (outcome.prev_stack_count > 0) outcome.prev_stack_count else 1;
-        saveEchoFile(alloc, fs, echo_comp.player_id, outcome.incr_id, target.*) catch |err| {
+        saveEchoFile(alloc, fs, echo_comp, outcome.incr_id, target.*) catch |err| {
             log.err("failed to roll back merged echo stack {d} for player {d}: {t}", .{
                 outcome.incr_id,
                 echo_comp.player_id,
@@ -242,7 +250,7 @@ pub fn splitForOperation(
     }
 
     if (merge_target_id != 0) {
-        const temp_remainder_id = try special_item_incr.next(gpa, fs, echo_comp.player_id);
+        const temp_remainder_id = try allocateIncrId(alloc, fs, echo_comp);
         const remainder_proto = try remainder.toProto(temp_remainder_id, alloc.arena);
         const source = echo_comp.echo_map.getPtr(source_id).?;
         const target = echo_comp.echo_map.getPtr(merge_target_id).?;
@@ -260,15 +268,15 @@ pub fn splitForOperation(
             target.stack_count = target_before;
             return err;
         };
-        saveEchoFile(alloc, fs, echo_comp.player_id, source_id, source.*) catch |err| {
+        saveEchoFile(alloc, fs, echo_comp, source_id, source.*) catch |err| {
             source.stack_count = before;
             target.stack_count = target_before;
             return err;
         };
-        saveEchoFile(alloc, fs, echo_comp.player_id, merge_target_id, target.*) catch |err| {
+        saveEchoFile(alloc, fs, echo_comp, merge_target_id, target.*) catch |err| {
             source.stack_count = before;
             target.stack_count = target_before;
-            saveEchoFile(alloc, fs, echo_comp.player_id, source_id, source.*) catch {};
+            saveEchoFile(alloc, fs, echo_comp, source_id, source.*) catch {};
             return err;
         };
         remainder.deinit(gpa);
@@ -287,14 +295,14 @@ pub fn splitForOperation(
         };
     }
 
-    const remainder_id = try special_item_incr.next(gpa, fs, echo_comp.player_id);
+    const remainder_id = try allocateIncrId(alloc, fs, echo_comp);
     const remainder_proto = try remainder.toProto(remainder_id, alloc.arena);
-    saveEchoFile(alloc, fs, echo_comp.player_id, remainder_id, remainder) catch |err| {
-        deleteEchoFile(alloc, fs, echo_comp.player_id, remainder_id);
+    saveEchoFile(alloc, fs, echo_comp, remainder_id, remainder) catch |err| {
+        deleteEchoFile(alloc, fs, echo_comp, remainder_id);
         return err;
     };
     echo_comp.echo_map.put(gpa, remainder_id, remainder) catch |err| {
-        deleteEchoFile(alloc, fs, echo_comp.player_id, remainder_id);
+        deleteEchoFile(alloc, fs, echo_comp, remainder_id);
         return err;
     };
     remainder_owned = false;
@@ -309,7 +317,7 @@ pub fn splitForOperation(
         removeEchoEntry(alloc, fs, echo_comp, remainder_id);
         return err;
     };
-    saveEchoFile(alloc, fs, echo_comp.player_id, source_id, source.*) catch |err| {
+    saveEchoFile(alloc, fs, echo_comp, source_id, source.*) catch |err| {
         source.stack_count = before;
         removeEchoEntry(alloc, fs, echo_comp, remainder_id);
         return err;
@@ -347,14 +355,14 @@ pub fn tryMergeIntoBagStack(
         target.stack_count = target_before;
         return err;
     };
-    saveEchoFile(alloc, fs, echo_comp.player_id, target_id, target.*) catch |err| {
+    saveEchoFile(alloc, fs, echo_comp, target_id, target.*) catch |err| {
         target.stack_count = target_before;
         return err;
     };
 
     if (echo_comp.echo_map.getPtr(source_id)) |stored| stored.deinit(gpa);
     _ = echo_comp.echo_map.orderedRemove(source_id);
-    deleteEchoFile(alloc, fs, echo_comp.player_id, source_id);
+    deleteEchoFile(alloc, fs, echo_comp, source_id);
     replacePresetRefs(alloc, fs, echo_comp, source_id, target_id);
     return .{
         .MergedIncrId = source_id,
@@ -378,7 +386,7 @@ pub fn replacePresetRefs(
             }
         }
     }
-    if (!changed) return;
+    if (!changed or echo_comp.stage != null) return;
     PlayerEchoComponent.savePresets(alloc.gpa, fs, echo_comp.player_id, echo_comp.preset_info) catch |err| {
         log.err("failed to update echo presets after stack merge for player {d}: {t}", .{ echo_comp.player_id, err });
     };
@@ -404,7 +412,7 @@ pub fn clearPresetRefs(
             }
         }
     }
-    if (!changed) return;
+    if (!changed or echo_comp.stage != null) return;
     PlayerEchoComponent.savePresets(alloc.gpa, fs, echo_comp.player_id, echo_comp.preset_info) catch |err| {
         log.err("failed to clear echo presets after stack removal for player {d}: {t}", .{ echo_comp.player_id, err });
     };

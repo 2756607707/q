@@ -2,10 +2,32 @@ const std = @import("std");
 const pb = @import("proto").pb;
 const Assets = @import("../../data/Assets.zig");
 const ActivityExtraInfo = @import("../../fs/ActivityExtraInfo.zig");
+const QuestInfo = @import("../../fs/QuestInfo.zig");
+const TeleportState = @import("../../fs/TeleportState.zig");
+const truth = @import("travel_task_truth.zig");
+
+/// Re-exported so the shared tests40 suite can reach the completion predicate
+/// from either tree: only this tree defines it, and a test picks it up with
+/// @hasDecl(travel, "task_truth").
+pub const task_truth = truth;
 
 const Allocator = std.mem.Allocator;
 const ThemeTravelState = ActivityExtraInfo.ThemeTravelState;
 const ChallengeProgress = ActivityExtraInfo.ChallengeProgress;
+
+/// A task the player cannot evidence yet reports its own status instead of a
+/// hard-coded "finish". Claimed wins over done so a repeat claim is rejected by
+/// the same predicate the crate reads. ConditionTask and ActivityTask carry
+/// distinct state enums, so each has its own mapper.
+fn conditionTaskStatus(task_done: bool, claimed: bool) pb.ConditionTaskState {
+    if (claimed) return .ConditionTaskTaken;
+    return if (task_done) .ConditionTaskFinish else .ConditionTaskRunning;
+}
+
+fn activityTaskStatus(task_done: bool, claimed: bool) pb.ActivityTaskState {
+    if (claimed) return .ActivityTaskTaken;
+    return if (task_done) .ActivityTaskFinish else .ActivityTaskRunning;
+}
 
 pub const realm_between_activity_id: i32 = 110500001;
 pub const road_book_activity_id: i32 = 107600001;
@@ -86,67 +108,6 @@ pub fn findTaskReward(kind: TravelKind, assets: *const Assets, activity_id: i32,
         },
     }
     return null;
-}
-
-pub const TaskAreaGate = struct {
-    /// The locked area the requested task belongs to, or 0 when it is open.
-    locked_area: i32 = 0,
-};
-
-fn taskAreaId(kind: TravelKind, assets: *const Assets, activity_id: i32, task_id: i32) i32 {
-    switch (kind) {
-        .realm_between => for (assets.tables.realm_between_task.items) |row| {
-            if (row.ActivityId == activity_id and row.TaskId == task_id) return row.AreaId;
-        },
-        .road_book => for (assets.tables.road_book_task.items) |row| {
-            if (row.ActivityId == activity_id and row.TaskId == task_id) return row.AreaId;
-        },
-        .map_travel => for (assets.tables.travel_task.items) |row| {
-            if (row.ActivityId == activity_id and row.TaskId == task_id) return row.AreaId;
-        },
-    }
-    return 0;
-}
-
-/// Tasks are grouped by AreaId and areas unlock in ascending id order: every
-/// task of every smaller area must be claimed before a larger one opens. The
-/// first area of an activity is always open.
-pub fn taskAreaGate(
-    kind: TravelKind,
-    assets: *const Assets,
-    activity_id: i32,
-    task_id: i32,
-    state: ThemeTravelState,
-) TaskAreaGate {
-    const target_area = taskAreaId(kind, assets, activity_id, task_id);
-    if (target_area == 0) return .{};
-
-    var first_area: i32 = 0;
-    var blocked = false;
-    switch (kind) {
-        .realm_between => for (assets.tables.realm_between_task.items) |row| {
-            if (row.ActivityId != activity_id or row.AreaId == 0) continue;
-            if (first_area == 0 or row.AreaId < first_area) first_area = row.AreaId;
-            if (row.AreaId >= target_area) continue;
-            if (!ActivityExtraInfo.containsId(state.claimed_tasks, row.TaskId)) blocked = true;
-        },
-        .road_book => for (assets.tables.road_book_task.items) |row| {
-            if (row.ActivityId != activity_id or row.AreaId == 0) continue;
-            if (first_area == 0 or row.AreaId < first_area) first_area = row.AreaId;
-            if (row.AreaId >= target_area) continue;
-            if (!ActivityExtraInfo.containsId(state.claimed_tasks, row.TaskId)) blocked = true;
-        },
-        .map_travel => for (assets.tables.travel_task.items) |row| {
-            if (row.ActivityId != activity_id or row.AreaId == 0) continue;
-            if (first_area == 0 or row.AreaId < first_area) first_area = row.AreaId;
-            if (row.AreaId >= target_area) continue;
-            if (!ActivityExtraInfo.containsId(state.claimed_tasks, row.TaskId)) blocked = true;
-        },
-    }
-
-    if (target_area == first_area) return .{};
-    if (!blocked) return .{};
-    return .{ .locked_area = target_area };
 }
 
 pub fn allTasksClaimedKind(
@@ -378,6 +339,8 @@ pub fn buildRealmBetweenData(
     assets: *const Assets,
     info: ActivityExtraInfo,
     activity_id: i32,
+    quest_info: *const QuestInfo,
+    teleport_state: *const TeleportState,
 ) !pb.RealmBetweenActivityInfo {
     const state = ActivityExtraInfo.themeTravelState(info, activity_id);
     const config = getConfig(.realm_between, assets, activity_id);
@@ -386,11 +349,12 @@ pub fn buildRealmBetweenData(
     for (assets.tables.realm_between_task.items) |row| {
         if (row.ActivityId != activity_id) continue;
         const claimed = ActivityExtraInfo.containsId(state.claimed_tasks, row.TaskId);
+        const done = truth.taskDone(assets, quest_info, teleport_state, activity_id, row.TaskId);
         try tasks.append(arena, .{
             .Id = row.TaskId,
-            .Current = 1,
+            .Current = if (done or claimed) 1 else 0,
             .Target = 1,
-            .Status = if (claimed) .ConditionTaskTaken else .ConditionTaskFinish,
+            .Status = conditionTaskStatus(done, claimed),
         });
     }
 
@@ -399,9 +363,13 @@ pub fn buildRealmBetweenData(
         if (row.ActivityId == activity_id) try monster_gain.append(arena, row.Id);
     }
 
+    // Only areas the player has evidenced are pushed. UnLockAreas=all would
+    // unlock every gated region on a fresh account.
     var areas: std.ArrayList(i32) = .empty;
     for (assets.tables.realm_between_area.items) |row| {
-        if (row.ActivityId == activity_id) try areas.append(arena, row.Id);
+        if (row.ActivityId != activity_id) continue;
+        if (!truth.areaUnlocked(assets, teleport_state, row.UnLockCondition)) continue;
+        try areas.append(arena, row.Id);
     }
 
     var soar_levels: std.ArrayList(pb.RealmBetweenMotorcycleInfo) = .empty;
@@ -410,8 +378,10 @@ pub fn buildRealmBetweenData(
         if (ActivityExtraInfo.containsId(seen_plays.items, row.LevelPlayId)) continue;
         try seen_plays.append(arena, row.LevelPlayId);
         const progress = challengeProgressFor(state, row.LevelPlayId);
-        const max_config_score = maxScoreForPlay(.realm_between, assets, row.LevelPlayId);
-        const history_score = if (progress) |p| @max(p.history_score, max_config_score) else max_config_score;
+        // HistorySoarScore is the player's own best score, never the target.
+        // Reporting the target would mark every tier claimable for a player
+        // who never played.
+        const history_score: i32 = if (progress) |p| p.history_score else 0;
         const receive_ids: std.ArrayList(i32) = if (progress) |p| try copyIds(arena, p.receive_ids) else .empty;
         try soar_levels.append(arena, .{
             .MotorcyclePlayId = row.LevelPlayId,
@@ -437,6 +407,8 @@ pub fn buildRoadBookData(
     assets: *const Assets,
     info: ActivityExtraInfo,
     activity_id: i32,
+    quest_info: *const QuestInfo,
+    teleport_state: *const TeleportState,
 ) !pb.RoadBookActivityInfo {
     const state = ActivityExtraInfo.themeTravelState(info, activity_id);
     const config = getConfig(.road_book, assets, activity_id);
@@ -445,11 +417,12 @@ pub fn buildRoadBookData(
     for (assets.tables.road_book_task.items) |row| {
         if (row.ActivityId != activity_id) continue;
         const claimed = ActivityExtraInfo.containsId(state.claimed_tasks, row.TaskId);
+        const done = truth.taskDone(assets, quest_info, teleport_state, activity_id, row.TaskId);
         try tasks.append(arena, .{
             .Id = row.TaskId,
-            .Current = 1,
+            .Current = if (done or claimed) 1 else 0,
             .Target = 1,
-            .Status = if (claimed) .ConditionTaskTaken else .ConditionTaskFinish,
+            .Status = conditionTaskStatus(done, claimed),
         });
     }
 
@@ -460,7 +433,9 @@ pub fn buildRoadBookData(
 
     var areas: std.ArrayList(i32) = .empty;
     for (assets.tables.road_book_area.items) |row| {
-        if (row.ActivityId == activity_id) try areas.append(arena, row.Id);
+        if (row.ActivityId != activity_id) continue;
+        if (!truth.areaUnlocked(assets, teleport_state, row.UnLockCondition)) continue;
+        try areas.append(arena, row.Id);
     }
 
     var soar_levels: std.ArrayList(pb.RoadBookMotorcycleInfo) = .empty;
@@ -469,8 +444,11 @@ pub fn buildRoadBookData(
         if (ActivityExtraInfo.containsId(seen_plays.items, row.LevelPlayId)) continue;
         try seen_plays.append(arena, row.LevelPlayId);
         const progress = challengeProgressFor(state, row.LevelPlayId);
-        const max_config_score = maxScoreForPlay(.road_book, assets, row.LevelPlayId);
-        const history_score = if (progress) |p| @max(p.history_score, max_config_score) else max_config_score;
+        // HistorySoarScore is the player's OWN best score. The challenge's
+        // NeedScore is the target that score must beat, not a stand-in for it:
+        // reporting the target as history would mark every tier 0 (claimable)
+        // and hand out rewards nobody earned. A play with no record is 0.
+        const history_score: i32 = if (progress) |p| p.history_score else 0;
         const receive_ids: std.ArrayList(i32) = if (progress) |p| try copyIds(arena, p.receive_ids) else .empty;
         try soar_levels.append(arena, .{
             .MotorcyclePlayId = row.LevelPlayId,
@@ -496,6 +474,8 @@ pub fn buildMapTravelData(
     assets: *const Assets,
     info: ActivityExtraInfo,
     activity_id: i32,
+    quest_info: *const QuestInfo,
+    teleport_state: *const TeleportState,
 ) !pb.MapTravelActivityData {
     const state = ActivityExtraInfo.themeTravelState(info, activity_id);
     const config = getConfig(.map_travel, assets, activity_id);
@@ -504,11 +484,12 @@ pub fn buildMapTravelData(
     for (assets.tables.travel_task.items) |row| {
         if (row.ActivityId != activity_id) continue;
         const claimed = ActivityExtraInfo.containsId(state.claimed_tasks, row.TaskId);
+        const done = truth.taskDone(assets, quest_info, teleport_state, activity_id, row.TaskId);
         try tasks.append(arena, .{
             .Id = row.TaskId,
-            .Current = 1,
+            .Current = if (done or claimed) 1 else 0,
             .Target = 1,
-            .Status = if (claimed) .ActivityTaskTaken else .ActivityTaskFinish,
+            .Status = activityTaskStatus(done, claimed),
         });
     }
 
@@ -519,7 +500,9 @@ pub fn buildMapTravelData(
 
     var areas: std.ArrayList(i32) = .empty;
     for (assets.tables.travel_task_area.items) |row| {
-        if (row.ActivityId == activity_id) try areas.append(arena, row.Id);
+        if (row.ActivityId != activity_id) continue;
+        if (!truth.areaUnlocked(assets, teleport_state, row.UnLockCondition)) continue;
+        try areas.append(arena, row.Id);
     }
 
     var soar_levels: std.ArrayList(pb.SoarLevelPlayInfo) = .empty;
@@ -528,8 +511,8 @@ pub fn buildMapTravelData(
         if (ActivityExtraInfo.containsId(seen_plays.items, row.LevelPlayId)) continue;
         try seen_plays.append(arena, row.LevelPlayId);
         const progress = challengeProgressFor(state, row.LevelPlayId);
-        const max_config_score = maxScoreForPlay(.map_travel, assets, row.LevelPlayId);
-        const history_score = if (progress) |p| @max(p.history_score, max_config_score) else max_config_score;
+        // HistorySoarScore is the player's own best score, never the target.
+        const history_score: i32 = if (progress) |p| p.history_score else 0;
         const receive_ids: std.ArrayList(i32) = if (progress) |p| try copyIds(arena, p.receive_ids) else .empty;
         try soar_levels.append(arena, .{
             .SoarLevelPlatId = row.LevelPlayId,

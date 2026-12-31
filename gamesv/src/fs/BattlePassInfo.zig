@@ -65,7 +65,7 @@ pub fn addExp(info: *BattlePassInfo, amount: i32, level_up_exp: i32, level_limit
     if (amount <= 0) return;
     if (level_up_exp <= 0 or info.level >= level_limit) return;
 
-    info.exp += amount;
+    info.exp = info.exp +| amount;
     while (info.level < level_limit and info.exp >= level_up_exp) {
         info.exp -= level_up_exp;
         info.level += 1;

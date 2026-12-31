@@ -83,7 +83,7 @@ pub fn pushRoleInfoNotifyForRoles(
     }
 }
 
-fn pushAttributeChange(
+pub fn pushAttributeChange(
     txn: anytype,
     alloc: mem.Alloc,
     entity_id: i64,
@@ -91,8 +91,10 @@ fn pushAttributeChange(
     io: std.Io,
 ) !void {
     var attrs: std.ArrayList(pb.GameplayAttributeData) = .empty;
-    inline for (comptime std.meta.fields(pb.EAttributeType), 0..) |field, index| {
-        if (index >= attr_comp.attributes.len) break;
+    inline for (comptime std.meta.fields(pb.EAttributeType)) |field| {
+        if (field.value < 0) continue;
+        const index: usize = @intCast(field.value);
+        if (index >= attr_comp.attributes.len) continue;
         try attrs.append(alloc.arena, Attributes.gameplayAttributeData(
             @field(pb.EAttributeType, field.name),
             attr_comp.attributes[index],

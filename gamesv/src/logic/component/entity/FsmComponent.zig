@@ -34,6 +34,7 @@ tag_parents: *const GameplayTagParentTable = &GameplayTagParentTable.init,
 runtime_nodes: []FsmNode = &.{},
 pass_pool: []ConditionKey = &.{},
 tags: []TagCount = &.{},
+tag_deltas: std.ArrayList(FsmTypes.TagDelta) = .empty,
 lifecycle_effects: std.ArrayList(LifecycleEffect) = .empty,
 lifecycle_effects_pending: bool = false,
 lifecycle_recheck_requested: bool = false,
@@ -52,7 +53,17 @@ pub fn deinit(comp: *Component, gpa: mem.Allocator) void {
     gpa.free(comp.runtime_nodes);
     gpa.free(comp.pass_pool);
     gpa.free(comp.tags);
+    comp.tag_deltas.deinit(gpa);
     comp.lifecycle_effects.deinit(gpa);
+}
+
+pub fn recordTagDelta(comp: *Component, gpa: mem.Allocator, id: i64, old_count: i32, new_count: i32) !void {
+    if (old_count == new_count) return;
+    try comp.tag_deltas.append(gpa, .{ .id = id, .old_count = old_count, .new_count = new_count });
+}
+
+pub fn clearTagDeltas(comp: *Component) void {
+    comp.tag_deltas.clearRetainingCapacity();
 }
 
 pub fn toProto(comp: Component, arena: mem.Allocator, assets: *const Assets) !pb.EntityFsmComponentPb {
@@ -63,9 +74,6 @@ pub fn fromAiBaseId(ai_id: ?i32, assets: *const Assets) ?Component {
     return ConfigLoader.fromAiBaseId(Component, ai_id, assets);
 }
 
-/// Same as fromAiBaseId, but falls back to SM_Common when the AiBase's own
-/// state machine is not registered. Spawn path only: a monster with a broken
-/// AiBase should still get a runnable common graph rather than no AI at all.
 pub fn fromAiBaseIdWithFallback(ai_id: ?i32, assets: *const Assets) ?Component {
     const graph = ConfigLoader.findAiStateMachineGraphWithFallback(ai_id, assets) orelse return null;
     return .{
@@ -74,12 +82,12 @@ pub fn fromAiBaseIdWithFallback(ai_id: ?i32, assets: *const Assets) ?Component {
     };
 }
 
-pub fn diagnoseAiBaseId(ai_id: i32, assets: *const Assets) ?ConfigLoader.AiGraphMiss {
-    return ConfigLoader.diagnoseAiBaseId(ai_id, assets);
-}
-
 pub fn hasUsableAiBaseId(ai_id: ?i32, assets: *const Assets) bool {
     return ConfigLoader.hasUsableAiBaseId(ai_id, assets);
+}
+
+pub fn diagnoseAiBaseId(ai_id: i32, assets: *const Assets) ?ConfigLoader.AiGraphMiss {
+    return ConfigLoader.diagnoseAiBaseId(ai_id, assets);
 }
 
 pub fn fromStateMachineId(id: []const u8, assets: *const Assets) !Component {
@@ -112,6 +120,8 @@ pub fn initRuntime(comp: *Component, gpa: mem.Allocator, now_ms: i64) !void {
         comp.runtime_nodes = &.{};
         gpa.free(comp.tags);
         comp.tags = &.{};
+        comp.tag_deltas.deinit(gpa);
+        comp.tag_deltas = .empty;
         comp.lifecycle_effects.deinit(gpa);
         comp.lifecycle_effects = .empty;
         comp.event = null;

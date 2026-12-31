@@ -1,0 +1,6 @@
+Id: i32,
+Type: i32 = 0,
+ActivityId: i32 = 0,
+Wide: i32 = 0,
+Size: []const i32 = &.{},
+CanOrganize: i32 = 0,

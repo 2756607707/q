@@ -510,6 +510,7 @@ pub fn resetRoles(
     role_ids: ?[]const i32,
     buff_timers: *BuffTimerScheduler,
     now_ms: i64,
+    mechas: Scene.Query(&.{ Scene.Entity, *Scene.Entity.MechaComponent, *Scene.Entity.ConfigComponent, *Scene.Entity.PlayerIDComponent }),
     io: std.Io,
 ) !void {
     const log = std.log.scoped(.reset_formation);
@@ -521,7 +522,9 @@ pub fn resetRoles(
         return;
     };
 
-    const formation = &scene.formation_info.formations[@intCast(scene.formation_info.cur_formation)];
+    const cur_idx = std.math.cast(usize, scene.formation_info.cur_formation) orelse return;
+    if (cur_idx >= scene.formation_info.formations.len) return;
+    const formation = &scene.formation_info.formations[cur_idx];
 
     var removed_entity_ids: std.ArrayList(i64) = .empty;
     for (formation.*.roles) |maybe_role| {
@@ -636,6 +639,16 @@ pub fn resetRoles(
         try fight_role_infos.append(alloc.gpa, .{
             .RoleId = slot.role_id,
             .EntityId = slot.entity_id,
+            .OnStageWithoutControl = false,
+        });
+    }
+    var it = mechas.iterator;
+    while (it.next()) |comps| {
+        const entity: Scene.Entity, _, const config: *Scene.Entity.ConfigComponent, const player_id: *Scene.Entity.PlayerIDComponent = comps;
+        if (player_id.id != scene.player_id) continue;
+        try fight_role_infos.append(alloc.gpa, .{
+            .RoleId = config.config_id,
+            .EntityId = entity.net_id,
             .OnStageWithoutControl = false,
         });
     }

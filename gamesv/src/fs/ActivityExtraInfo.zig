@@ -237,14 +237,14 @@ pub fn withMoonSignInGrandReward(
 }
 
 pub fn dailyAdventureState(info: ActivityExtraInfo, day_key: i64) DailyAdventureSnapshot {
-    if (info.daily_adventure_day_key == day_key) {
-        return .{
-            .day_key = day_key,
-            .claimed_task_ids = info.daily_adventure_claimed_task_ids,
-            .claimed_point_ids = info.daily_adventure_claimed_point_ids,
-        };
-    }
-    return .{ .day_key = day_key };
+    // Daily tasks reset every day, but point rewards are one-time claims for
+    // the whole activity: task points (item 13) accumulate across days.
+    var snapshot: DailyAdventureSnapshot = .{
+        .day_key = day_key,
+        .claimed_point_ids = info.daily_adventure_claimed_point_ids,
+    };
+    if (info.daily_adventure_day_key == day_key) snapshot.claimed_task_ids = info.daily_adventure_claimed_task_ids;
+    return snapshot;
 }
 
 pub fn withDailyAdventureTaskClaimed(
@@ -257,7 +257,6 @@ pub fn withDailyAdventureTaskClaimed(
     if (info.daily_adventure_day_key != day_key) {
         next.daily_adventure_day_key = day_key;
         next.daily_adventure_claimed_task_ids = &.{};
-        next.daily_adventure_claimed_point_ids = &.{};
     }
     const base: []const i32 = if (info.daily_adventure_day_key == day_key) info.daily_adventure_claimed_task_ids else &.{};
     next.daily_adventure_claimed_task_ids = try appendUnique(arena, base, task_id);
@@ -274,10 +273,8 @@ pub fn withDailyAdventurePointClaimed(
     if (info.daily_adventure_day_key != day_key) {
         next.daily_adventure_day_key = day_key;
         next.daily_adventure_claimed_task_ids = &.{};
-        next.daily_adventure_claimed_point_ids = &.{};
     }
-    const base: []const i32 = if (info.daily_adventure_day_key == day_key) info.daily_adventure_claimed_point_ids else &.{};
-    next.daily_adventure_claimed_point_ids = try appendUnique(arena, base, reward_id);
+    next.daily_adventure_claimed_point_ids = try appendUnique(arena, info.daily_adventure_claimed_point_ids, reward_id);
     return next;
 }
 

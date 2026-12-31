@@ -16,6 +16,7 @@ const shared = @import("shared.zig");
 const BuffTimerScheduler = @import("../../../logic/schedulers/BuffTimerScheduler.zig");
 
 const visionEquipGroupList = shared.visionEquipGroupList;
+const phantomEquipGroupList = shared.phantomEquipGroupList;
 const changedEquipInfoList = shared.changedEquipInfoList;
 const pushRolePropUpdate = shared.pushRolePropUpdate;
 const refreshRoleEntities = shared.refreshRoleEntities;
@@ -75,6 +76,7 @@ pub fn onApplyVisionGroupRequest(
         *Entity.AttributeComponent,
         *Entity.FightBuffComponent,
     }),
+    mechas: Scene.Query(&.{ Scene.Entity, *Scene.Entity.MechaComponent, *Scene.Entity.ConfigComponent, *Scene.Entity.PlayerIDComponent }),
     buff_timers: *BuffTimerScheduler,
     io: std.Io,
 ) !void {
@@ -153,7 +155,7 @@ pub fn onApplyVisionGroupRequest(
 
     try PlayerEchoComponent.saveAll(alloc.gpa, fs, echo_comp.player_id, echo_comp.echo_map);
     try pushRolePropUpdate(txn, alloc, assets, role_comp, echo_comp, weapon_comp, changed_roles, io);
-    try refreshRoleEntities(txn, alloc, fs, assets, scene, role_comp, echo_comp, weapon_comp, query, changed_roles, buff_timers, io, now_ms);
+    try refreshRoleEntities(txn, alloc, fs, assets, scene, role_comp, echo_comp, weapon_comp, query, mechas, changed_roles, buff_timers, io, now_ms);
 
     txn.respond(.{
         .ErrorCode = .Success,
@@ -188,25 +190,33 @@ pub fn onPutVisionGroupToTopRequest(
 }
 
 pub fn onChangeVisionGroupNameRequest(
-    txn: *Transaction(pb.ChangeVisionGroupNameRequest),
+    txn: *Transaction(pb.ChangePhantomEquipGroupNameRequest),
     alloc: mem.Alloc,
     fs: *FileSystem,
     echo_comp: *PlayerEchoComponent,
 ) !void {
+    // 4.0 renamed ChangeVisionGroupName(.*) to ChangePhantomEquipGroupName(.*);
+    // the request keeps RoleId/Index/Name at #2/#4/#7 and the response's
+    // VisionEquipList (#15) became PhantomEquipGroupInfos (same 2 fields).
     if (txn.message.Index < 0 or txn.message.Index >= echo_comp.preset_info.groups.len) {
         txn.respond(.{ .ErrorCode = .ErrVisionSkillSlotNotFound });
         return;
     }
+    if (txn.message.Name.len > 64) {
+        txn.respond(.{ .ErrorCode = .ErrPhantomSettingNameLength });
+        return;
+    }
     const index: usize = @intCast(txn.message.Index);
+    const next_name = try alloc.gpa.dupe(u8, txn.message.Name);
     if (echo_comp.preset_info.groups[index].name.len != 0) {
         alloc.gpa.free(echo_comp.preset_info.groups[index].name);
     }
-    echo_comp.preset_info.groups[index].name = try alloc.gpa.dupe(u8, txn.message.Name);
+    echo_comp.preset_info.groups[index].name = next_name;
     try PlayerEchoComponent.savePresets(alloc.gpa, fs, echo_comp.player_id, echo_comp.preset_info);
 
     txn.respond(.{
         .ErrorCode = .Success,
-        .VisionEquipList = try visionEquipGroupList(echo_comp, alloc.arena),
+        .PhantomEquipGroupInfos = try phantomEquipGroupList(echo_comp, alloc.arena),
     });
 }
 
@@ -237,6 +247,7 @@ fn appendVisionGroup(
     slots: [5]i32,
 ) !void {
     const new_groups = try gpa.alloc(EchoInfo.VisionGroup, echo_comp.preset_info.groups.len + 1);
+    errdefer gpa.free(new_groups);
     @memcpy(new_groups[0..echo_comp.preset_info.groups.len], echo_comp.preset_info.groups);
     new_groups[echo_comp.preset_info.groups.len] = .{
         .incr_id = incr_id,
@@ -253,14 +264,13 @@ fn removeVisionGroup(
     echo_comp: *PlayerEchoComponent,
     index: usize,
 ) !void {
-    if (echo_comp.preset_info.groups[index].name.len != 0) {
-        gpa.free(echo_comp.preset_info.groups[index].name);
-    }
-
     const new_groups = try gpa.alloc(EchoInfo.VisionGroup, echo_comp.preset_info.groups.len - 1);
     @memcpy(new_groups[0..index], echo_comp.preset_info.groups[0..index]);
     @memcpy(new_groups[index..], echo_comp.preset_info.groups[index + 1 ..]);
 
+    if (echo_comp.preset_info.groups[index].name.len != 0) {
+        gpa.free(echo_comp.preset_info.groups[index].name);
+    }
     if (echo_comp.preset_info.groups.len != 0) gpa.free(echo_comp.preset_info.groups);
     echo_comp.preset_info.groups = new_groups;
 }

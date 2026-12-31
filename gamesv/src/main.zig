@@ -17,10 +17,6 @@ const Args = struct {
 fn init(gpa: Allocator, io: Io, cmd_args: std.process.Args) u8 {
     const log = std.log.scoped(.init);
 
-    // Silent achievement paths carry no Io, so they read a cached timestamp.
-    // Seed it before any player can connect, or a cold start stamps 1970.
-    @import("logic/helpers/achievement.zig").seedClock(io);
-
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();
     const sliced_args = cmd_args.toSlice(arena.allocator()) catch |err| {
@@ -51,6 +47,10 @@ fn init(gpa: Allocator, io: Io, cmd_args: std.process.Args) u8 {
     };
 
     defer fs.deinit();
+    fs.recoverRewards() catch |err| {
+        log.err("cannot recover interrupted rewards: {t}", .{err});
+        return 1;
+    };
 
     var net_future = network.bind(io, gpa, &fs, &assets, bind_address) catch return 1; // TODO: retry with a timeout?
     defer net_future.cancel(io);

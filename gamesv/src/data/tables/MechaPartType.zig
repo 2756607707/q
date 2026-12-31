@@ -1,0 +1,5 @@
+Id: i32,
+Name: []const u8,
+Icon: []const u8,
+IconTexture: []const u8,
+UiSocketName: []const u8,

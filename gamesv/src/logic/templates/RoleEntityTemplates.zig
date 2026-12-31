@@ -3,6 +3,7 @@ const mem = @import("../../mem.zig");
 const PlayerRoleComponent = @import("../component/player/PlayerRoleComponent.zig");
 const PlayerWeaponComponent = @import("../component/player/PlayerWeaponComponent.zig");
 const PlayerEchoComponent = @import("../component/player/PlayerEchoComponent.zig");
+const PlayerMechaComponent = @import("../component/player/PlayerMechaComponent.zig");
 const Assets = @import("../../data/Assets.zig");
 const FileSystem = @import("common").FileSystem;
 const Entity = Scene.Entity;
@@ -13,6 +14,8 @@ const incr = @import("../../fs/incr.zig");
 const BuffAdditionEntry = @import("../../logic/events.zig").BuffAdditionEntry;
 const CosmeticsHelper = @import("../helpers/cosmetics.zig");
 const RoleStats = @import("../helpers/role_stats.zig");
+const RoleInfo = @import("../../fs/RoleInfo.zig");
+const WeaponItem = @import("../../fs/WeaponItem.zig");
 
 const buffListFromIds = @import("../../data/tables/Buff.zig").buffListFromIds;
 
@@ -89,6 +92,7 @@ pub fn createConcomitantEntity(
     scene: *Scene,
     alloc: mem.Alloc,
     player_id: i32,
+    assets: *const Assets,
     role_comp: *PlayerRoleComponent,
     instance_dungeon: Assets.DataTables.InstanceDungeon,
     summon_cfg: Assets.DataTables.SummonCfg,
@@ -96,7 +100,14 @@ pub fn createConcomitantEntity(
     role: i32,
     summoner_id: i64,
 ) !Entity {
-    const role_info = role_comp.role_map.getPtr(role).?;
+    var transient_role: ?RoleInfo = null;
+    defer if (transient_role) |owned| owned.deinit(alloc.gpa);
+    const role_info = role_comp.role_map.getPtr(role) orelse blk: {
+        // BindToRole 7101 is a hidden mecha role that players never own in
+        // role_map; synthesize its stats row instead of force-unwrapping.
+        transient_role = try RoleInfo.createFresh(alloc.gpa, assets, role);
+        break :blk &transient_role.?;
+    };
 
     var born_buffs = try buffListFromIds(alloc.gpa, summon_cfg.BornBuffId);
     defer born_buffs.deinit(alloc.gpa);
@@ -331,9 +342,9 @@ pub fn createRoleEntity(
     instance_dungeon: Assets.DataTables.InstanceDungeon,
     role: i32,
 ) !Entity {
-    const role_info = role_comp.role_map.getPtr(role).?;
+    const role_info = role_comp.role_map.getPtr(role) orelse return error.RoleNotOwned;
 
-    const weapon = weapon_comp.weapon_map.get(role_info.weapon) orelse unreachable;
+    const weapon = weapon_comp.weapon_map.get(role_info.weapon) orelse return error.WeaponNotOwned;
     var role_base_buffs = try assets.tables.getRoleAutoBuffs(role, weapon, role_info.skill_branch, alloc.gpa);
     defer role_base_buffs.deinit(alloc.gpa);
 
@@ -355,6 +366,7 @@ pub fn createRoleEntity(
         role_info.role_skin_id,
         alloc.gpa,
     );
+    errdefer alloc.gpa.free(ornament_ids);
 
     // ornaments!!!!
     var ornament_buffs = try CosmeticsHelper.buildOrnamentBuffsForIds(assets, ornament_ids, alloc.gpa);
@@ -374,7 +386,8 @@ pub fn createRoleEntity(
 
     const ornament_born_buff_ids = try CosmeticsHelper.buildOrnamentBornBuffIdsForIds(assets, ornament_ids, alloc.gpa);
 
-    const formation = scene.formation_info.formations[@intCast(scene.formation_info.cur_formation)];
+    const cur_idx = std.math.cast(usize, scene.formation_info.cur_formation) orelse 0;
+    const formation = scene.formation_info.formations[if (cur_idx < scene.formation_info.formations.len) cur_idx else 0];
     const is_cur_role = formation.cur_role == role;
     const be_hit_state_machine = Assets.DataTables.RoleBeHitMap.stateMachineName(
         assets.tables.role_be_hit_map.getDataById(role),
@@ -382,6 +395,11 @@ pub fn createRoleEntity(
 
     const role_snapshot = try RoleStats.buildSnapshot(alloc.gpa, assets, role_comp, weapon_comp, echo_comp, role);
     defer role_snapshot.deinit(alloc.gpa);
+    var role_attributes = try Entity.AttributeComponent.createWithIncrements(role_snapshot.base_props, role_snapshot.add_props);
+    if (instance_dungeon.InstType == 1) {
+        const cap = role_attributes.attributes[@intFromEnum(pb.EAttributeType.EnergyMax)].current;
+        role_attributes.attributes[@intFromEnum(pb.EAttributeType.Energy)].current = std.math.clamp(role_info.world_energy, 0, cap);
+    }
 
     const entity = try scene.spawn(alloc.gpa, fs, .{
         Entity.PlayerBattleBinder{
@@ -411,7 +429,7 @@ pub fn createRoleEntity(
         Entity.PlayerIDComponent{ .id = player_id },
         Entity.ActorVisibleMarker{},
         Entity.DirectControlMarker{},
-        try Entity.AttributeComponent.createWithIncrements(role_snapshot.base_props, role_snapshot.add_props),
+        role_attributes,
         Entity.ConcomitantComponent{},
         Entity.PassiveGaSkillComponent{},
         try Entity.FsmComponent.fromStateMachineId(be_hit_state_machine, assets),
@@ -547,6 +565,7 @@ pub fn createRoleEntity(
                 scene,
                 alloc,
                 player_id,
+                assets,
                 role_comp,
                 instance_dungeon,
                 summon_cfg,
@@ -588,13 +607,16 @@ pub fn createRoleEntity(
     var passive_skills: std.ArrayList(pb.SkillComponentPb) = .empty;
     defer passive_skills.deinit(alloc.gpa);
 
-    var role_str_buf: [4]u8 = undefined;
-    const role_str = std.fmt.bufPrint(&role_str_buf, "{d}", .{role}) catch unreachable;
+    var role_str_buf: [16]u8 = undefined;
+    // Role ids are shorter than skill ids (a 10-digit skill id follows the
+    // role prefix), so 16 bytes covers any i32; a failure must not panic a
+    // live server, it only skips the passive-skill prefix match.
+    const role_str: []const u8 = std.fmt.bufPrint(&role_str_buf, "{d}", .{role}) catch "";
 
     for (assets.tables.entity_skill_preload.items) |entry| {
-        var skill_str_buf: [10]u8 = undefined;
+        var skill_str_buf: [16]u8 = undefined;
         const skill_str = std.fmt.bufPrint(&skill_str_buf, "{d}", .{entry.SkillId}) catch continue;
-        if (!std.mem.startsWith(u8, skill_str, role_str)) continue;
+        if (role_str.len == 0 or !std.mem.startsWith(u8, skill_str, role_str)) continue;
         try appendPassiveSkill(alloc.gpa, &passive_skills, entry.SkillId);
     }
 
@@ -642,4 +664,181 @@ pub fn createRoleEntity(
     try storage.save(alloc.arena, fs, player_id, scene.instance_id);
 
     return entity;
+}
+
+pub fn createMechaEntity(
+    fs: *FileSystem,
+    scene: *Scene,
+    alloc: mem.Alloc,
+    player_id: i32,
+    assets: *const Assets,
+    role_comp: *PlayerRoleComponent,
+    weapon_comp: *PlayerWeaponComponent,
+    echo_comp: *PlayerEchoComponent,
+    mecha_comp: *PlayerMechaComponent,
+    instance_dungeon: Assets.DataTables.InstanceDungeon,
+) !struct { Entity, i32 } {
+    const mecha_info = mecha_comp.info;
+    const model_id = mecha_info.equipped_model;
+    const model = assets.tables.mecha_model.getDataById(model_id) orelse return error.MechaModelNotFound;
+    const suit = for (mecha_info.suits) |s| {
+        if (s.model_id == model_id) break s;
+    } else return error.MechaSuitNotFound;
+
+    const role = model.BindToRole;
+    const role_config = assets.tables.role_info.getDataById(role) orelse return error.MechaRoleNotOwned;
+
+    var transient_role: ?RoleInfo = null;
+    defer if (transient_role) |owned| owned.deinit(alloc.gpa);
+    var transient_weapon_map: std.array_hash_map.Auto(i32, WeaponItem) = .empty;
+    defer transient_weapon_map.deinit(alloc.gpa);
+    var transient_weapon_comp: PlayerWeaponComponent = .{
+        .player_id = player_id,
+        .weapon_map = .empty,
+    };
+    var using_transient = false;
+
+    const owned_role = role_comp.role_map.getPtr(role);
+    const role_info: *const RoleInfo = blk: {
+        if (owned_role) |owned| {
+            if (owned.weapon != 0 and weapon_comp.weapon_map.get(owned.weapon) != null) break :blk owned;
+        }
+        using_transient = true;
+        transient_role = try RoleInfo.createFresh(alloc.gpa, assets, role);
+        var weapon_incr: i32 = 0;
+        if (role_config.InitWeaponItemId > 0) {
+            weapon_incr = 1;
+            try transient_weapon_map.put(alloc.gpa, weapon_incr, .{
+                .id = role_config.InitWeaponItemId,
+                .func_value = WeaponItem.defaultFuncValue(assets, role_config.InitWeaponItemId),
+                .level = 1,
+                .exp = 0,
+                .breach = 0,
+                .reson_level = 1,
+                .role_id = role,
+            });
+        }
+        transient_role.?.weapon = weapon_incr;
+        transient_weapon_comp.weapon_map = transient_weapon_map;
+        break :blk &transient_role.?;
+    };
+    const weapon_source: *PlayerWeaponComponent = if (using_transient) &transient_weapon_comp else weapon_comp;
+    const weapon = if (role_info.weapon != 0) weapon_source.weapon_map.get(role_info.weapon) else null;
+    if (weapon == null) return error.MechaWeaponNotFound;
+
+    var role_base_buffs = try assets.tables.getRoleAutoBuffs(role, weapon.?, role_info.skill_branch, alloc.gpa);
+    defer role_base_buffs.deinit(alloc.gpa);
+
+    for (suit.parts) |part_id| {
+        const part = assets.tables.mecha_part.getDataById(part_id) orelse continue;
+        for (part.Buffs) |buff_id| {
+            try role_base_buffs.append(alloc.gpa, .{ .id = buff_id, .is_active = true });
+        }
+    }
+
+    const be_hit_state_machine = Assets.DataTables.RoleBeHitMap.stateMachineName(
+        assets.tables.role_be_hit_map.getDataById(role),
+    );
+
+    var role_snapshot = if (using_transient)
+        try RoleStats.buildTransientSnapshot(alloc.gpa, assets, role, role_info, weapon_source, echo_comp)
+    else
+        try RoleStats.buildSnapshot(alloc.gpa, assets, role_comp, weapon_comp, echo_comp, role);
+    defer role_snapshot.deinit(alloc.gpa);
+
+    var paints: std.ArrayList(Entity.MechaComponent.MechaPartPaint) = .empty;
+    defer paints.deinit(alloc.gpa);
+    for (suit.part_paints) |entry| {
+        switch (entry.paint) {
+            .none => {},
+            .dye => |colors| try paints.append(alloc.gpa, .{
+                .MechaPaint = .{ .Dye = .{ .ZoneColors = try alloc.gpa.dupe(i32, colors) } },
+                .PartId = entry.part_id,
+            }),
+            .chroma => |id| try paints.append(alloc.gpa, .{
+                .MechaPaint = .{ .Chroma = .{ .ChromaId = id } },
+                .PartId = entry.part_id,
+            }),
+        }
+    }
+
+    const entity = try scene.spawn(alloc.gpa, fs, .{
+        Entity.ConfigComponent{
+            .camp = 0,
+            .state = .default,
+            .entity_type = .player,
+            .entity_sub_type = .mecha,
+            .config_type = .character,
+            .config_id = role,
+        },
+        Entity.FightBuffComponent{},
+        Entity.PositionComponent{
+            .location = .{
+                scene.instance.players[0].location[0],
+                scene.instance.players[0].location[1],
+                scene.instance.players[0].location[2],
+            },
+            .rotation = .{
+                scene.instance.players[0].rotation[0],
+                scene.instance.players[0].rotation[1],
+                scene.instance.players[0].rotation[2],
+            },
+        },
+        Entity.PlayerIDComponent{ .id = player_id },
+        Entity.ActorVisibleMarker{},
+        Entity.DirectControlMarker{},
+        try Entity.AttributeComponent.createWithIncrements(role_snapshot.base_props, role_snapshot.add_props),
+        Entity.VehicleComponent{},
+        Entity.MechaComponent{
+            .driver = role,
+            .suit = .{
+                .ModelId = model_id,
+                .Parts = try alloc.gpa.dupe(i32, suit.parts),
+                .PartPaints = try alloc.gpa.dupe(Entity.MechaComponent.MechaPartPaint, paints.items),
+            },
+        },
+        Entity.ConcomitantComponent{},
+        Entity.PassiveGaSkillComponent{},
+        try Entity.FsmComponent.fromStateMachineId(be_hit_state_machine, assets),
+        Entity.VisionSkillComponent{
+            .vision_skills = &.{},
+        },
+        Entity.EquipComponent{
+            .weapon_id = weapon.?.id,
+            .weapon_breach_level = weapon.?.breach,
+        },
+        Entity.LogicStateComponent{
+            .direction_state = 0,
+            .move_state = 0,
+            .position_state = 0,
+            .position_sub_state = 0,
+        },
+    });
+
+    var concomitants: std.ArrayList(Entity) = .empty;
+    defer concomitants.deinit(alloc.gpa);
+    try concomitants.append(alloc.gpa, try createConcomitantEntity(
+        fs,
+        scene,
+        alloc,
+        player_id,
+        assets,
+        role_comp,
+        instance_dungeon,
+        assets.tables.summon_cfg.getDataById(7101000).?,
+        assets.tables.template_config.getDataById(657750004).?,
+        role,
+        entity.net_id,
+    ));
+
+    const slice = scene.entities.slice();
+    const fight_buff_infos = try scene.buildFightBuffInfos(role_base_buffs, entity.net_id, alloc.gpa);
+    slice.items(.buffs)[entity.index].?.fight_buff_infos = fight_buff_infos;
+    slice.items(.concomitant)[entity.index].?.custom_entity_ids = blk: {
+        var ids = try std.ArrayListUnmanaged(i64).initCapacity(alloc.gpa, concomitants.items.len);
+        for (concomitants.items) |e| ids.appendAssumeCapacity(e.net_id);
+        break :blk try ids.toOwnedSlice(alloc.gpa);
+    };
+
+    return .{ entity, role };
 }

@@ -20,6 +20,8 @@ pub fn onLanguageSettingUpdateRequest(
     next.language = txn.message.Language;
     settings_comp.applyInfo(fs, alloc.gpa, alloc.arena, next) catch |err| {
         log.err("failed to save language setting for {d}: {t}", .{ settings_comp.player_id, err });
+        txn.respond(.{ .ErrorCode = .InternalError });
+        return;
     };
     txn.respond(.{ .ErrorCode = .Success });
 }
@@ -44,45 +46,6 @@ pub fn onInputSettingRequest(
             log.err("failed to push mobile button settings for {d}: {t}", .{ settings_comp.player_id, err });
         };
     }
-}
-
-pub fn onMobileButtonSettingUpdateRequest(
-    txn: *Transaction(pb.MobileButtonSettingUpdateRequest),
-    settings_comp: *PlayerSettingsComponent,
-    fs: *FileSystem,
-    alloc: mem.Alloc,
-    conn: *Connection,
-    io: std.Io,
-) !void {
-    var scratch_state = std.heap.ArenaAllocator.init(alloc.gpa);
-    defer scratch_state.deinit();
-    const scratch = scratch_state.allocator();
-
-    const buttons = try scratch.alloc(PlayerSettingsInfo.MobileButtonSetting, txn.message.Settings.items.len);
-    for (txn.message.Settings.items, 0..) |src, i| {
-        buttons[i] = .{
-            .Id = src.Id,
-            .Size = src.Size,
-            .Transparency = src.Transparency,
-            .ScreenX = src.ScreenX,
-            .ScreenY = src.ScreenY,
-            .ButtonLevel = src.ButtonLevel,
-            .PanelLevel = src.PanelLevel,
-        };
-    }
-
-    var next = settings_comp.info;
-    next.mobile_buttons = buttons;
-    settings_comp.applyInfo(fs, alloc.gpa, alloc.arena, next) catch |err| {
-        log.err("failed to save mobile button settings for {d}: {t}", .{ settings_comp.player_id, err });
-    };
-
-    txn.respond(.{ .ErrorCode = .Success });
-    conn.push(alloc.gpa, io, pb.SettingNotify{
-        .MobileButtonSettings = try mobileButtonsToPb(alloc.arena, settings_comp.info.mobile_buttons),
-    }) catch |err| {
-        log.err("failed to push mobile button settings for {d}: {t}", .{ settings_comp.player_id, err });
-    };
 }
 
 fn mobileButtonsToPb(
@@ -134,6 +97,8 @@ pub fn onInputSettingUpdateRequest(
     next.input = try inputFromPb(scratch, data);
     settings_comp.applyInfo(fs, alloc.gpa, alloc.arena, next) catch |err| {
         log.err("failed to save input setting for {d}: {t}", .{ settings_comp.player_id, err });
+        txn.respond(.{ .ErrorCode = .InternalError });
+        return;
     };
 
     txn.respond(.{ .ErrorCode = .Success });

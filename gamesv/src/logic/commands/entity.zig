@@ -408,23 +408,6 @@ pub const spawn = struct {
             try part.syncActiveTags(tags, alloc.gpa);
         }
 
-        // Spawn at the level row's authored transform, not on top of the player:
-        // LevelEntityConfig.Transform[0] is position (centimetres, divided by the
-        // row's scale) and [1] is rotation (×100), exactly like WorldIndex reads
-        // them for the ambient world spawn path.
-        var spawn_location: [3]f32 = scene.instance.players[0].location;
-        var spawn_rotation: [3]f32 = scene.instance.players[0].rotation;
-        if (entity_config.Transform.len >= 3) {
-            const position = entity_config.Transform[0];
-            const rotator = entity_config.Transform[1];
-            const scale = entity_config.Transform[2];
-            const sx = if (scale.X != 0) scale.X else 100.0;
-            const sy = if (scale.Y != 0) scale.Y else 100.0;
-            const sz = if (scale.Z != 0) scale.Z else 100.0;
-            spawn_location = .{ position.X / sx, position.Y / sy, position.Z / sz };
-            spawn_rotation = .{ rotator.X / 100.0, rotator.Y / 100.0, rotator.Z / 100.0 };
-        }
-
         const entity = try scene.spawn(alloc.gpa, fs, .{
             Entity.ConfigComponent{
                 .camp = final_camp,
@@ -432,12 +415,13 @@ pub const spawn = struct {
                 .config_type = spawn_base.config_type,
                 .entity_type = spawn_base.entity_type,
                 .state = spawn_base.entity_state,
+                .has_condition_listener = components_data.ConditionListenerComponent != null,
             },
             Entity.ActorVisibleMarker{},
             Entity.VisibleMarker{},
             Entity.PositionComponent{
-                .location = spawn_location,
-                .rotation = spawn_rotation,
+                .location = scene.instance.players[0].location,
+                .rotation = scene.instance.players[0].rotation,
             },
             Entity.FightBuffComponent{},
             attribute_component,
@@ -508,8 +492,8 @@ pub const spawn_map = struct {
 fn parseOptionalInt(value: ?std.json.Value) i32 {
     const raw = value orelse return 0;
     return switch (raw) {
-        .integer => |v| @intCast(v),
-        .float => |v| @intFromFloat(v),
+        .integer => |v| std.math.cast(i32, v) orelse 0,
+        .float => |v| if (std.math.isFinite(v) and v >= @as(f64, @floatFromInt(std.math.minInt(i32))) and v <= @as(f64, @floatFromInt(std.math.maxInt(i32)))) @as(i32, @intFromFloat(v)) else 0,
         .number_string => |v| std.fmt.parseInt(i32, v, 10) catch 0,
         .string => |v| std.fmt.parseInt(i32, v, 10) catch 0,
         else => 0,
@@ -530,6 +514,7 @@ pub const reset_formation = struct {
         conn: *Connection,
         alloc: mem.Alloc,
         buff_timers: *BuffTimerScheduler,
+        mechas: Scene.Query(&.{ Scene.Entity, *Scene.Entity.MechaComponent, *Scene.Entity.ConfigComponent, *Scene.Entity.PlayerIDComponent }),
         io: std.Io,
     ) !void {
         const now_ms = (std.Io.Clock.awake).now(io).toMilliseconds();
@@ -545,6 +530,7 @@ pub const reset_formation = struct {
             null,
             buff_timers,
             now_ms,
+            mechas,
             io,
         );
         try respond(events, alloc.arena, "reset formation successfully", .{});

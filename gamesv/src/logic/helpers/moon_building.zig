@@ -24,6 +24,22 @@ pub fn loadInfo(gpa: std.mem.Allocator, arena: std.mem.Allocator, fs: *FileSyste
     );
 }
 
+/// Read-only variant for hot paths (a quest/level-play tick re-runs this every
+/// 500ms): a missing save is `.{}`, never a newly written file, and the parse
+/// is owned entirely by the arena so nothing needs freeing. null means the save
+/// exists but cannot be parsed (a caller then fails closed).
+pub fn readInfo(arena: std.mem.Allocator, fs: *FileSystem, player_id: i32) ?BuildingInfo {
+    const loaded = file_util.loadZon(
+        BuildingInfo,
+        arena,
+        arena,
+        fs,
+        "player/{}/building_info",
+        .{player_id},
+    ) catch return null;
+    return loaded orelse BuildingInfo{};
+}
+
 pub fn saveInfo(fs: *FileSystem, info: BuildingInfo, arena: std.mem.Allocator, player_id: i32) !void {
     const path = try std.fmt.allocPrint(arena, "player/{}/building_info", .{player_id});
     try comp_util.saveStruct(fs, info, path, arena);
@@ -51,16 +67,16 @@ pub fn unlockSatisfied(
     return moonGate.conditionGate(assets, basic, main, side, info, row.UnlockCondition);
 }
 
-/// One HGs per Building.json row, in the client's field order:
-/// F1 = Id, F2 = Level, F3 = IsUnlock.
-pub fn snapshot(arena: std.mem.Allocator, assets: *const Assets, info: *const BuildingInfo) !std.ArrayList(pb.ActPb_HGs) {
-    var list: std.ArrayList(pb.ActPb_HGs) = .empty;
+/// One BuildingInfo per Building.json row, in the client's field order:
+/// BuildingId = Id, Level = stored level, IsUnlock = whether it was unlocked.
+pub fn snapshot(arena: std.mem.Allocator, assets: *const Assets, info: *const BuildingInfo) !std.ArrayList(pb.BuildingInfo) {
+    var list: std.ArrayList(pb.BuildingInfo) = .empty;
     try list.ensureTotalCapacity(arena, assets.tables.building.items.len);
     for (assets.tables.building.items) |row| {
         list.appendAssumeCapacity(.{
-            .F1 = row.Id,
-            .F2 = info.levelOf(row.Id),
-            .F3 = info.isUnlocked(row.Id),
+            .BuildingId = row.Id,
+            .Level = info.levelOf(row.Id),
+            .IsUnlock = info.isUnlocked(row.Id),
         });
     }
     return list;

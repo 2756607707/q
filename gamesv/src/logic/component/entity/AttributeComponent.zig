@@ -26,10 +26,13 @@ pub fn toProto(comp: Component, alloc: mem.Alloc) !pb.AttributeComponentPb {
         .RageModeId = comp.rage_mode_id,
     };
 
-    inline for (@typeInfo(pb.EAttributeType).@"enum".fields[0..ATTR_COUNT]) |field| {
+    const e = @typeInfo(pb.EAttributeType).@"enum";
+    inline for (e.fields) |field| {
+        if (field.value >= ATTR_COUNT) continue;
+
         try comp_pb.AttrData.append(alloc.arena, .{
             .AttributeType = @field(pb.EAttributeType, field.name),
-            .CurrentValue = comp.attributes[field.value].base,
+            .CurrentValue = if (field.value == @intFromEnum(pb.EAttributeType.Energy)) comp.attributes[field.value].current else comp.attributes[field.value].base,
             .WhiteValue = comp.attributes[field.value].base,
             .ValueIncrement = comp.attributes[field.value].increment,
         });
@@ -67,8 +70,20 @@ pub fn createWithIncrements(base_prop: []const i32, increments: []const i32) !Co
         attribute.* = .{
             .base = prop,
             .increment = increment,
-            .current = prop + increment,
+            .current = prop +| increment,
         };
     }
     return comp;
+}
+
+test "scene snapshot sends stored liberation energy" {
+    const a = std.testing.allocator;
+    var comp: Component = .{};
+    comp.attributes[@intFromEnum(pb.EAttributeType.Energy)].current = 4321;
+    var out = try comp.toProto(.{ .gpa = a, .arena = a });
+    defer out.AttrData.deinit(a);
+    for (out.AttrData.items) |attr| {
+        if (attr.AttributeType == .Energy) return std.testing.expectEqual(4321, attr.CurrentValue);
+    }
+    return error.MissingEnergy;
 }

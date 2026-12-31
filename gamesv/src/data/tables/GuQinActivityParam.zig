@@ -1,7 +1,0 @@
-Id: i32,
-RecommendQuestId: i32 = 0,
-RecommendQuestLinkList: []const i32 = &.{},
-RecommendQuestLabel: []const u8 = "",
-MaleMontagePaths: []const []const u8 = &.{},
-FemaleMontagePaths: []const []const u8 = &.{},
-UiCameraId: []const u8 = "",

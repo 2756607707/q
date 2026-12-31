@@ -39,17 +39,15 @@ pub fn onMonthCardRequest(
         const today = DailyResetScheduler.dayIndex(now);
         if (state.last_daily_day != today) {
             const reward = month_card.dailyReward(assets);
-            state.last_daily_day = today;
-            month_card.saveState(fs, alloc.arena, basic_comp.player_id, state) catch |err| {
-                log.err("failed to save month card state for player {d}: {t}", .{ basic_comp.player_id, err });
-                txn.respond(.{
-                    .Days = month_card.remainingDays(state, now),
-                    .IsDailyGot = false,
-                    .ErrorCode = .InternalError,
-                });
-                return;
+            var next_state = state;
+            next_state.last_daily_day = today;
+            const state_path = try std.fmt.allocPrint(alloc.arena, "player/{d}/{s}", .{ basic_comp.player_id, MonthCardState.data_path });
+            const state_save = FileSystem.Save{
+                .path = state_path,
+                .content = try @import("../../fs/file_util.zig").serializeZon(alloc.arena, next_state),
             };
-            Reward.grantItem(
+            const items = [_]Reward.Item{.{ .id = reward.item_id, .count = reward.count }};
+            Reward.grantItems(
                 fs,
                 txn.conn,
                 io,
@@ -57,14 +55,22 @@ pub fn onMonthCardRequest(
                 assets,
                 inventory_comp,
                 basic_comp,
-                reward.item_id,
-                reward.count,
+                0,
+                &items,
+                state_save,
             ) catch |err| {
-                log.err("failed to grant month card daily reward for player {d}: {t}", .{
+                log.err("failed to commit month card daily reward for player {d}: {t}", .{
                     basic_comp.player_id,
                     err,
                 });
+                txn.respond(.{
+                    .Days = month_card.remainingDays(state, now),
+                    .IsDailyGot = false,
+                    .ErrorCode = .InternalError,
+                });
+                return;
             };
+            state = next_state;
             txn.conn.push(alloc.gpa, io, month_card.buildDailyNotify(
                 reward.item_id,
                 reward.count,

@@ -16,19 +16,20 @@ pub fn init(gpa: Allocator, fs: *FileSystem, assets: *const Assets, player_id: i
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    var info = try file_util.loadZon(
+    const loaded = try file_util.loadZon(
         CosmeticInfo,
         gpa,
         arena,
         fs,
         "player/{}/{s}",
         .{ player_id, CosmeticInfo.data_path },
-    ) orelse CosmeticInfo{};
+    );
+    var info = loaded orelse CosmeticInfo{};
 
-    if (info.isEmpty()) {
+    if (loaded == null) {
         try info.addDefaults(gpa, assets);
         try save(gpa, fs, player_id, info);
-    } else if (try info.ensureDefaultPhantomSkins(gpa, assets)) {
+    } else if (!info.isEmpty() and try info.ensureDefaultPhantomSkins(gpa, assets)) {
         try save(gpa, fs, player_id, info);
     }
 

@@ -130,5 +130,4 @@ pub fn build(b: *std.Build) void {
     b.installArtifact(cfgsv);
     b.installArtifact(loginsv);
     b.installArtifact(gamesv);
-
 }

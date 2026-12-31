@@ -37,16 +37,10 @@ pub fn onGuideInfoRequest(
     txn.respond(.{ .GuideGroupFinishList = finished });
 }
 
-// 27818 -> 25835 GuideTriggerResponse {Q4n@10, lvs@6}
-// GuideController.IJt treats a non-KRs Q4n as failure: it reverts the group to
-// state 0 and opens an error tip. An omitted ErrorCode decodes as `undefined`
-// client-side (the encoder drops a null Optional), so it must be set.
 pub fn onGuideTriggerRequest(txn: *Transaction(pb.GuideTriggerRequest)) !void {
     txn.respond(.{ .ErrorCode = .Success });
 }
 
-// 22758 -> GuideFinishResponse {Q4n@10, lvs@6}
-// GuideController.FinishGuide logs "引导请求服务端完成失败" on a non-KRs Q4n.
 pub fn onGuideFinishRequest(
     txn: *Transaction(pb.GuideFinishRequest),
     guide_comp: *PlayerGuideComponent,
@@ -106,4 +100,19 @@ pub fn onIllustratedInfoRequest(
         .ErrorCode = .Success,
         .IllustratedClassList = classes,
     });
+}
+
+pub fn onIllustratedRedDotRequest(
+    txn: *Transaction(pb.IllustratedRedDotRequest),
+    illustrated_comp: *const PlayerIllustratedComponent,
+    alloc: mem.Alloc,
+) !void {
+    var result: pb.IllustratedRedDotResponse = .{};
+    for (illustrated_comp.info.records) |record| {
+        if (record.is_read or record.id <= 0) continue;
+        const kind = std.enums.fromInt(pb.IllustratedType, record.illustrated_type) orelse continue;
+        if (std.mem.indexOfScalar(pb.IllustratedType, result.RedDotList.items, kind) == null)
+            try result.RedDotList.append(alloc.arena, kind);
+    }
+    txn.respond(result);
 }

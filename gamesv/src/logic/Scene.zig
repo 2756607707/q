@@ -17,15 +17,17 @@ const Allocator = std.mem.Allocator;
 
 player_id: i32,
 instance_id: i32,
+sent_route_layer: ?i32 = null,
 instance: SceneInstance,
 formation_info: FormationInfo,
-plot_party: ?@import("helpers/PlotParty.zig") = null,
-story_interior: bool = false,
 explore_tools_info: ExploreToolsInfo,
+plot_party: ?@import("helpers/PlotParty.zig") = null,
 entities: std.MultiArrayList(EntityComponentStorage) = .empty,
 net_id_map: std.array_hash_map.Auto(i64, usize) = .empty,
 scene_time: TimeInfo = .{},
 scene_time_recover_at_ms: i64 = 0,
+entity_time_dilations: std.AutoHashMapUnmanaged(i64, f32) = .empty,
+player_need_block_ids: std.ArrayListUnmanaged(i32) = .empty,
 active_battle_entities: std.AutoHashMapUnmanaged(i64, void) = .empty,
 fsm_hate_states: std.AutoHashMapUnmanaged(i64, bool) = .empty,
 combine_relations: std.AutoHashMapUnmanaged(i64, CombineRelation) = .empty,
@@ -36,6 +38,37 @@ fsm_wakes: FsmWakeScheduler = .{},
 player_in_battle: bool = false,
 battle_state_notified: bool = false,
 battle_state_dirty: bool = false,
+energy_grants: [16]EnergyGrant = @splat(.{ .key = 0, .at_ms = 0 }),
+energy_grant_cursor: usize = 0,
+dead_entities: std.AutoHashMapUnmanaged(i64, void) = .empty,
+
+pub fn markEntityDead(scene: *Scene, gpa: Allocator, net_id: i64) !bool {
+    const entry = try scene.dead_entities.getOrPut(gpa, net_id);
+    if (entry.found_existing) return false;
+    return true;
+}
+
+pub const EnergyGrant = struct {
+    key: u64,
+    at_ms: i64,
+};
+
+pub fn energyAlreadyGranted(scene: *Scene, key: u64, now_ms: i64) bool {
+    for (scene.energy_grants) |entry| {
+        if (entry.key != key) continue;
+        const age = now_ms -| entry.at_ms;
+        if (age >= 0 and age < 1000) return true;
+    }
+    return false;
+}
+
+pub fn rememberEnergyGrant(scene: *Scene, key: u64, now_ms: i64) void {
+    scene.energy_grants[scene.energy_grant_cursor % scene.energy_grants.len] = .{
+        .key = key,
+        .at_ms = now_ms,
+    };
+    scene.energy_grant_cursor +%= 1;
+}
 
 pub const DebugSpawnRoute = struct {
     source_map_id: i32,
@@ -106,6 +139,11 @@ pub const Entity = struct {
     pub const OrnamentComponent = @import("component/entity/OrnamentComponent.zig");
     pub const CalabashSkinComponent = @import("component/entity/CalabashSkinComponent.zig");
     pub const StateTagComponent = @import("component/entity/StateTagComponent.zig");
+    pub const MechaComponent = @import("component/entity/MechaComponent.zig");
+    pub const DestructibleComponent = @import("component/entity/DestructibleComponent.zig");
+    pub const ElementalHolderStateComponent = @import("component/entity/ElementalHolderStateComponent.zig");
+    pub const ElementalFoundationStateComponent = @import("component/entity/ElementalFoundationStateComponent.zig");
+    pub const AttributeIdsComponent = @import("component/entity/AttributeIdsComponent.zig");
 
     index: usize,
     net_id: i64,
@@ -273,6 +311,9 @@ pub fn deinit(scene: *Scene, gpa: Allocator, fs: *FileSystem) void {
 
     scene.entities.deinit(gpa);
     scene.net_id_map.deinit(gpa);
+    scene.dead_entities.deinit(gpa);
+    scene.entity_time_dilations.deinit(gpa);
+    scene.player_need_block_ids.deinit(gpa);
     scene.active_battle_entities.deinit(gpa);
     scene.fsm_hate_states.deinit(gpa);
     scene.combine_relations.deinit(gpa);
@@ -723,6 +764,7 @@ fn spawnWithOptionalNetId(scene: *Scene, gpa: Allocator, fs: *FileSystem, compon
     }
 
     try scene.net_id_map.put(gpa, id, scene.entities.len);
+    _ = scene.dead_entities.remove(id);
     try scene.entities.append(gpa, storage);
     _ = try scene.refreshFsmHateAtIndex(gpa, scene.entities.len - 1, false);
     try scene.refreshSummonedFsmHate(gpa, id);
@@ -785,6 +827,8 @@ fn removeEntityState(scene: *Scene, gpa: Allocator, index: usize, net_id: i64) !
     scene.fsm_wakes.cancelEntity(net_id);
     scene.unregisterDebugSpawnRoute(net_id);
     _ = scene.active_battle_entities.remove(net_id);
+    _ = scene.dead_entities.remove(net_id);
+    _ = scene.entity_time_dilations.remove(net_id);
     scene.updateBattleState();
     var storage = scene.entities.get(index);
     storage.deinit(gpa);

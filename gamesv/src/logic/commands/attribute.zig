@@ -129,12 +129,15 @@ fn apply_attr_change(
     comptime mode: enum { max, empty, set },
     value: i32,
 ) !void {
+    const attr_type: pb.EAttributeType = std.enums.fromInt(pb.EAttributeType, attr) orelse
+        return error.InvalidAttributeType;
+    const attr_index: usize = @intCast(@intFromEnum(attr_type));
     var it = query.iterator;
     while (it.next()) |comps| {
         const entity: Scene.Entity, const config_comp: *Scene.Entity.ConfigComponent, const attr_comp: *Scene.Entity.AttributeComponent = comps;
         if (config_comp.config_id != config_id) continue;
+        if (attr_index >= attr_comp.attributes.len) return error.InvalidAttributeType;
 
-        const attr_type: pb.EAttributeType = @enumFromInt(attr);
         var attrs_for_notify: std.ArrayList(pb.GameplayAttributeData) = try .initCapacity(alloc.arena, 1);
 
         const effective_value: i32 = switch (mode) {
@@ -142,7 +145,9 @@ fn apply_attr_change(
                 const max_type = try attributes_helper.get_related_attr(attr_type, .Max, alloc.gpa) orelse {
                     break :blk 10000000;
                 };
-                break :blk attr_comp.attributes[@intCast(@intFromEnum(max_type))].current;
+                const max_index: usize = @intCast(@intFromEnum(max_type));
+                if (max_index >= attr_comp.attributes.len) break :blk 10000000;
+                break :blk attr_comp.attributes[max_index].current;
             },
             .empty => 0,
             .set => value,
@@ -150,7 +155,7 @@ fn apply_attr_change(
 
         _ = try attributes_helper.change_attr(attr_comp, attr_type, .Override, .Current, effective_value, alloc);
         try scene.markFsmDirty(alloc.gpa, entity.net_id, Scene.Entity.FsmComponent.WakeReason.attribute);
-        try attrs_for_notify.append(alloc.arena, .{ .CurrentValue = attr_comp.attributes[@intCast(attr)].current, .AttributeType = attr_type });
+        try attrs_for_notify.append(alloc.arena, .{ .CurrentValue = attr_comp.attributes[attr_index].current, .AttributeType = attr_type });
 
         try notify.Data.append(alloc.arena, .{ .Message = .{
             .CombatNotifyData = .{

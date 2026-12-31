@@ -1,0 +1,5 @@
+Id: i32,
+ActivityId: i32 = 0,
+MaxCount: i32 = 0,
+IsDefault: bool = false,
+SortIndex: i32 = 0,

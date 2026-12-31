@@ -88,36 +88,3 @@ pub fn onRoleDevelopConfigRequest(
         .ErrorCode = .Success,
     });
 }
-
-pub fn onRoleUpdateDevelopTargetRequest(
-    txn: *Transaction(pb.RoleUpdateDevelopTargetRequest),
-    alloc: mem.Alloc,
-    fs: *FileSystem,
-    assets: *const Assets,
-    role_comp: *PlayerRoleComponent,
-    io: std.Io,
-) !void {
-    var info = role_comp.develop_info;
-    const role_id = txn.message.RoleId;
-    if (role_id == 0 or assets.tables.role_info.getDataById(role_id) != null) {
-        info.role_id = role_id;
-        info.plan_id = txn.message.PlanId;
-        info.first_vision_monster_id = txn.message.FirstVisionMonsterId;
-    }
-    const path = try std.fmt.allocPrint(alloc.arena, "player/{}/{s}", .{ role_comp.player_id, RoleDevelopInfo.data_path });
-    comp_util.saveStruct(fs, info, path, alloc.arena) catch |err| {
-        log.err("failed to save role develop info for {d}: {t}", .{ role_comp.player_id, err });
-        txn.respond(.{ .ErrorCode = .InternalError });
-        return;
-    };
-    role_comp.develop_info = info;
-
-    txn.respond(.{ .ErrorCode = .Success });
-    txn.conn.push(alloc.gpa, io, pb.RoleUpdateDevelopTargetNotify{
-        .RoleId = info.role_id,
-        .PlanId = info.plan_id,
-        .FirstVisionMonsterId = info.first_vision_monster_id,
-    }) catch |err| {
-        log.err("failed to push role develop target notify for {d}: {t}", .{ role_comp.player_id, err });
-    };
-}

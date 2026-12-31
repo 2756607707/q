@@ -8,8 +8,43 @@ const Entity = Scene.Entity;
 const mem = @import("../../mem.zig");
 const Connection = @import("../../network/Connection.zig");
 const BuffTimerScheduler = @import("../schedulers/BuffTimerScheduler.zig");
-const attributes = @import("../helpers/attributes.zig");
 const buff_helper = @import("../helpers/buff.zig");
+const attributes = @import("../helpers/attributes.zig");
+const PlayerQuestComponent = @import("../component/player/PlayerQuestComponent.zig");
+
+/// True for the player's own character (net id) or any entity it owns. The
+/// `player_buff:<id>` mirror is keyed to the player, so only removals from
+/// these entities may clear it.
+fn isPlayerBattleEntity(scene: *Scene, entity_id: i64) bool {
+    const pid: i64 = @intCast(scene.player_id);
+    if (entity_id == pid) return true;
+    const index = scene.net_id_map.get(entity_id) orelse return false;
+    const owner = scene.entities.slice().items(.player_id)[index] orelse return false;
+    return owner.id == scene.player_id;
+}
+
+/// Clears the quest-var mirror `player_buff:<id>` for buff ids that just left
+/// the player's own battle entity. Both removal channels funnel here so a
+/// timed buff cannot leave a stale "still has it" flag behind (the add side
+/// writes 1 in network/handlers/buff.zig; without this the HasBuff gates in
+/// LevelPlayNodeData would stay true after expiry).
+fn clearPlayerBuffMirror(
+    alloc: mem.Alloc,
+    scene_ref: ?*Scene,
+    quest_comp: *PlayerQuestComponent,
+    net_id: i64,
+    buff_ids: []const i64,
+) void {
+    if (buff_ids.len == 0) return;
+    const scene = scene_ref orelse return;
+    if (!isPlayerBattleEntity(scene, net_id)) return;
+    for (buff_ids) |buff_id| {
+        var key_buf: [64]u8 = undefined;
+        if (std.fmt.bufPrint(&key_buf, "player_buff:{d}", .{buff_id})) |key| {
+            quest_comp.info.setVar(alloc.gpa, 3, key, 0, 0, 0, false, "") catch {};
+        } else |_| {}
+    }
+}
 
 pub fn removeBuffFromEntity(
     event: EventQueue.Dequeue(.buff_removal),
@@ -18,6 +53,8 @@ pub fn removeBuffFromEntity(
     alloc: mem.Alloc,
     buff_timers: *BuffTimerScheduler,
     query: Scene.Query(&.{ *Entity.FightBuffComponent, ?*Entity.AttributeComponent }),
+    scene_ref: ?*Scene,
+    quest_comp: *PlayerQuestComponent,
     io: std.Io,
 ) !void {
     const log = std.log.scoped(.buff_removal);
@@ -27,6 +64,22 @@ pub fn removeBuffFromEntity(
         }
         return;
     };
+    // The quest-var mirror `player_buff:<id>` is written once on add and never
+    // cleared by this path, so a story gate on HasBuff would keep seeing a
+    // timed buff after it expired (buff_removal is the only channel the timer,
+    // FSM and tag removals all funnel through). Capture the ids before the
+    // rows go away, then clear the mirror under the same player check the add
+    // side uses.
+    var player_buff_ids: [32]i64 = undefined;
+    var player_buff_len: usize = 0;
+    for (event.data.handle_ids) |handle_id| {
+        if (item[0].getByHandleId(handle_id)) |info| {
+            if (info.BuffId != 0 and player_buff_len < player_buff_ids.len) {
+                player_buff_ids[player_buff_len] = info.BuffId;
+                player_buff_len += 1;
+            }
+        }
+    }
     const combat_common: pb.CombatCommon = .{ .EntityId = event.data.entity.net_id };
     var notify: pb.CombatReceivePackNotify = .{};
     var committed = false;
@@ -73,6 +126,11 @@ pub fn removeBuffFromEntity(
     }
     committed = true;
 
+    // Clear the quest-var mirror for every buff that really left the player's
+    // own battle entity. The add side (network/handlers/buff.zig) only writes
+    // under the same ownership test, so a monster buff must not touch it.
+    clearPlayerBuffMirror(alloc, scene_ref, quest_comp, event.data.entity.net_id, player_buff_ids[0..player_buff_len]);
+
     try conn.push(alloc.gpa, io, notify);
 
     log.debug("removed these buffs from {d}: {any}", .{
@@ -88,12 +146,14 @@ pub fn removeBuffFromEntityById(
     alloc: mem.Alloc,
     buff_timers: *BuffTimerScheduler,
     query: Scene.Query(&.{ *Entity.FightBuffComponent, ?*Entity.AttributeComponent }),
+    scene_ref: ?*Scene,
+    quest_comp: *PlayerQuestComponent,
     io: std.Io,
 ) !void {
     const item = query.byEntityHandle(event.data.entity) orelse return;
     const buff = item[0].getByBuffId(event.data.buff_id) orelse return;
     const handles = [_]i32{buff.HandleId};
-    try removeBuffHandles(event.data.entity, &handles, item[0], conn, events, alloc, buff_timers, io);
+    try removeBuffHandles(event.data.entity, &handles, item[0], conn, events, alloc, buff_timers, scene_ref, quest_comp, io);
 }
 
 pub fn removeBuffFromEntityByFsmBind(
@@ -103,6 +163,8 @@ pub fn removeBuffFromEntityByFsmBind(
     alloc: mem.Alloc,
     buff_timers: *BuffTimerScheduler,
     query: Scene.Query(&.{ *Entity.FightBuffComponent, ?*Entity.AttributeComponent }),
+    scene_ref: ?*Scene,
+    quest_comp: *PlayerQuestComponent,
     io: std.Io,
 ) !void {
     const item = query.byEntityHandle(event.data.entity) orelse return;
@@ -112,7 +174,7 @@ pub fn removeBuffFromEntityByFsmBind(
         .remove => |handle_id| {
             if (item[0].getByHandleId(handle_id) != null) {
                 const handles = [_]i32{handle_id};
-                try removeBuffHandles(event.data.entity, &handles, item[0], conn, events, alloc, buff_timers, io);
+                try removeBuffHandles(event.data.entity, &handles, item[0], conn, events, alloc, buff_timers, scene_ref, quest_comp, io);
             } else {
                 try events.enqueue(.buff_change, .{ .entity = event.data.entity });
             }
@@ -128,13 +190,21 @@ pub fn removeBuffHandles(
     events: *EventQueue,
     alloc: mem.Alloc,
     buff_timers: *BuffTimerScheduler,
+    scene_ref: ?*Scene,
+    quest_comp: *PlayerQuestComponent,
     io: std.Io,
 ) !void {
     const combat_common: pb.CombatCommon = .{ .EntityId = entity.net_id };
     var notify: pb.CombatReceivePackNotify = .{};
 
+    var removed_buff_ids: [32]i64 = undefined;
+    var removed_len: usize = 0;
     for (handle_ids) |handle_id| {
         if (buffs.getByHandleId(handle_id) == null) continue;
+        if (buffs.getByHandleId(handle_id).?.BuffId != 0 and removed_len < removed_buff_ids.len) {
+            removed_buff_ids[removed_len] = buffs.getByHandleId(handle_id).?.BuffId;
+            removed_len += 1;
+        }
         buff_timers.cancelHandle(entity.net_id, handle_id);
         buffs.removeByHandleId(alloc.gpa, handle_id);
         try notify.Data.append(alloc.arena, .{ .Message = .{
@@ -151,6 +221,7 @@ pub fn removeBuffHandles(
     }
 
     if (notify.Data.items.len == 0) return;
+    clearPlayerBuffMirror(alloc, scene_ref, quest_comp, entity.net_id, removed_buff_ids[0..removed_len]);
     try conn.push(alloc.gpa, io, notify);
     try events.enqueue(.buff_change, .{ .entity = entity });
 }
@@ -214,6 +285,8 @@ pub fn addBuffToEntity(
                 if (config_id != 310000014 or life <= 0) continue;
                 const fsm = if (scene.entities.items(.fsm)[target.index]) |*value| value else continue;
                 if (fsm.currentState(35) != 48) continue;
+                try events.deque.ensureUnusedCapacity(events.arena, 1);
+                const first_death = try scene.markEntityDead(alloc.gpa, target.net_id);
                 const changes = try attributes.change_attr(attr, .Life, .Override, .Current, 0, alloc);
                 try attributes.generate_attr_messages(&notify.Data, target.net_id, attr, &changes, alloc, io);
                 try scene.saveComponents(fs, alloc.gpa, target, &.{Entity.AttributeComponent});
@@ -222,7 +295,7 @@ pub fn addBuffToEntity(
                     .Message = .{ .EntityLivingStatusNotify = .{ .Id = target.net_id, .LivingStatus = .Dead } },
                 } } });
                 try scene.setBattleEntityActive(alloc.gpa, target.net_id, false);
-                try events.enqueue(.quest_entity_dead, .{ .config_id = config_id, .net_id = target.net_id });
+                if (first_death) try events.enqueue(.quest_entity_dead, .{ .config_id = config_id, .net_id = target.net_id });
                 continue;
             }
             try buff_helper.execute_buff_effects(

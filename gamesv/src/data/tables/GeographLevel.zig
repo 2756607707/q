@@ -1,0 +1,8 @@
+Id: i32,
+ActivityId: i32 = 0,
+UnLockDay: i32 = 0,
+Difficulty: i32 = 0,
+RewardDrop: i32 = 0,
+MapId: i32 = 0,
+HintUnlockGuessCounts: []const i32 = &.{},
+Chapter: i32 = 0,

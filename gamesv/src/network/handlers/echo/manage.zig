@@ -11,6 +11,7 @@ const file_util = @import("../../../fs/file_util.zig");
 const comp_util = @import("../../../logic/component/comp_util.zig");
 const echo_plan = @import("../../../logic/helpers/echo_plan.zig");
 const PlayerEchoComponent = @import("../../../logic/component/player/PlayerEchoComponent.zig");
+const log_capture = @import("../../../log_capture.zig");
 
 const log = std.log.scoped(.echo_manage);
 
@@ -67,17 +68,12 @@ fn saveManageConfig(
     info: EchoManageConfig,
     arena: std.mem.Allocator,
     player_id: i32,
-) void {
-    const path = std.fmt.allocPrint(arena, "player/{d}/{s}", .{
+) !void {
+    const path = try std.fmt.allocPrint(arena, "player/{d}/{s}", .{
         player_id,
         EchoManageConfig.data_path,
-    }) catch |err| {
-        log.err("failed to build echo manage config path: {t}", .{err});
-        return;
-    };
-    comp_util.saveStruct(fs, info, path, arena) catch |err| {
-        log.err("failed to save echo manage config: {t}", .{err});
-    };
+    });
+    try comp_util.saveStruct(fs, info, path, arena);
 }
 
 fn maxSettingRuleCount(assets: *const Assets) usize {
@@ -186,7 +182,9 @@ pub fn onPhantomManageConfigRequest(
             log.err("failed to seed echo manage config: {t}", .{err});
             break :blk .{};
         };
-        saveManageConfig(fs, info, alloc.arena, echo_comp.player_id);
+        saveManageConfig(fs, info, alloc.arena, echo_comp.player_id) catch |err| {
+            log.err("failed to save seeded echo manage config: {t}", .{err});
+        };
     }
 
     var auto_lock: std.ArrayList(pb.PhantomManageConfig) = .empty;
@@ -243,7 +241,11 @@ pub fn onPhantomSettingBatchUpdateRequest(
         .auto_lock = new_lock.items,
         .auto_disuse = new_disuse.items,
     };
-    saveManageConfig(fs, next, alloc.arena, echo_comp.player_id);
+    saveManageConfig(fs, next, alloc.arena, echo_comp.player_id) catch |err| {
+        log_capture.err(.echo_manage, "failed to save echo manage config: {t}", .{err});
+        txn.respond(.{ .ErrorCode = .InternalError, .Settings = .empty });
+        return;
+    };
 
     txn.respond(.{
         .ErrorCode = .Success,
@@ -305,7 +307,11 @@ pub fn onPhantomManageConfigUpdateRequest(
         .auto_lock = lock_list.items,
         .auto_disuse = disuse_list.items,
     };
-    saveManageConfig(fs, next, alloc.arena, echo_comp.player_id);
+    saveManageConfig(fs, next, alloc.arena, echo_comp.player_id) catch |err| {
+        log_capture.err(.echo_manage, "failed to save echo manage config: {t}", .{err});
+        txn.respond(.{ .ErrorCode = .InternalError, .Setting = null });
+        return;
+    };
 
     txn.respond(.{
         .ErrorCode = .Success,
@@ -313,28 +319,51 @@ pub fn onPhantomManageConfigUpdateRequest(
     });
 }
 
-fn applyFuncValue(
+fn commitFuncValues(
+    txn: anytype,
     alloc: mem.Alloc,
     fs: *FileSystem,
+    io: std.Io,
     echo_comp: *PlayerEchoComponent,
-    incr_ids: []const i32,
-    new_value: i32,
-) void {
-    for (incr_ids) |incr_id| {
-        const item = echo_comp.echo_map.getPtr(incr_id) orelse continue;
-        if (item.func_value == new_value) continue;
-        item.func_value = new_value;
-        const path = std.fmt.allocPrint(alloc.arena, "player/{d}/{s}/{d}", .{
-            echo_comp.player_id,
-            EchoInfo.data_dir,
-            incr_id,
-        }) catch |err| {
-            log.err("failed to build echo path for {d}: {t}", .{ incr_id, err });
-            continue;
-        };
-        comp_util.saveStruct(fs, item.*, path, alloc.arena) catch |err| {
-            log.err("failed to save echo {d} func value: {t}", .{ incr_id, err });
-        };
+    desired: *const std.AutoHashMapUnmanaged(i32, i32),
+) !void {
+    const Change = struct { incr_id: i32, item: *EchoInfo, value: i32 };
+    var changes: std.ArrayList(Change) = .empty;
+    defer changes.deinit(alloc.arena);
+
+    var it = desired.iterator();
+    while (it.next()) |entry| {
+        const item = echo_comp.echo_map.getPtr(entry.key_ptr.*) orelse continue;
+        if (item.func_value == entry.value_ptr.*) continue;
+        try changes.append(alloc.arena, .{
+            .incr_id = entry.key_ptr.*,
+            .item = item,
+            .value = entry.value_ptr.*,
+        });
+    }
+    if (changes.items.len == 0) return;
+
+    var saves: std.ArrayList(FileSystem.Save) = .empty;
+    try saves.ensureTotalCapacity(alloc.arena, changes.items.len);
+    for (changes.items) |change| {
+        var staged = change.item.*;
+        staged.func_value = change.value;
+        saves.appendAssumeCapacity(.{
+            .path = try std.fmt.allocPrint(alloc.arena, "player/{d}/{s}/{d}", .{
+                echo_comp.player_id,
+                EchoInfo.data_dir,
+                change.incr_id,
+            }),
+            .content = try file_util.serializeZon(alloc.arena, staged),
+        });
+    }
+    try fs.writeRewards(saves.items);
+    for (changes.items) |change| {
+        change.item.func_value = change.value;
+        try txn.conn.push(alloc.gpa, io, pb.ItemFuncValueUpdateNotify{
+            .IncrId = change.incr_id,
+            .FuncValue = change.value,
+        });
     }
 }
 
@@ -367,12 +396,28 @@ pub fn onPhBaPlanUsePlanRequest(
             return;
         };
         echo_plan.saveSharedPlan(fs, code, info.use_plan, scratch) catch |err| {
-            log.warn("failed to save shared echo plan {s}: {t}", .{ code, err });
+            log.err("failed to save shared echo plan {s}: {t}", .{ code, err });
+            txn.respond(.{
+                .ErrorCode = .PhBaPlanUploadErr,
+                .SelfPlanCode = "",
+                .UsePlan = null,
+                .FiveStarSwitch = false,
+                .TowPlanSame = false,
+            });
+            return;
         };
         info.self_plan_code = code;
         info.self_plan = info.use_plan;
         echo_plan.saveInfo(fs, echo_comp.player_id, info, scratch) catch |err| {
             log.err("failed to save echo plan info: {t}", .{err});
+            txn.respond(.{
+                .ErrorCode = .PhBaPlanUploadErr,
+                .SelfPlanCode = "",
+                .UsePlan = null,
+                .FiveStarSwitch = false,
+                .TowPlanSame = false,
+            });
+            return;
         };
     }
 
@@ -572,6 +617,7 @@ pub fn onPhBaPlanBatchOperRequest(
     txn: *Transaction(pb.PhBaPlanBatchOperRequest),
     alloc: mem.Alloc,
     fs: *FileSystem,
+    io: std.Io,
     echo_comp: *PlayerEchoComponent,
 ) !void {
     if (txn.message.BatchOper.items.len > 2) {
@@ -600,6 +646,8 @@ pub fn onPhBaPlanBatchOperRequest(
         }
     }
 
+    var desired: std.AutoHashMapUnmanaged(i32, i32) = .empty;
+    defer desired.deinit(alloc.gpa);
     for (txn.message.BatchOper.items) |oper| {
         const op = oper.Oper orelse continue;
         const new_value: i32 = switch (op) {
@@ -607,7 +655,14 @@ pub fn onPhBaPlanBatchOperRequest(
             .Disuse => 2,
             .Reset => 0,
         };
-        applyFuncValue(alloc, fs, echo_comp, oper.IncrId.items, new_value);
+        for (oper.IncrId.items) |incr_id| {
+            try desired.put(alloc.gpa, incr_id, new_value);
+        }
     }
+    commitFuncValues(txn, alloc, fs, io, echo_comp, &desired) catch |err| {
+        log_capture.err(.echo_manage, "failed to commit echo func value batch: {t}", .{err});
+        txn.respond(.{ .errCode = .InternalError });
+        return;
+    };
     txn.respond(.{ .errCode = .Success });
 }

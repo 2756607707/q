@@ -36,7 +36,7 @@ pub fn addNormalItem(info: *InventoryInfo, gpa: Allocator, id: i32, count: i32) 
 
     for (info.normal_items) |*item| {
         if (item.id == id) {
-            item.count += count;
+            item.count = std.math.add(i32, item.count, count) catch return error.ItemCountOverflow;
             return;
         }
     }

@@ -44,7 +44,11 @@ calabash_skin: ?@import("CalabashSkinComponent.zig") = null,
 weapon_skin: ?@import("WeaponSkinComponent.zig") = null,
 ornament: ?@import("OrnamentComponent.zig") = null,
 state_tag: ?@import("StateTagComponent.zig") = null,
-monster_capture: ?@import("MonsterCaptureComponent.zig") = null,
+destructible: ?@import("DestructibleComponent.zig") = null,
+mecha: ?@import("MechaComponent.zig") = null,
+elemental_holder: ?@import("ElementalHolderStateComponent.zig") = null,
+elemental_foundation: ?@import("ElementalFoundationStateComponent.zig") = null,
+attribute_ids: ?@import("AttributeIdsComponent.zig") = null,
 
 pub fn fieldIndexForType(comptime Component: type) usize {
     return comptime fieldByType(Component).@"1";
@@ -234,6 +238,7 @@ pub fn entityToProto(
         .ConfigId = storage.config.config_id,
         .ConfigType = @enumFromInt(@intFromEnum(storage.config.config_type)),
         .EntityType = @enumFromInt(@intFromEnum(storage.config.entity_type)),
+        .SubEntityType = @intFromEnum(storage.config.entity_sub_type),
         .EntityState = @enumFromInt(@intFromEnum(storage.config.state)),
         .d3s = .{ .Camp = storage.config.camp },
         .IsVisible = storage.visible != null,
@@ -244,6 +249,7 @@ pub fn entityToProto(
         .RoleSkinId = base_skin_comp.role_skin_id,
         .ParaglidingSkinId = base_skin_comp.paragliding_skin_id,
         .SoarWingSkinId = base_skin_comp.soar_skin_id,
+        .DurabilityValue = if (storage.destructible) |comp| comp.durability else 0,
     };
 
     if (storage.position) |pos_comp| {
@@ -260,17 +266,17 @@ pub fn entityToProto(
     }
 
     if (storage.tag) |tag_comp| {
-        var tags = tag_comp.toProto();
-        if (storage.state_tag) |state| {
-            if (state.position_sender != 0 and state.state_tag_id != 0) {
-                tags.EntityCommonTags = .empty;
-                try tags.EntityCommonTags.appendSlice(alloc.arena, tag_comp.entity_common_tags);
-                try tags.EntityCommonTags.append(alloc.arena, state.state_tag_id);
-            }
-        }
         try entity.ComponentPbs.append(alloc.arena, .{
-            .ComponentPb = .{ .TagComponent = tags },
+            .ComponentPb = .{ .TagComponent = tag_comp.toProto() },
         });
+    }
+
+    if (storage.attribute_ids) |attr_comp| {
+        if (try attr_comp.toProto(alloc.arena)) |pb_comp| {
+            try entity.ComponentPbs.append(alloc.arena, .{
+                .ComponentPb = .{ .AttributesIdsComponentPb = pb_comp },
+            });
+        }
     }
 
     if (storage.part) |*part_comp| {
@@ -330,6 +336,12 @@ pub fn entityToProto(
     if (storage.motor_da_ctx) |comp| {
         try entity.ComponentPbs.append(alloc.arena, .{
             .ComponentPb = .{ .MotorDaCtxComponentPb = comp.toProto() },
+        });
+    }
+
+    if (storage.mecha) |comp| {
+        try entity.ComponentPbs.append(alloc.arena, .{
+            .ComponentPb = .{ .MechaComponentPb = try comp.toProto(alloc.arena) },
         });
     }
 
@@ -409,22 +421,20 @@ pub fn entityToProto(
         try entity.ComponentPbs.append(alloc.arena, .{
             .ComponentPb = .{ .StateTagComponentPb = try comp.toProto() },
         });
-        if (comp.position_sender != 0) {
-            try entity.ComponentPbs.append(alloc.arena, .{ .ComponentPb = .{ .InteractComponent = .{} } });
-            try entity.ComponentPbs.append(alloc.arena, .{ .ComponentPb = .{ .SceneItemComponentPb = .{ .PosSender = comp.position_sender } } });
-        }
-        if (comp.lift_floor > 0) try entity.ComponentPbs.append(alloc.arena, .{
-            .ComponentPb = .{ .LiftComponentPb = .{ .Location = comp.lift_floor } },
-        });
-        if (comp.beacon_tracking) |enabled| try entity.ComponentPbs.append(alloc.arena, .{
-            .ComponentPb = .{ .NearbyTrackingComponentPb = .{ .IsEnable = enabled } },
+    }
+
+    if (storage.elemental_holder) |comp| {
+        try entity.ComponentPbs.append(alloc.arena, .{
+            .ComponentPb = .{ .ElementalHolderComponentPb = comp.toProto() },
         });
     }
 
-    if (storage.monster_capture) |comp| {
-        try entity.ComponentPbs.append(alloc.arena, .{
-            .ComponentPb = .{ .MonsterCaptureComponent = comp.toProto() },
-        });
+    if (storage.elemental_foundation) |comp| {
+        if (try comp.toProto(alloc.arena)) |foundation_pb| {
+            try entity.ComponentPbs.append(alloc.arena, .{
+                .ComponentPb = .{ .EntityFoundationComponentPb = foundation_pb },
+            });
+        }
     }
 
     return entity;

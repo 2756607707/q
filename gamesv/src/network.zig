@@ -150,18 +150,10 @@ pub const SessionManager = struct {
                     if (existing == handle) return;
 
                     if (replacement_requested != existing) {
-                        std.log.scoped(.session).info(
-                            "player {d} session conv {d} replaced by conv {d}",
-                            .{ player_id, existing.conv_id, handle.conv_id },
-                        );
                         existing.close(io, .replaced);
                         replacement_requested = existing;
                     }
                 } else {
-                    std.log.scoped(.session).info(
-                        "player {d} session registered, conv {d}",
-                        .{ player_id, handle.conv_id },
-                    );
                     try manager.sessions.put(gpa, player_id, handle);
                     return;
                 }

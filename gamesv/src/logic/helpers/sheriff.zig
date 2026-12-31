@@ -459,30 +459,37 @@ pub fn completeInference(
         }
     }
 
-    try ctx.sheriff_comp.save(ctx.fs, ctx.alloc.arena);
+    if (anomaly.DropId != 0) {
+        var resolved: std.ArrayList(Reward.Item) = .empty;
+        try Reward.resolveRewardAtWorldLevel(ctx.assets, anomaly.DropId, ctx.basic_comp.info.attributes.cur_world_level, &resolved, ctx.alloc.arena);
+        var items: std.ArrayList(Reward.Item) = .empty;
+        for (resolved.items) |it| {
+            if (it.id > 0 and it.count > 0) try items.append(ctx.alloc.arena, it);
+        }
+        if (items.items.len == 0) {
+            try ctx.sheriff_comp.save(ctx.fs, ctx.alloc.arena);
+        } else {
+            const file_util = @import("../../fs/file_util.zig");
+            const save: FileSystem.Save = .{
+                .path = try std.fmt.allocPrint(ctx.alloc.arena, "player/{d}/{s}", .{ ctx.sheriff_comp.player_id, SheriffInfo.data_path }),
+                .content = try file_util.serializeZon(ctx.alloc.arena, ctx.sheriff_comp.info),
+            };
+            Reward.grantItems(ctx.fs, ctx.conn, ctx.io, ctx.alloc, ctx.assets, ctx.inventory_comp, ctx.basic_comp, anomaly.DropId, items.items, save) catch |err| {
+                log.err("failed to commit sheriff anomaly {d} drop {d}: {t}", .{
+                    anomaly_id,
+                    anomaly.DropId,
+                    err,
+                });
+                return .InternalError;
+            };
+        }
+    } else {
+        try ctx.sheriff_comp.save(ctx.fs, ctx.alloc.arena);
+    }
 
     const changed_anomalies = [_]i32{anomaly_id};
     pushAnomalyInfos(ctx, &changed_anomalies);
     if (criminal_ids.items.len != 0) pushCriminalInfos(ctx, criminal_ids.items);
-
-    if (anomaly.DropId != 0) {
-        Reward.grantReward(
-            ctx.fs,
-            ctx.conn,
-            ctx.io,
-            ctx.alloc,
-            ctx.assets,
-            ctx.inventory_comp,
-            ctx.basic_comp,
-            anomaly.DropId,
-        ) catch |err| {
-            log.err("failed to grant sheriff anomaly {d} drop {d}: {t}", .{
-                anomaly_id,
-                anomaly.DropId,
-                err,
-            });
-        };
-    }
     pushZoneItemCount(ctx, anomaly.SheriffZoneId);
     return .Success;
 }

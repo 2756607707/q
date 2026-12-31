@@ -9,9 +9,10 @@ const TowerState = @import("../../fs/TowerState.zig");
 
 const FileSystem = common.FileSystem;
 const log = std.log.scoped(.tower);
+const season_schedule = @import("season_schedule.zig");
 
 const day_seconds: i64 = 24 * 60 * 60;
-pub const season_duration_seconds: i64 = 14 * day_seconds;
+pub const season_duration_seconds: i64 = season_schedule.period_28d_seconds;
 const tower_time_limit_seconds: i32 = 480;
 
 pub const RewardEntryView = struct {
@@ -80,7 +81,9 @@ pub fn ensureState(
     assets: *const Assets,
     now: i64,
 ) bool {
-    const season = activeSeason(assets);
+    const window = season_schedule.towerWindow(now);
+    const fallback_season = activeSeason(assets);
+    const season = if (window.season_id > 0) window.season_id else fallback_season;
     if (season <= 0) return false;
     var changed = false;
     if (state.season != season) {
@@ -91,9 +94,9 @@ pub fn ensureState(
             state.data_season = season;
             changed = true;
         }
-        if (state.begin_ts <= 0 or state.end_ts <= 0 or state.end_ts <= now) {
-            state.begin_ts = now - season_duration_seconds;
-            state.end_ts = now + season_duration_seconds;
+        if (state.begin_ts != window.begin or state.end_ts != window.end) {
+            state.begin_ts = window.begin;
+            state.end_ts = window.end;
             changed = true;
         }
     }
@@ -215,74 +218,73 @@ pub fn collectDifficultyIds(
     return ids;
 }
 
-pub fn buildDetailInfoFromSave(
-    alloc: std.mem.Allocator,
-    tower_config_id: i32,
-    floor: *const TowerState.TowerFloorSave,
-) !pb.TowerDetailInfo {
-    var detail: pb.TowerDetailInfo = .{
-        .hjn = tower_config_id,
-        .rxs = @max(floor.star, 0),
-        .ajn = .empty,
-        .AGs = .empty,
-        .zWc = floor.is_quick_pass,
-    };
-    for (floor.star_indices) |index| {
-        try detail.AGs.append(alloc, index);
-    }
-    for (floor.roles) |role| {
-        try detail.ajn.append(alloc, .{
-            .Q6n = role.role_id,
-            .sjn = role.skill_id,
-            .ajC = role.skill_branch_id,
-        });
-    }
-    return detail;
-}
-
-pub fn buildDetailInfo(
+pub fn buildFloorInfo(
     alloc: std.mem.Allocator,
     state: *const TowerState,
     config: FloorConfig,
-) !pb.TowerDetailInfo {
+) !pb.TowerFloorPb {
+    var floor_out: pb.TowerFloorPb = .{
+        .TowerConfigId = config.Id,
+        .Star = 0,
+        .StarIndex = .empty,
+        .Formation = .empty,
+        .IsQuickPass = false,
+    };
     const floor = TowerState.findFloorConst(
         state,
         config.Difficulty,
         if (config.Difficulty == 3) config.Season else state.season,
         config.Id,
-    ) orelse return .{
-        .hjn = config.Id,
-        .rxs = 0,
-        .ajn = .empty,
-        .AGs = .empty,
-        .zWc = false,
-    };
-    return buildDetailInfoFromSave(alloc, config.Id, floor);
+    ) orelse return floor_out;
+    floor_out.Star = @max(floor.star, 0);
+    floor_out.IsQuickPass = floor.is_quick_pass;
+    for (floor.star_indices) |index| try floor_out.StarIndex.append(alloc, index);
+    for (floor.roles) |role| try floor_out.Formation.append(alloc, .{
+        .RoleId = role.role_id,
+        .LeaveSkillId = role.skill_id,
+        .SkillBranchId = role.skill_branch_id,
+    });
+    return floor_out;
 }
 
-pub fn buildGroupInfo(
+pub fn floorSaveToPb(alloc: std.mem.Allocator, floor: TowerState.TowerFloorSave) !pb.TowerFloorPb {
+    var out: pb.TowerFloorPb = .{
+        .TowerConfigId = floor.tower_config_id,
+        .Star = @max(floor.star, 0),
+        .IsQuickPass = floor.is_quick_pass,
+    };
+    for (floor.star_indices) |index| try out.StarIndex.append(alloc, index);
+    for (floor.roles) |role| try out.Formation.append(alloc, .{
+        .RoleId = role.role_id,
+        .LeaveSkillId = role.skill_id,
+        .SkillBranchId = role.skill_branch_id,
+    });
+    return out;
+}
+
+pub fn buildDifficultyInfo(
     alloc: std.mem.Allocator,
     assets: *const Assets,
     state: *const TowerState,
     difficulty: i32,
     season: i32,
-) !pb.TowerGroupInfo {
+) !pb.TowerDifficultyPb {
     const rows = try collectFloorConfigs(alloc, assets, difficulty, season);
-    var tiers: std.ArrayList(pb.TowerGroupTier) = .empty;
+    var areas: std.ArrayList(pb.TowerAreaPb) = .empty;
     var current_area: i32 = -1;
-    var current_details: std.ArrayList(pb.TowerDetailInfo) = .empty;
+    var current_floors: std.ArrayList(pb.TowerFloorPb) = .empty;
     for (rows.items) |config| {
         if (config.AreaNum != current_area) {
             if (current_area >= 0) {
-                try tiers.append(alloc, .{ .RGs = current_area, .DGs = current_details });
+                try areas.append(alloc, .{ .AreaNum = current_area, .TowerFloors = current_floors });
             }
             current_area = config.AreaNum;
-            current_details = .empty;
+            current_floors = .empty;
         }
-        try current_details.append(alloc, try buildDetailInfo(alloc, state, config));
+        try current_floors.append(alloc, try buildFloorInfo(alloc, state, config));
     }
     if (current_area >= 0) {
-        try tiers.append(alloc, .{ .RGs = current_area, .DGs = current_details });
+        try areas.append(alloc, .{ .AreaNum = current_area, .TowerFloors = current_floors });
     }
 
     var received: std.ArrayList(i32) = .empty;
@@ -293,32 +295,32 @@ pub fn buildGroupInfo(
     }
 
     return .{
-        .ljn = difficulty,
-        .I9n = received,
-        .TGs = tiers,
-        .LGs = TowerState.totalStars(state, difficulty, season),
+        .Difficulty = difficulty,
+        .RewardIndex = received,
+        .TowerAreas = areas,
+        .MaxStar = TowerState.totalStars(state, difficulty, season),
     };
 }
 
-pub fn buildTowerAllData(
+pub fn buildTowerInfo(
     alloc: std.mem.Allocator,
     assets: *const Assets,
     state: *const TowerState,
-) !pb.TowerAllData {
+) !pb.TowerInfo {
     const season = if (state.season > 0) state.season else activeSeason(assets);
     const difficulties = try collectDifficultyIds(alloc, assets);
-    var groups: std.ArrayList(pb.TowerGroupInfo) = .empty;
+    var infos: std.ArrayList(pb.TowerDifficultyPb) = .empty;
     for (difficulties.items) |difficulty| {
-        try groups.append(alloc, try buildGroupInfo(alloc, assets, state, difficulty, season));
+        try infos.append(alloc, try buildDifficultyInfo(alloc, assets, state, difficulty, season));
     }
     return .{
-        .EGs = season,
-        .yGs = if (state.data_season > 0) state.data_season else season,
-        .IGs = groups,
-        .cps = state.begin_ts,
-        .dps = state.end_ts,
-        .wGs = state.max_unlock_difficulty,
-        .qod = state.quick_pass_id,
+        .CurrentSeason = season,
+        .DataSeason = if (state.data_season > 0) state.data_season else season,
+        .TowerDifficulties = infos,
+        .BeginTime = state.begin_ts,
+        .EndTime = state.end_ts,
+        .MaxUnlockDifficulty = state.max_unlock_difficulty,
+        .QuickPassId = state.quick_pass_id,
     };
 }
 

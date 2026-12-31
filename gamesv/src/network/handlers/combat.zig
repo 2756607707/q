@@ -7,7 +7,7 @@ const EventQueue = @import("../../logic/EventQueue.zig");
 
 const log = std.log.scoped(.combat);
 
-const combat_namespaces: []const type = &.{
+pub const combat_namespaces: []const type = &.{
     @import("role.zig"),
     @import("skill.zig"),
     @import("damage.zig"),
@@ -16,7 +16,9 @@ const combat_namespaces: []const type = &.{
     @import("fsm.zig"),
     @import("attach.zig"),
     @import("fragile.zig"),
-    @import("combat_stub.zig"),
+    @import("combat_misc.zig"),
+    @import("combat_pushes.zig"),
+    @import("echo/caught.zig"),
 };
 
 pub fn CombatRequestTxn(comptime Tag: anytype) type {
@@ -67,6 +69,7 @@ pub fn dispatch(
     receive_data_pack: ?*std.ArrayList(pb.CombatReceiveData),
 ) !?pb.CombatReceiveData {
     const is_request = DataType == pb.CombatRequestData;
+    @setEvalBranchQuota(1000000);
 
     const msg = data.Message orelse return null;
 
@@ -82,13 +85,10 @@ pub fn dispatch(
             };
 
             if (comptime @TypeOf(handler) == void) {
-                // Unhandled pushes are client-side state mirrors; the server
-                // does not simulate them. Keep them out of the warning log.
-                if (comptime is_request) {
-                    log.warn("unhandled combat request: {s}", .{@tagName(tag)});
-                } else {
+                if (comptime is_request)
+                    log.warn("unhandled combat message: {s}", .{@tagName(tag)})
+                else
                     log.debug("ignored combat push: {s}", .{@tagName(tag)});
-                }
                 return null;
             }
 
@@ -166,5 +166,8 @@ pub fn onCombatSendPackRequest(
         }
     }
 
-    txn.respond(.{ .ReceivePackNotify = .{ .Data = receive_data_pack } });
+    txn.respond(.{
+        .ErrorCode = .Success,
+        .ReceivePackNotify = .{ .Data = receive_data_pack },
+    });
 }

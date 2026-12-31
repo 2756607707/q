@@ -74,36 +74,11 @@ pub fn buildBuffUnlocks(
 
 pub fn buildLevelDataList(
     arena: std.mem.Allocator,
-    level_infos: []const pb.BabelTowerLevelInfo,
-) !std.ArrayList(pb.BabelTowerData) {
-    var list: std.ArrayList(pb.BabelTowerData) = .empty;
-    for (level_infos) |info| {
-        try list.append(arena, .{
-            .BabelTowerLevelId = info.ELl,
-            .UnlockTime = info.yzs,
-            .NormalLevelBuffs = info.GX_,
-            .RoleIds = info.VX_,
-            .HardLevelBuffs = info.FX_,
-            .HardLevelItems = info.Dks,
-            .HardLevelStar = info.jX_,
-            .HasPassed = info.dMs,
-            .MaxPassRoleSelection = info.xt1,
-            .MaxPassBuffSelection = info.Dt1,
-            .MaxPassStar = info.rAu,
-            .SkillBranchId = info.ajC,
-            .MaxPassUseTime = info.ZHv,
-        });
-    }
-    return list;
-}
-
-pub fn buildLevelInfos(
-    arena: std.mem.Allocator,
     assets: *const Assets,
     info: *const BabelTowerInfo,
     activity_id: i32,
-) !std.ArrayList(pb.BabelTowerLevelInfo) {
-    var list: std.ArrayList(pb.BabelTowerLevelInfo) = .empty;
+) !std.ArrayList(pb.BabelTowerData) {
+    var list: std.ArrayList(pb.BabelTowerData) = .empty;
 
     for (assets.tables.babel_tower_level.items) |level| {
         if (activity_id != 0 and level.ActivityId != activity_id) continue;
@@ -134,19 +109,19 @@ pub fn buildLevelInfos(
         }
 
         try list.append(arena, .{
-            .ELl = level.Id,
-            .yzs = 0,
-            .GX_ = de_terms,
-            .FX_ = .empty,
-            .Dks = .empty,
-            .VX_ = roles,
-            .jX_ = best_star,
-            .dMs = passed,
-            .xt1 = pass_roles,
-            .Dt1 = pass_buffs,
-            .rAu = best_star,
-            .ajC = skill_branches,
-            .ZHv = best_time,
+            .BabelTowerLevelId = level.Id,
+            .UnlockTime = 0,
+            .NormalLevelBuffs = de_terms,
+            .RoleIds = roles,
+            .HardLevelBuffs = .empty,
+            .HardLevelItems = .empty,
+            .HardLevelStar = best_star,
+            .HasPassed = passed,
+            .MaxPassRoleSelection = pass_roles,
+            .MaxPassBuffSelection = pass_buffs,
+            .MaxPassStar = best_star,
+            .SkillBranchId = skill_branches,
+            .MaxPassUseTime = best_time,
         });
     }
 
@@ -229,25 +204,6 @@ pub fn buildQuests(
     return result;
 }
 
-pub fn toBabelTowerQuests(
-    arena: std.mem.Allocator,
-    tasks: []const pb.ActivityTask,
-) !std.ArrayList(pb.BabelTowerQuest) {
-    var list: std.ArrayList(pb.BabelTowerQuest) = .empty;
-    for (tasks) |task| {
-        var items: std.ArrayList(pb.MapEntry(i32, i32)) = .empty;
-        try items.appendSlice(arena, task.PreItemMap.items);
-        try list.append(arena, .{
-            .s5n = task.Id,
-            .lMs = task.Current,
-            .j6n = task.Target,
-            .H6n = @intFromEnum(task.Status orelse .ActivityTaskRunning),
-            .IE_ = items,
-        });
-    }
-    return list;
-}
-
 pub fn buildActivityData(
     arena: std.mem.Allocator,
     assets: *const Assets,
@@ -256,8 +212,7 @@ pub fn buildActivityData(
     activity_id: i32,
     now: i64,
 ) !pb.BabelTowerActivity {
-    const level_infos = try buildLevelInfos(arena, assets, info, activity_id);
-    const level_data = try buildLevelDataList(arena, level_infos.items);
+    const level_data = try buildLevelDataList(arena, assets, info, activity_id);
     const de_term_unlocks = try buildDeTermUnlocks(arena, assets, info);
     const buff_unlocks = try buildBuffUnlocks(arena, assets, info);
     const day = DailyResetScheduler.dayIndex(now);
@@ -271,111 +226,6 @@ pub fn buildActivityData(
         .DailyQuest = quests.daily,
         .CurrentItemCount = item_count,
         .ShowName = info.showName(activity_id),
-    };
-}
-
-pub fn pushLevelInfos(
-    conn: *Connection,
-    alloc: mem.Alloc,
-    io: std.Io,
-    assets: *const Assets,
-    info: *const BabelTowerInfo,
-    activity_id: i32,
-) void {
-    const level_infos = buildLevelInfos(alloc.arena, assets, info, activity_id) catch |err| {
-        log.err("failed to build babel tower level infos: {t}", .{err});
-        return;
-    };
-    conn.push(alloc.gpa, io, pb.BabelTowerLevelInfoNotify{ .LevelInfos = level_infos }) catch |err| {
-        log.err("failed to push babel tower level infos: {t}", .{err});
-    };
-}
-
-pub fn pushUnlockNotifies(
-    conn: *Connection,
-    alloc: mem.Alloc,
-    io: std.Io,
-    assets: *const Assets,
-    info: *const BabelTowerInfo,
-) void {
-    var de_terms: std.ArrayList(pb.BabelTowerDeTermUnlock) = .empty;
-    for (assets.tables.babel_tower_de_term.items) |row| {
-        de_terms.append(alloc.arena, .{
-            .HX_ = row.Id,
-            .DX_ = isDeTermUnlocked(assets, info, row.Id),
-        }) catch |err| {
-            log.err("failed to build babel tower deTerm unlock notify: {t}", .{err});
-            return;
-        };
-    }
-    conn.push(alloc.gpa, io, pb.BabelTowerDeTermUnlockNotify{ .DeTerms = de_terms }) catch |err| {
-        log.err("failed to push babel tower deTerm unlocks: {t}", .{err});
-    };
-
-    var buffs: std.ArrayList(pb.BabelTowerBuffUnlock) = .empty;
-    for (assets.tables.babel_tower_buff.items) |row| {
-        buffs.append(alloc.arena, .{
-            .WX_ = row.Id,
-            .DX_ = isBuffUnlocked(assets, info, row.Id),
-        }) catch |err| {
-            log.err("failed to build babel tower buff unlock notify: {t}", .{err});
-            return;
-        };
-    }
-    conn.push(alloc.gpa, io, pb.BabelTowerBuffUnlockNotify{ .Buffs = buffs }) catch |err| {
-        log.err("failed to push babel tower buff unlocks: {t}", .{err});
-    };
-}
-
-pub fn pushNormalQuestNotify(
-    conn: *Connection,
-    alloc: mem.Alloc,
-    io: std.Io,
-    assets: *const Assets,
-    info: *const BabelTowerInfo,
-    activity_id: i32,
-    now: i64,
-) void {
-    const day = DailyResetScheduler.dayIndex(now);
-    const quests = buildQuests(alloc.arena, assets, info, activity_id, day) catch |err| {
-        log.err("failed to build babel tower quests: {t}", .{err});
-        return;
-    };
-    const converted = toBabelTowerQuests(alloc.arena, quests.normal.items) catch |err| {
-        log.err("failed to convert babel tower quests: {t}", .{err});
-        return;
-    };
-    conn.push(alloc.gpa, io, pb.BabelTowerQuestNotify{ .Quests = converted }) catch |err| {
-        log.err("failed to push babel tower quest notify: {t}", .{err});
-    };
-}
-
-pub fn pushDailyQuestNotify(
-    conn: *Connection,
-    alloc: mem.Alloc,
-    io: std.Io,
-    assets: *const Assets,
-    info: *const BabelTowerInfo,
-    activity_id: i32,
-    now: i64,
-) void {
-    const day = DailyResetScheduler.dayIndex(now);
-    const quests = buildQuests(alloc.arena, assets, info, activity_id, day) catch |err| {
-        log.err("failed to build babel tower daily quests: {t}", .{err});
-        return;
-    };
-    const converted = toBabelTowerQuests(alloc.arena, quests.daily.items) catch |err| {
-        log.err("failed to convert babel tower daily quests: {t}", .{err});
-        return;
-    };
-    conn.push(alloc.gpa, io, pb.BabelTowerDailyQuestNotify{ .Quests = converted }) catch |err| {
-        log.err("failed to push babel tower daily quest notify: {t}", .{err});
-    };
-}
-
-pub fn pushItemCount(conn: *Connection, alloc: mem.Alloc, io: std.Io, count: i32) void {
-    conn.push(alloc.gpa, io, pb.BabelTowerItemCountNotify{ .Count = count }) catch |err| {
-        log.err("failed to push babel tower item count: {t}", .{err});
     };
 }
 

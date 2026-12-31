@@ -27,15 +27,12 @@ pub const item_pairs = [_]ItemPair{
 };
 
 pub fn itemAchievements(item_id: i32) []const ItemPair {
-    var lo: usize = 0;
-    var hi: usize = item_pairs.len;
-    while (lo < hi) {
-        const mid = lo + (hi - lo) / 2;
-        if (item_pairs[mid].item_id < item_id) lo = mid + 1 else hi = mid;
-    }
-    var end = lo;
-    while (end < item_pairs.len and item_pairs[end].item_id == item_id) end += 1;
-    return item_pairs[lo..end];
+    var start: usize = 0;
+    while (start < item_pairs.len and item_pairs[start].item_id != item_id) : (start += 1) {}
+    if (start == item_pairs.len) return item_pairs[start..start];
+    var end = start;
+    while (end < item_pairs.len and item_pairs[end].item_id == item_id) : (end += 1) {}
+    return item_pairs[start..end];
 }
 
 pub fn absorbStarIds(quality: i32) []const i32 {

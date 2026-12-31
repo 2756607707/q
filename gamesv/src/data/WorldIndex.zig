@@ -64,6 +64,27 @@ pub const Entry = struct {
 
 const cell_size: f32 = 30_000;
 
+// LevelPlay anchors get their own 1km cells: authored EnterRadius reaches 5km
+// (Quest) and 2km (Challenge/MonsterTreasure), so the 300m spawn buckets would
+// need a 17-cell span in each direction to cover them.
+const level_play_cell_size: f32 = 100_000;
+
+/// One LevelPlayData.LevelPlayEntityId resolved to its authored map position.
+/// The anchor index drives the range Enter/Leave notifies; when one anchor is
+/// shared by several plays (163 ids carry up to 12) they all share this entry.
+pub const LevelPlayAnchor = struct {
+    x: f32,
+    y: f32,
+    map_id: i32,
+    /// Start index into level_play_anchor_ids; play_count entries follow.
+    first_play: u32 = 0,
+    play_count: u16 = 0,
+};
+
+pub fn levelPlayAnchorPosition(anchor: LevelPlayAnchor) [2]f32 {
+    return .{ anchor.x, anchor.y };
+}
+
 entries: []Entry = &.{},
 buckets: std.AutoHashMapUnmanaged(u64, std.ArrayListUnmanaged(u32)) = .empty,
 /// LevelEntityConfig.AreaId -> entry indices. Exploration counting asks per
@@ -71,6 +92,9 @@ buckets: std.AutoHashMapUnmanaged(u64, std.ArrayListUnmanaged(u32)) = .empty,
 /// request was too slow; area ids nest shallowly (<=6 levels), so a subtree
 /// query only touches the ancestor chain's buckets.
 area_buckets: std.AutoHashMapUnmanaged(i32, std.ArrayListUnmanaged(u32)) = .empty,
+level_play_anchors: []LevelPlayAnchor = &.{},
+level_play_anchor_ids: []const i32 = &.{},
+level_play_anchor_buckets: std.AutoHashMapUnmanaged(u64, std.ArrayListUnmanaged(u32)) = .empty,
 
 pub fn build(gpa: Allocator, tables: *const DataTables) !WorldIndex {
     var blueprint_map: std.StringArrayHashMapUnmanaged(u32) = .empty;
@@ -165,7 +189,7 @@ pub fn build(gpa: Allocator, tables: *const DataTables) !WorldIndex {
             if (!isSoundBox(blueprint.EntityType)) continue;
             kind = .static_prop;
         }
-        const name_fallback = chestFallback(row, blueprint);
+        const name_fallback = chestFallback(row, template, blueprint);
         const reward_fallback = chestFallbackForRewardId(reward_id);
         const fallback = if (name_fallback != .none) name_fallback else reward_fallback;
         // Chests whose reward row resolves to an empty DropPreview used to be
@@ -273,7 +297,79 @@ pub fn build(gpa: Allocator, tables: *const DataTables) !WorldIndex {
         }
     }
 
-    return .{ .entries = owned, .buckets = buckets, .area_buckets = area_buckets };
+    var anchors: []LevelPlayAnchor = &.{};
+    var anchor_ids: []const i32 = &.{};
+    var anchor_buckets: std.AutoHashMapUnmanaged(u64, std.ArrayListUnmanaged(u32)) = .empty;
+    {
+        var ids_by_entity: std.AutoHashMapUnmanaged(i64, std.ArrayListUnmanaged(i32)) = .empty;
+        defer {
+            var id_it = ids_by_entity.valueIterator();
+            while (id_it.next()) |id_list_entry| id_list_entry.deinit(gpa);
+            ids_by_entity.deinit(gpa);
+        }
+        for (tables.level_play_data.items) |row| {
+            const anchor_entity = row.Data.LevelPlayEntityId;
+            if (anchor_entity == 0) continue;
+            const gop = try ids_by_entity.getOrPut(gpa, anchor_entity);
+            if (!gop.found_existing) gop.value_ptr.* = .empty;
+            try gop.value_ptr.append(gpa, row.LevelPlayId);
+        }
+
+        var anchor_list: std.ArrayList(LevelPlayAnchor) = .empty;
+        errdefer anchor_list.deinit(gpa);
+        var id_list: std.ArrayList(i32) = .empty;
+        errdefer id_list.deinit(gpa);
+        var seen: std.AutoHashMapUnmanaged(AnchorKey, void) = .empty;
+        defer seen.deinit(gpa);
+        for (tables.level_entity_config.items) |cfg| {
+            const ids = ids_by_entity.get(cfg.EntityId) orelse continue;
+            // Mirror entityConfigPosition's rule exactly (first row per
+            // (map, entity) with any authored transform, scale defaulting to
+            // 100 per axis), or the range check and the ReachArea gate would
+            // anchor the same play at different places: a duplicate row picked
+            // here put the test anchor 3.2km off.
+            if (cfg.Transform.len < 1) continue;
+            const key: AnchorKey = .{ .map_id = cfg.MapId, .entity_id = cfg.EntityId };
+            const seen_gop = try seen.getOrPut(gpa, key);
+            if (seen_gop.found_existing) continue;
+
+            const position = cfg.Transform[0];
+            var sx: f32 = 100.0;
+            var sy: f32 = 100.0;
+            if (cfg.Transform.len >= 3) {
+                const scale = cfg.Transform[2];
+                if (scale.X != 0) sx = scale.X;
+                if (scale.Y != 0) sy = scale.Y;
+            }
+            try anchor_list.append(gpa, .{
+                .x = position.X / sx,
+                .y = position.Y / sy,
+                .map_id = cfg.MapId,
+                .first_play = @intCast(id_list.items.len),
+                .play_count = @intCast(ids.items.len),
+            });
+            try id_list.appendSlice(gpa, ids.items);
+        }
+
+        anchors = try anchor_list.toOwnedSlice(gpa);
+        anchor_ids = try id_list.toOwnedSlice(gpa);
+    }
+
+    for (anchors, 0..) |anchor, i| {
+        const key = cellKey(anchor.map_id, levelPlayCellIndex(anchor.x), levelPlayCellIndex(anchor.y));
+        const result = try anchor_buckets.getOrPut(gpa, key);
+        if (!result.found_existing) result.value_ptr.* = .empty;
+        try result.value_ptr.append(gpa, @intCast(i));
+    }
+
+    return .{
+        .entries = owned,
+        .buckets = buckets,
+        .area_buckets = area_buckets,
+        .level_play_anchors = anchors,
+        .level_play_anchor_ids = anchor_ids,
+        .level_play_anchor_buckets = anchor_buckets,
+    };
 }
 
 pub fn deinit(index: *WorldIndex, gpa: Allocator) void {
@@ -284,6 +380,55 @@ pub fn deinit(index: *WorldIndex, gpa: Allocator) void {
     var area_iterator = index.area_buckets.iterator();
     while (area_iterator.next()) |bucket| bucket.value_ptr.deinit(gpa);
     index.area_buckets.deinit(gpa);
+    if (index.level_play_anchors.len != 0) gpa.free(index.level_play_anchors);
+    if (index.level_play_anchor_ids.len != 0) gpa.free(index.level_play_anchor_ids);
+    var anchor_iterator = index.level_play_anchor_buckets.iterator();
+    while (anchor_iterator.next()) |bucket| bucket.value_ptr.deinit(gpa);
+    index.level_play_anchor_buckets.deinit(gpa);
+}
+
+const AnchorKey = struct {
+    map_id: i32,
+    entity_id: i64,
+};
+
+/// The plays bound to one anchor cell entry.
+pub fn levelPlayIds(index: *const WorldIndex, anchor_index: u32) []const i32 {
+    const anchor = index.level_play_anchors[anchor_index];
+    const first: usize = anchor.first_play;
+    return index.level_play_anchor_ids[first .. first + anchor.play_count];
+}
+
+/// All plays whose anchor lies within `radius` (cm) of (x, y) on that map.
+pub fn collectLevelPlayIdsNear(
+    index: *const WorldIndex,
+    map_id: i32,
+    x: f32,
+    y: f32,
+    radius: f32,
+    out: *std.ArrayList(u32),
+    arena: Allocator,
+) !void {
+    const span: i32 = @intFromFloat(@ceil(radius / level_play_cell_size));
+    const cx = levelPlayCellIndex(x);
+    const cy = levelPlayCellIndex(y);
+    var dy: i32 = -span;
+    while (dy <= span) : (dy += 1) {
+        var dx: i32 = -span;
+        while (dx <= span) : (dx += 1) {
+            const bucket = index.level_play_anchor_buckets.get(cellKey(map_id, cx + dx, cy + dy)) orelse continue;
+            for (bucket.items) |anchor_index| {
+                const anchor = &index.level_play_anchors[anchor_index];
+                const position = levelPlayAnchorPosition(anchor.*);
+                const ex = position[0] - x;
+                const ey = position[1] - y;
+                if (ex * ex + ey * ey > radius * radius) continue;
+                for (levelPlayIds(index, anchor_index)) |level_play_id| {
+                    try out.append(arena, @intCast(level_play_id));
+                }
+            }
+        }
+    }
 }
 
 pub const AreaTotals = struct {
@@ -770,16 +915,28 @@ fn nameContains(name: []const u8, needle: []const u8) bool {
     return std.mem.indexOf(u8, name, needle) != null;
 }
 
-fn chestFallback(row: DataTables.LevelEntityConfig, blueprint: BlueprintConfig) ChestFallback {
+fn chestFallback(row: DataTables.LevelEntityConfig, template: DataTables.TemplateConfig, blueprint: BlueprintConfig) ChestFallback {
     if (!isTreasureBox(blueprint.EntityType)) return .none;
-    const name = row.Name;
-    if (nameContains(name, "简易") or nameContains(name, "朴素")) return .basic;
-    if (nameContains(name, "标准") or nameContains(name, "基准")) return .standard;
-    if (nameContains(name, "精密") or nameContains(name, "丰厚")) return .advanced;
-    if (nameContains(name, "豪华") or nameContains(name, "辉光")) return .premium;
-    if (nameContains(name, "钩锁") or nameContains(name, "潮汐")) return .hook;
-    if (blueprint.EntityType == .HookTreasureBox) return .hook;
-    return .none;
+    // The tier word sits on the template ("TsEntity_标准物资箱") for the shipped
+    // boxes and on the level row ("TsEntity_3_0_精密物资箱") for map-placed ones.
+    // Either names the DropPackage band the reward row should pay out of.
+    return chestFallbackForName(row.Name) orelse chestFallbackForName(template.Name) orelse blk: {
+        if (blueprint.EntityType == .HookTreasureBox) break :blk .hook;
+        break :blk .none;
+    };
+}
+
+fn chestFallbackForName(name: std.json.Value) ?ChestFallback {
+    const text = switch (name) {
+        .string => |s| s,
+        else => return null,
+    };
+    if (nameContains(text, "简易") or nameContains(text, "朴素")) return .basic;
+    if (nameContains(text, "标准") or nameContains(text, "基准")) return .standard;
+    if (nameContains(text, "精密") or nameContains(text, "丰厚")) return .advanced;
+    if (nameContains(text, "豪华") or nameContains(text, "辉光")) return .premium;
+    if (nameContains(text, "钩锁") or nameContains(text, "潮汐")) return .hook;
+    return null;
 }
 
 /// Reward ids whose DropPackage ships an empty DropPreview (verified: 1001-1009,
@@ -817,6 +974,12 @@ fn hasVisibleConditions(components: @import("tables/entity_components/Components
 
 fn cellIndex(value: f32) i32 {
     const scaled = value / cell_size;
+    if (!std.math.isFinite(scaled)) return 0;
+    return @intFromFloat(@max(@min(scaled, 1_000_000.0), -1_000_000.0));
+}
+
+fn levelPlayCellIndex(value: f32) i32 {
+    const scaled = value / level_play_cell_size;
     if (!std.math.isFinite(scaled)) return 0;
     return @intFromFloat(@max(@min(scaled, 1_000_000.0), -1_000_000.0));
 }

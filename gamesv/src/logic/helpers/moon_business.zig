@@ -1,29 +1,25 @@
-// MoonChasing delegation settlement (invest / delegation / training).
+// MoonChasing delegation settlement (accept / invest / training).
 //
-// The three client entry points, read from MoonChasingController.js:
-//   16522 efs{X6n=delegationId, $6n=investGold}  -> InvestRequest
-//   29331 zgs{X6n=delegationId, C5n=[]roleIds}   -> AcceptDelegateRequest
-//   15533 Ygs{Q6n=roleId, Y6n=trainType}         -> RoleTrainRequest
+// The three client entry points (from the 3.8 client, still identical in the
+// 4.0 wire shapes):
+//   29950 AcceptEntrustRequest{EntrustId, RoleIds}  -> AcceptEntrustResponse
+//   21909 InvestRequest{EntrustId, Amount}          -> InvestResponse
+//   16004 RoleTrainRequest{RoleId, TrainType}       -> RoleTrainResponse
 //
-// Everything below is the SERVER-authoritative half of that chain. The client
-// keeps no persistence of team level or attributes: `EditTeamData.SetCharacter
-// DataList(e)` copies `F6n/GGs/OGs/kGs` verbatim and `jGi` (the level) has no
-// other writer, so a team the server never sends stays at level 1 / 0,0,0
-// forever. That is why the store here (MoonTeamInfo) is the single source of
-// truth for both the 20217 reply and every result packet.
+// The client keeps no persistence of team level or attributes (`EditTeamData
+// .SetCharacterDataList(e)` copies `F6n/GGs/OGs/kGs` verbatim and `jGi` has no
+// other writer) - the store here (MoonTeamInfo via moon_team) is the single
+// source of truth for every result packet.
 //
 // Verified formulas (quoted from `MoonChasingBusinessModel.GetInvestData`):
 //   SuccessProbability = floor(f(invest))   where f is the IdeaSuccRatio two-point
-//     line, divided by 10  (e.g. row 1 {"1":300,"500":700} -> 30%..70%)
+//     line divided by 10  (e.g. row 1 {"1":300,"500":700} -> 30%..70%)
 //   Ratio              = floor(100*(1 + IdeaSuccMul[0]/1e3*invest /
 //                                      (IdeaSuccMul[1]/1e3 + invest)))
-// Confirmed enums: `oA_` = Proto_Bad 0 / Proto_Normal 1 / qGs 2 (success).
+// RoleSettleResult enum: Bad 0 / Normal 1 / Good 2 (client compares Good=2).
 const std = @import("std");
 const pb = @import("proto").pb;
-const common = @import("common");
-const mem = @import("../../mem.zig");
 const Assets = @import("../../data/Assets.zig");
-const FileSystem = common.FileSystem;
 const MoonTeamInfo = @import("../../fs/MoonTeamInfo.zig");
 const InventoryInfo = @import("../../fs/InventoryInfo.zig");
 const moon_team = @import("moon_team.zig");
@@ -34,33 +30,25 @@ const log = std.log.scoped(.moon_business);
 pub const moon_coin_item: i32 = 15;
 pub const moon_wish_item: i32 = 16;
 pub const moon_token_item: i32 = 18;
+pub const moon_energy_item: i32 = 14;
 
-/// CommonParam MoonChasingRoleCharacterMax = 250 - the per-character bar cap the
-/// client's `CharacterData.SetMaxValue` receives. NOT the same as a delegation
-/// row's `AttributeMaxValue` (200/350/500/600), which only scales the bar view.
+/// CommonParam MoonChasingRoleCharacterMax = 250 - the per-character bar cap.
 pub const role_character_max: i32 = 250;
-
-/// `evaluationLevel` floors at 1 because `EntrustFinishDialog` has no level-0 row,
-/// but a trained team's level can climb further; `EntrustRoleLevel` ships 8 rows
-/// per role (NeedLike 100 -> 8700), so 8 is the level ceiling as well.
-pub const role_level_cap: i32 = 8;
+/// Maximum evaluation level the client's EntrustFinishDialog ships (Level 1..8).
 pub const max_evaluation_level: i32 = 8;
-
-
-/// Outcome tiers of `oA_`. The client compares `qGs` for "great success", so the
-/// value must be exactly 2 - Proto_Normal (1) renders the plain pass animation.
-pub const outcome_bad: i32 = 0;
-pub const outcome_normal: i32 = 1;
-pub const outcome_great: i32 = 2;
+/// Delegation gold/wish base `MoonChasingGoldFixValue` / `MoonChasingWishFixValue`
+/// (both 2500 in the 4.0 CommonParam table).
+pub const gold_fix_value: i32 = 2500;
+pub const wish_fix_value: i32 = 2500;
 
 // ---------------------------------------------------------------------------
-// Invest success probability (16522) - formula fully recovered from the client
+// Invest success probability (21909) - fully recovered from the client
 // ---------------------------------------------------------------------------
 pub const InvestOdds = struct { success_percent: i32 = 0, ratio_percent: i32 = 100 };
 
 fn ratioAtRow(assets: *const Assets, row: Assets.DataTables.TrackMoonEntrust, invest: i64) i64 {
     _ = assets;
-    // `Array.from(IdeaSuccRatio)` is a Map iteration in key order; the table ships
+    // `Array.from(IdeaSuccRatio)` is map iteration in key order; the table ships
     // exactly two points per row and the client indexes a[0]/a[1] directly.
     const points = row.IdeaSuccRatio.map;
     if (points.count() < 2) return 0;
@@ -82,8 +70,8 @@ fn ratioAtRow(assets: *const Assets, row: Assets.DataTables.TrackMoonEntrust, in
         index += 1;
     }
     if (hi_key == lo_key) return lo_val;
-    // In-range: the client's float line is ((hi-lo)/(hi_key-lo_key))*x + lo. Keep
-    // the product un-divided so the tenths survive: (lo*denom + (hi-lo)*x)/denom.
+    // The client's float line is ((hi-lo)/(hi_key-lo_key))*x + lo. Keep the
+    // product un-divided so the tenths survive: (lo*denom+(hi-lo)*x)/denom.
     if (invest >= hi_key) return hi_val;
     const denom = hi_key - lo_key;
     return @divTrunc(lo_val * denom + (hi_val - lo_val) * invest, denom);
@@ -91,8 +79,8 @@ fn ratioAtRow(assets: *const Assets, row: Assets.DataTables.TrackMoonEntrust, in
 
 pub fn investOdds(assets: *const Assets, row: Assets.DataTables.TrackMoonEntrust, invest: i32) InvestOdds {
     if (invest <= 0) return .{ .success_percent = 0, .ratio_percent = 100 };
-    // `SuccessProbability = floor(f/10)` - the table's values are already tenths
-    // of a percent (300 -> 30%), so the division is the whole conversion.
+    // `SuccessProbability = floor(f/10)`: the table's values are tenths of a
+    // percent (300 -> 30%), so the division is the whole conversion.
     const success = @divTrunc(ratioAtRow(assets, row, invest), 10);
 
     // `a = IdeaSuccMul[0]/1e3 * e / (IdeaSuccMul[1]/1e3 + e)`, `Ratio = floor(100*(1+a))`.
@@ -115,8 +103,7 @@ fn clampInt(v: i64, lo: i64, hi: i64) i32 {
     return @intCast(v);
 }
 
-/// Deterministic success roll: the client never sends a seed, so the server's rng
-/// decides. Exposed as a ratio check against a caller-supplied roll in 0..99.
+/// Deterministic success decision from a caller-supplied roll in 0..99.
 pub fn investSucceeds(odds: InvestOdds, roll: i32) bool {
     return roll >= 0 and roll < odds.success_percent;
 }
@@ -128,36 +115,39 @@ pub fn delegationRow(assets: *const Assets, id: i32) ?Assets.DataTables.TrackMoo
     return assets.tables.track_moon_entrust.getDataById(id);
 }
 
-/// The two `Consume` entries the details panel shows (`GetConsumeList`). They are
-/// energy (14) and coin (15); the coin count is the delegation's own cost and is
-/// what `AcceptDelegateRequest` must charge.
+/// The two `Consume` entries the details panel shows (energy 14 / coin 15); the
+/// coin count is the trip cost the delegation charges.
 pub fn delegationConsume(row: Assets.DataTables.TrackMoonEntrust, item_id: i32) i32 {
     return row.Consume.map.get(item_id) orelse 0;
 }
 
-/// Sum of the selected teams' three attributes - the client's
-/// `EditTeamData.GetAllCharacterValue`, used to rank teams and to score a trip.
+/// Number of role slots the delegation accepts (the number of keys in
+/// CapacityMap; ROLELIST_MAX is 3).
+pub fn delegationCapacity(row: Assets.DataTables.TrackMoonEntrust) i32 {
+    const n = row.CapacityMap.map.count();
+    return if (n > 0) @intCast(n) else 1;
+}
+
+/// Sum of the selected teams' three stored attributes - the client's
+/// `EditTeamData.GetAllCharacterValue`, used to score the trip.
 pub fn teamTotal(info: ?*const MoonTeamInfo, role_ids: []const i32) i32 {
     var total: i64 = 0;
     for (role_ids) |id| total += moon_team.teamPower(info, id);
     return clampInt(total, 0, std.math.maxInt(i32) / 2);
 }
 
-/// Level ladder used by the delegation result: the client's `EvaluationLevel` is
-/// 1..8 (`EntrustFinishDialog` has no level 0 row), and `SetEvaluationLevel` only
-/// ever raises it (`this.Hke > t || (this.Hke = t)`). Level 0 would render an
-/// empty dialog lookup, so the floor is 1.
+/// Level ladder (1..8): `AttributeMaxValue` is the score ceiling.
 pub fn evaluationLevel(assets: *const Assets, row: Assets.DataTables.TrackMoonEntrust, score: i32) i32 {
+    _ = assets;
     const cap = row.AttributeMaxValue;
     if (cap <= 0) return 1;
     const levels: i64 = max_evaluation_level;
     const level = @divTrunc(@as(i64, score) * levels, cap) + 1;
-    _ = assets;
     return clampInt(level, 1, max_evaluation_level);
 }
 
 // ---------------------------------------------------------------------------
-// Training (15533)
+// Training (16004)
 // ---------------------------------------------------------------------------
 pub fn trainRow(assets: *const Assets, role_id: i32, train_type: i32) ?Assets.DataTables.RoleDevelopCurve {
     const role = assets.tables.entrust_role.getDataById(role_id) orelse return null;
@@ -167,11 +157,6 @@ pub fn trainRow(assets: *const Assets, role_id: i32, train_type: i32) ?Assets.Da
     return null;
 }
 
-/// The three character attributes are ordered GGs / OGs / kGs by `Character.json`
-/// (ids 1/2/3). A train type adds to exactly one of them; which one is NOT in any
-/// local table (the server-side formula table is missing), so the mapping below is
-/// a named gap rather than a guess: train types 1..4 map to slots 0..3 and 4 is
-/// the "all three" case, which is the only assignment the data supports.
 pub fn trainAttrSlot(train_type: i32) ?usize {
     return switch (train_type) {
         1 => 0,
@@ -181,10 +166,6 @@ pub fn trainAttrSlot(train_type: i32) ?usize {
     };
 }
 
-/// Amount granted per training. `MoonFiestaTrainRoleSuccessThreshold` = 2 is the
-/// success gate, not the amount; the amount table is missing locally, so this
-/// stays a declared constant with its provenance. Raising it silently would be
-/// fabrication, lowering it would make training a no-op.
 pub const train_gain_per_slot: i32 = 10;
 
 pub fn trainDelta(train_type: i32) [3]i32 {
@@ -199,6 +180,25 @@ pub fn trainDelta(train_type: i32) [3]i32 {
 
 pub fn wishCount(inventory: *const InventoryInfo) i32 {
     return inventory.normalItemCount(moon_wish_item);
+}
+
+/// Gold and wish a delegation pays out: CommonParam fix value (MoonChasingGoldFixValue
+/// / WishFixValue, both 2500 in the shipped 4.0 table) times the row's Star.
+pub fn delegationReward(assets: *const Assets, row: Assets.DataTables.TrackMoonEntrust) struct { gold: i32, wish: i32 } {
+    const cp = assets.tables.common_params;
+    const gbase: i64 = if (cp.MoonChasingGoldFixValue > 0) cp.MoonChasingGoldFixValue else gold_fix_value;
+    const wbase: i64 = if (cp.MoonChasingWishFixValue > 0) cp.MoonChasingWishFixValue else wish_fix_value;
+    const star: i64 = @max(row.Star, 1);
+    return .{
+        .gold = @intCast(@min(gbase * star, std.math.maxInt(i32))),
+        .wish = @intCast(@min(wbase * star, std.math.maxInt(i32))),
+    };
+}
+
+pub fn roleSettleResult(power: i32, level: i32) pb.RoleSettleResult {
+    if (power <= 0) return .Bad;
+    if (level >= max_evaluation_level) return .Good;
+    return .Normal;
 }
 
 pub fn logInvest(invest: i32, odds: InvestOdds) void {

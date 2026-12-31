@@ -12,6 +12,8 @@ const PlayerEchoComponent = @import("../component/player/PlayerEchoComponent.zig
 const echo_growth = @import("echo_growth.zig");
 const quest_spawn = @import("quest_spawn.zig");
 const world_reward = @import("world_reward.zig");
+const WorldState = @import("../../fs/WorldState.zig");
+const file_util = @import("../../fs/file_util.zig");
 const daily_progress = @import("daily_progress.zig");
 const EchoDropRegistry = @import("../../fs/EchoDropRegistry.zig");
 const MonsterCaptureComponent = @import("../component/entity/MonsterCaptureComponent.zig");
@@ -201,10 +203,13 @@ fn refresh(ctx: Ctx, center: [3]f32) !void {
     for (sorted) |candidate| {
         const entry = &ctx.assets.world.entries[candidate.entry_index];
 
-        // The story owns the cast of every scene a mainline quest visits,
-        // including alternate positions of the same speaker. Ambient refresh
-        // must not recreate dismissed actors.
-        if (entry.kind == .npc and ctx.scene.story_interior and entry.in_sleep) continue;
+        // InSleep=true marks an entity the story wakes on demand (93k rows,
+        // 46k on the main world map alone). Ambient refresh runs only on world
+        // maps (refresh() returns early unless worldMapId() qualifies), and must
+        // not recreate a sleep-flagged NPC the story has not awakened; spawning
+        // it here would show a character that should still be hidden or has
+        // already been dismissed. Monsters keep their own plot handling below.
+        if (entry.kind == .npc and entry.in_sleep) continue;
         const plot_boss = entry.kind == .monster and plotBossEntry(ctx.assets, entry);
         switch (entry.kind) {
             .monster => if (!plot_boss and monster_count >= max_monsters) continue,
@@ -635,11 +640,52 @@ fn selectLevelPlayReward(ctx: Ctx, spawned: PlayerWorldComponent.Spawned) LevelP
     return .{ .level_play_id = spawned.level_play_id, .reward_id = 0 };
 }
 
+const StagedConsumed = struct {
+    save: ?FileSystem.Save = null,
+    pending: ?[]WorldState.Consumed = null,
+};
+
+fn prepareConsumedWorldSave(
+    ctx: Ctx,
+    map_id: i32,
+    entity_id: i64,
+) !StagedConsumed {
+    if (ctx.world_comp.isConsumed(map_id, entity_id)) return .{};
+    const old = ctx.world_comp.info.consumed;
+    const next = try ctx.alloc.gpa.alloc(WorldState.Consumed, old.len + 1);
+    errdefer ctx.alloc.gpa.free(next);
+    @memcpy(next[0..old.len], old);
+    next[old.len] = .{ .map_id = map_id, .entity_id = entity_id };
+    var view = ctx.world_comp.info;
+    view.consumed = next;
+    const save: FileSystem.Save = .{
+        .path = try std.fmt.allocPrint(ctx.alloc.arena, "player/{d}/{s}", .{ ctx.world_comp.player_id, WorldState.data_path }),
+        .content = try file_util.serializeZon(ctx.alloc.arena, view),
+    };
+    return .{ .save = save, .pending = next };
+}
+
+fn commitConsumedWorld(ctx: Ctx, pending: ?[]WorldState.Consumed) void {
+    const next = pending orelse return;
+    if (ctx.world_comp.info.consumed.len != 0) ctx.alloc.gpa.free(ctx.world_comp.info.consumed);
+    ctx.world_comp.info.consumed = next;
+}
+
 fn grantSpawnedReward(ctx: Ctx, spawned: PlayerWorldComponent.Spawned, granted_reward_id: i32) !void {
     const reward_id = if (granted_reward_id != 0) granted_reward_id else spawned.reward_id;
+    const staged: StagedConsumed = if (spawned.persist_consumed)
+        try prepareConsumedWorldSave(ctx, spawned.map_id, spawned.config_id)
+    else
+        .{};
+    var committed = false;
+    defer if (!committed) {
+        if (staged.pending) |p| ctx.alloc.gpa.free(p);
+    };
+
+    var granted = false;
     if (reward_id != 0) {
         if (spawned.level_play_reward) {
-            try world_reward.grantExchangeReward(
+            try world_reward.grantExchangeRewardWithSave(
                 ctx.fs,
                 ctx.conn,
                 ctx.io,
@@ -649,9 +695,11 @@ fn grantSpawnedReward(ctx: Ctx, spawned: PlayerWorldComponent.Spawned, granted_r
                 ctx.basic_comp,
                 reward_id,
                 playerWorldLevel(ctx.basic_comp),
+                staged.save,
             );
+            granted = true;
         } else if (world_reward.hasResolvableSource(ctx.assets, reward_id)) {
-            try world_reward.grantReward(
+            try world_reward.grantRewardWithSave(
                 ctx.fs,
                 ctx.conn,
                 ctx.io,
@@ -660,9 +708,11 @@ fn grantSpawnedReward(ctx: Ctx, spawned: PlayerWorldComponent.Spawned, granted_r
                 ctx.inventory_comp,
                 ctx.basic_comp,
                 reward_id,
+                staged.save,
             );
+            granted = true;
         } else if (spawned.chest_fallback != .none) {
-            try world_reward.grantChestFallback(
+            try world_reward.grantChestFallbackWithSave(
                 ctx.fs,
                 ctx.conn,
                 ctx.io,
@@ -671,7 +721,9 @@ fn grantSpawnedReward(ctx: Ctx, spawned: PlayerWorldComponent.Spawned, granted_r
                 ctx.inventory_comp,
                 ctx.basic_comp,
                 spawned.chest_fallback,
+                staged.save,
             );
+            granted = true;
         } else if (spawned.reward_expected) {
             log.warn(
                 "world entity {d} reward {d} has no resolvable drop_package row; drop skipped",
@@ -679,7 +731,7 @@ fn grantSpawnedReward(ctx: Ctx, spawned: PlayerWorldComponent.Spawned, granted_r
             );
         }
     } else if (spawned.chest_fallback != .none) {
-        try world_reward.grantChestFallback(
+        try world_reward.grantChestFallbackWithSave(
             ctx.fs,
             ctx.conn,
             ctx.io,
@@ -688,15 +740,16 @@ fn grantSpawnedReward(ctx: Ctx, spawned: PlayerWorldComponent.Spawned, granted_r
             ctx.inventory_comp,
             ctx.basic_comp,
             spawned.chest_fallback,
+            staged.save,
         );
+        granted = true;
     }
 
-    if (spawned.persist_consumed) {
-        try ctx.world_comp.markConsumed(ctx.alloc.gpa, spawned.map_id, spawned.config_id);
-        ctx.world_comp.save(ctx.fs, ctx.alloc.arena) catch |err| {
-            log.err("failed to save world state: {t}", .{err});
-        };
+    if (staged.save) |save| {
+        if (!granted) try ctx.fs.writeRewards(&.{save});
     }
+    commitConsumedWorld(ctx, staged.pending);
+    committed = true;
 }
 
 fn consumeSpawned(ctx: Ctx, entity_id: i64, kinds: []const PlayerWorldComponent.Kind) bool {
@@ -740,7 +793,13 @@ fn consumeSpawned(ctx: Ctx, entity_id: i64, kinds: []const PlayerWorldComponent.
             };
         } else {
             if (world_reward.hasResolvableSource(ctx.assets, spawned.reward_id)) {
-                world_reward.resolveReward(ctx.assets, spawned.reward_id, &resolved, ctx.alloc.arena) catch |err| {
+                world_reward.resolveRewardAtWorldLevel(
+                    ctx.assets,
+                    spawned.reward_id,
+                    playerWorldLevel(ctx.basic_comp),
+                    &resolved,
+                    ctx.alloc.arena,
+                ) catch |err| {
                     log.err(
                         "failed to resolve reward {d} for one-time world entity {d}: {t}",
                         .{ spawned.reward_id, spawned.config_id, err },
@@ -786,6 +845,13 @@ fn consumeSpawned(ctx: Ctx, entity_id: i64, kinds: []const PlayerWorldComponent.
             }) catch {};
             ctx.conn.push(ctx.alloc.gpa, ctx.io, pb.LevelPlayInfoNotify{ .LevelPlayInfo = infos }) catch |err| {
                 log.warn("failed to push level play info after claim: {t}", .{err});
+            };
+            ctx.conn.push(ctx.alloc.gpa, ctx.io, pb.LevelPlayStateNotify{
+                .Id = spawned.level_play_id,
+                .CompleteNumber = claim.claim_count,
+                .State = 3,
+            }) catch |err| {
+                log.warn("failed to push level play state after claim: {t}", .{err});
             };
         } else |err| {
             log.err("failed to record level play claim {d}: {t}", .{ level_play_choice.level_play_id, err });
@@ -839,6 +905,7 @@ pub fn collectEntity(ctx: Ctx, entity_id: i64) CollectOutcome {
 }
 
 pub fn onInteractOption(ctx: Ctx, entity_id: i64, option_index: i32) bool {
+
     if (findSpawnedIndex(ctx, entity_id)) |index| {
         const spawned = ctx.world_comp.spawned.items[index];
         if (spawned.level_play_reward and option_index != 0) return false;
@@ -854,6 +921,15 @@ pub fn onTreasureBox(ctx: Ctx, entity_id: i64) bool {
     return consumeSpawned(ctx, entity_id, &.{ .collectible, .destructible });
 }
 
+// The interactive level-play reward entity (a bound chest the client identifies
+// by its own id) pays only when it is actually a spawned level-play reward;
+// any other entity id is refused so a stray report cannot mint loot.
+pub fn onLevelPlayReward(ctx: Ctx, entity_id: i64) bool {
+    const index = findSpawnedIndex(ctx, entity_id) orelse return false;
+    if (!ctx.world_comp.spawned.items[index].level_play_reward) return false;
+    return consumeSpawned(ctx, entity_id, &.{ .collectible });
+}
+
 pub fn onAnimalDrop(ctx: Ctx, entity_id: i64) bool {
     return consumeSpawned(ctx, entity_id, &.{ .animal, .monster });
 }
@@ -865,7 +941,13 @@ pub fn grantEntityRewardFallback(ctx: Ctx, entity_id: i64) !bool {
     const info = world_reward.findEntityReward(ctx.assets, map_id, entity_id) orelse return false;
     if (info.reward_id == 0 or !world_reward.hasResolvableSource(ctx.assets, info.reward_id)) return false;
 
-    try world_reward.grantReward(
+    const staged = try prepareConsumedWorldSave(ctx, map_id, entity_id);
+    var committed = false;
+    defer if (!committed) {
+        if (staged.pending) |p| ctx.alloc.gpa.free(p);
+    };
+
+    try world_reward.grantRewardWithSave(
         ctx.fs,
         ctx.conn,
         ctx.io,
@@ -874,11 +956,10 @@ pub fn grantEntityRewardFallback(ctx: Ctx, entity_id: i64) !bool {
         ctx.inventory_comp,
         ctx.basic_comp,
         info.reward_id,
+        staged.save,
     );
-    try ctx.world_comp.markConsumed(ctx.alloc.gpa, map_id, entity_id);
-    ctx.world_comp.save(ctx.fs, ctx.alloc.arena) catch |err| {
-        log.err("failed to save world state after entity reward {d}: {t}", .{ entity_id, err });
-    };
+    commitConsumedWorld(ctx, staged.pending);
+    committed = true;
     log.info("granted entity reward {d} for entity {d}", .{ info.reward_id, entity_id });
     return true;
 }

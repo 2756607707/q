@@ -96,8 +96,8 @@ pub fn decode(reader: *Io.Reader) !Message {
     };
 }
 
-pub fn decrypt(message: *Message, key: [32]u8) void {
-    message.payload.len = encryption.aesDecrypt(message.payload, key, message.payload);
+pub fn decrypt(message: *Message, key: [32]u8) !void {
+    message.payload.len = try encryption.aesDecrypt(message.payload, key, message.payload);
     const seq_no = switch (message.header) {
         inline else => |header| header.seq_no,
     };
@@ -137,41 +137,10 @@ pub fn encodeAlloc(header: Header, message: anytype, gpa: Allocator, key: ?[32]u
     }
 
     const buffer = try allocating.toOwnedSlice();
-    std.mem.writeInt(u24, buffer[0..3], @truncate(buffer.len - 3), .little);
-    std.mem.writeInt(u32, buffer[crc_index..][0..4], hashed.hasher.final(), .little);
-
-    return buffer;
-}
-
-
-pub fn encodeRawAlloc(header: Header, payload: []const u8, gpa: Allocator, key: ?[32]u8) ![]u8 {
-    var allocating = Io.Writer.Allocating.init(gpa);
-    defer allocating.deinit();
-
-    const w = &allocating.writer;
-    try w.writeInt(u24, 0, .little);
-    try header.encode(w);
-
-    const crc_index = allocating.written().len;
-    try w.writeInt(u32, 0, .little); // checksum
-
-    var hashed = Io.Writer.Hashed(Crc32).initHasher(&allocating.writer, .init(), "");
-    const writer = &hashed.writer;
-
-    if (key) |k| {
-        const buffer: []u8 = gpa.alloc(u8, encryption.EcbWriter.suggestBufferSize(payload.len)) catch "";
-        defer gpa.free(buffer);
-
-        var ew = encryption.EcbWriter.init(k, writer, header.getSeqNo(), payload.len, buffer);
-        try ew.interface.writeAll(payload);
-        try ew.interface.flush();
-        try ew.finish();
-    } else {
-        try writer.writeAll(payload);
-    }
-
-    const buffer = try allocating.toOwnedSlice();
-    std.mem.writeInt(u24, buffer[0..3], @truncate(buffer.len - 3), .little);
+    errdefer gpa.free(buffer);
+    const payload_len = buffer.len - 3;
+    if (payload_len > std.math.maxInt(u24)) return error.MessageTooLarge;
+    std.mem.writeInt(u24, buffer[0..3], @intCast(payload_len), .little);
     std.mem.writeInt(u32, buffer[crc_index..][0..4], hashed.hasher.final(), .little);
 
     return buffer;
@@ -192,7 +161,9 @@ pub const Queue = struct {
     pub fn fill(queue: *Queue, reader: *Io.Reader) !void {
         if (queue.expected_len == null) {
             queue.accumulator.clearRetainingCapacity();
-            queue.expected_len = reader.takeInt(u24, .little) catch return;
+            const len = reader.takeInt(u24, .little) catch return;
+            if (len > 1024 * 1024) return error.MessageTooLarge;
+            queue.expected_len = len;
         }
 
         const limit: Io.Limit = .limited(queue.expected_len.? - queue.accumulator.written().len);

@@ -219,23 +219,33 @@ pub fn claimReward(
 
     var next = info;
     markClaimed(&next, reward_type);
-    try saveInfo(fs, player_id, next, alloc.arena);
 
     var resolved: std.ArrayList(reward.Item) = .empty;
     try reward.resolveReward(assets, reward_id, &resolved, alloc.arena);
+    var valid_items: std.ArrayList(reward.Item) = .empty;
     var reward_items: std.ArrayList(pb.MapEntry(i32, i32)) = .empty;
     for (resolved.items) |item| {
+        if (item.id <= 0 or item.count <= 0) continue;
+        try valid_items.append(alloc.arena, item);
         try reward_items.append(alloc.arena, .{ .key = item.id, .value = item.count });
     }
 
-    reward.grantReward(fs, conn, io, alloc, assets, inventory_comp, basic_comp, reward_id) catch |err| {
-        log.err("failed to grant phantom collect reward {d} for player {d}: {t}", .{
-            reward_id,
-            player_id,
-            err,
-        });
-        return err;
-    };
+    if (valid_items.items.len == 0) {
+        try saveInfo(fs, player_id, next, alloc.arena);
+    } else {
+        const save: FileSystem.Save = .{
+            .path = try std.fmt.allocPrint(alloc.arena, "player/{d}/{s}", .{ player_id, PhantomCollectInfo.data_path }),
+            .content = try file_util.serializeZon(alloc.arena, next),
+        };
+        reward.grantItems(fs, conn, io, alloc, assets, inventory_comp, basic_comp, reward_id, valid_items.items, save) catch |err| {
+            log.err("failed to commit phantom collect reward {d} for player {d}: {t}", .{
+                reward_id,
+                player_id,
+                err,
+            });
+            return err;
+        };
+    }
 
     return .{
         .code = .Success,

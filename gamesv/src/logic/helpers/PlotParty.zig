@@ -8,6 +8,7 @@ roles: *@import("../component/player/PlayerRoleComponent.zig"),
 weapons: *@import("../component/player/PlayerWeaponComponent.zig"),
 echoes: *@import("../component/player/PlayerEchoComponent.zig"),
 active: i32 = 0,
+owner_side: bool = false,
 temporary: []const i64 = &.{},
 
 fn sendGroup(ctx: Ctx, current: i32, roles: std.ArrayList(pb.FightRoleInfo)) !void {
@@ -25,7 +26,9 @@ pub fn begin(ctx: Ctx) !void {
     const scene = ctx.scene;
     const party = if (scene.plot_party) |*v| v else return;
     if (party.active != 0 or scene.instance.players.len != 1) return;
-    const team = &scene.formation_info.formations[@intCast(scene.formation_info.cur_formation)];
+    const cur_idx = std.math.cast(usize, scene.formation_info.cur_formation) orelse return;
+    if (cur_idx >= scene.formation_info.formations.len) return;
+    const team = &scene.formation_info.formations[cur_idx];
     const gender = ctx.basic_comp.info.attributes.sex;
     const hero = Role.currentFormationMainRoleId(ctx.assets, scene, gender) orelse
         Role.selectedMainRoleId(ctx.assets, party.roles, gender, ctx.basic_comp.info.selected_main_role_id) orelse return;
@@ -69,18 +72,32 @@ pub fn begin(ctx: Ctx) !void {
     try cast.append(ctx.alloc.arena, .{ .RoleId = hero, .EntityId = actor });
     try sendGroup(ctx, hero, cast);
     party.active = hero;
+    party.owner_side = ctx.side;
 }
 
 pub fn restore(ctx: Ctx) !void {
     const scene = ctx.scene;
     const party = if (scene.plot_party) |*v| v else return;
-    if (party.active == 0) return;
-    const team = &scene.formation_info.formations[@intCast(scene.formation_info.cur_formation)];
+    if (party.active == 0 or party.owner_side != ctx.side) return;
+    const cur_idx = std.math.cast(usize, scene.formation_info.cur_formation) orelse return;
+    if (cur_idx >= scene.formation_info.formations.len) return;
+    const team = &scene.formation_info.formations[cur_idx];
     var original: std.ArrayList(pb.FightRoleInfo) = .empty;
     for (team.roles) |slot| {
         const member = slot orelse continue;
         try original.append(ctx.alloc.arena, .{
             .RoleId = member.role_id, .EntityId = member.entity_id, .OnStageWithoutControl = member.on_stage_without_control,
+        });
+    }
+    const slice = scene.entities.slice();
+    for (slice.items(.entity_id), slice.items(.config), slice.items(.mecha), slice.items(.player_id)) |eid, cfg, maybe_mecha, maybe_pid| {
+        if (maybe_mecha == null) continue;
+        const pid = maybe_pid orelse continue;
+        if (pid.id != scene.player_id) continue;
+        try original.append(ctx.alloc.arena, .{
+            .RoleId = cfg.config_id,
+            .EntityId = eid.net_id,
+            .OnStageWithoutControl = false,
         });
     }
     try sendGroup(ctx, team.cur_role, original);

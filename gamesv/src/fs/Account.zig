@@ -18,7 +18,28 @@ const LoginAccount = struct {
     sex: i32 = 0,
 };
 
+pub fn validateName(name: []const u8) bool {
+    if (name.len == 0 or name.len > 64) return false;
+    if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return false;
+    for (name) |c| {
+        const allowed = (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or
+            (c >= '0' and c <= '9') or c == '_' or c == '-' or c == '.';
+        if (!allowed) return false;
+    }
+    return true;
+}
+
+pub fn validateLoginToken(arena: Allocator, fs: *FileSystem, name: []const u8, token: []const u8) !bool {
+    if (!validateName(name) or token.len == 0) return false;
+    const account_path = try std.fmt.allocPrint(arena, "account/{s}", .{name});
+    const account_data = try fs.readFile(arena, account_path) orelse return false;
+    const login_account = file_util.parseZon(LoginAccount, arena, account_data, account_path) catch return false;
+    if (!std.mem.eql(u8, login_account.user_id, name) and !std.mem.eql(u8, login_account.user_name, name)) return false;
+    return login_account.token.len > 0 and std.mem.eql(u8, login_account.token, token);
+}
+
 pub fn loadOrCreate(arena: Allocator, fs: *FileSystem, name: []const u8) !Account {
+    if (!validateName(name)) return error.InvalidAccountName;
     const log = std.log.scoped(.account_load);
 
     const account_file_path = try std.fmt.allocPrint(arena, "account/link/{s}", .{name});

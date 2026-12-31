@@ -322,17 +322,15 @@ pub fn claimHarvestPoint(
         return out;
     }
     info = try activity_progress.set(ctx.alloc.arena, info, activity_id, grp_harvest_point_claimed, row.Id, 1);
-    if (!simple_activity2.saveInfo(ctx.fs, ctx.alloc.arena, ctx.player_id, info)) {
+    const save = activity_progress.prepareSave(ctx.alloc.arena, ctx.player_id, info) catch {
         out.code = .InternalError;
         return out;
-    }
-    if (row.Reward > 0) {
-        _ = activity_reward.grantDrop(ctx.reward(), row.Reward) catch |err| {
-            log.err("failed to grant harvest point reward {d}: {t}", .{ row.Id, err });
-            out.code = .InternalError;
-            return out;
-        };
-    }
+    };
+    _ = activity_reward.grantDropWithSaves(ctx.reward(), if (row.Reward > 0) row.Reward else 0, &.{save}) catch |err| {
+        log.err("failed to grant harvest point reward {d}: {t}", .{ row.Id, err });
+        out.code = .InternalError;
+        return out;
+    };
     out.reward_map = try rewardPreviewMap(ctx.alloc.arena, assets, row.Reward);
 
     var updates: std.ArrayList(pb.ActPb_eMs) = .empty;
@@ -377,17 +375,15 @@ pub fn claimHarvestLevel(
         return out;
     }
     info = try activity_progress.set(ctx.alloc.arena, info, activity_id, grp_harvest_level_claimed, row.InstanceID, 1);
-    if (!simple_activity2.saveInfo(ctx.fs, ctx.alloc.arena, ctx.player_id, info)) {
+    const save = activity_progress.prepareSave(ctx.alloc.arena, ctx.player_id, info) catch {
         out.code = .InternalError;
         return out;
-    }
-    if (row.Reward > 0) {
-        _ = activity_reward.grantDrop(ctx.reward(), row.Reward) catch |err| {
-            log.err("failed to grant harvest level reward {d}: {t}", .{ row.InstanceID, err });
-            out.code = .InternalError;
-            return out;
-        };
-    }
+    };
+    _ = activity_reward.grantDropWithSaves(ctx.reward(), if (row.Reward > 0) row.Reward else 0, &.{save}) catch |err| {
+        log.err("failed to grant harvest level reward {d}: {t}", .{ row.InstanceID, err });
+        out.code = .InternalError;
+        return out;
+    };
     out.reward_map = try rewardPreviewMap(ctx.alloc.arena, assets, row.Reward);
 
     var updates: std.ArrayList(pb.ActPb_mks) = .empty;
@@ -650,10 +646,15 @@ pub fn claimFarmGoldLevelRewards(
     for (rows.items) |row| {
         info = try activity_progress.set(ctx.alloc.arena, info, activity_id, grp_farmgold_level_claimed, row.InstId, 1);
     }
-    if (!simple_activity2.saveInfo(ctx.fs, ctx.alloc.arena, ctx.player_id, info)) return .InternalError;
+    var drop_ids: std.ArrayList(i32) = .empty;
     for (rows.items) |row| {
-        if (row.RewardId > 0) activity_reward.grantDropOrLog(ctx.reward(), row.RewardId, "farmgold_level");
+        if (row.RewardId > 0) try drop_ids.append(ctx.alloc.arena, row.RewardId);
     }
+    const save = activity_progress.prepareSave(ctx.alloc.arena, ctx.player_id, info) catch return .InternalError;
+    _ = activity_reward.grantDropsWithSaves(ctx.reward(), drop_ids.items, &.{save}) catch |err| {
+        log.err("failed to commit farmgold_level: {t}", .{err});
+        return .InternalError;
+    };
     for (rows.items) |row| {
         pushFarmGoldLevelNotify(ctx, activity_id, row, info);
     }
@@ -688,10 +689,15 @@ pub fn claimFarmGoldPointRewards(
     for (rows.items) |row| {
         info = try activity_progress.set(ctx.alloc.arena, info, activity_id, grp_farmgold_point_claimed, row.Id, 1);
     }
-    if (!simple_activity2.saveInfo(ctx.fs, ctx.alloc.arena, ctx.player_id, info)) return .InternalError;
+    var drop_ids: std.ArrayList(i32) = .empty;
     for (rows.items) |row| {
-        if (row.RewardId > 0) activity_reward.grantDropOrLog(ctx.reward(), row.RewardId, "farmgold_point");
+        if (row.RewardId > 0) try drop_ids.append(ctx.alloc.arena, row.RewardId);
     }
+    const save = activity_progress.prepareSave(ctx.alloc.arena, ctx.player_id, info) catch return .InternalError;
+    _ = activity_reward.grantDropsWithSaves(ctx.reward(), drop_ids.items, &.{save}) catch |err| {
+        log.err("failed to commit farmgold_point: {t}", .{err});
+        return .InternalError;
+    };
     return .Success;
 }
 
@@ -739,17 +745,17 @@ fn dropCatchLevelEntry(
     info: ActivityProgressInfo,
     activity_id: i32,
     row: Assets.DataTables.DropCatchGameplay,
-) !pb.ActPb_ntC {
+) !pb.DropCatchLevelInfo {
     const score = dropCatchEffectiveScore(assets, info, activity_id, row);
     var states: std.ArrayList(i32) = .empty;
     for (row.RewardIds) |reward_id| {
         try states.append(arena, dropCatchRewardState(assets, info, activity_id, reward_id, score));
     }
     return .{
-        .F1 = row.Id,
-        .F2 = states,
-        .F3 = 0,
-        .F4 = score,
+        .DropCatchId = row.Id,
+        .RewardStates = states,
+        .UnlockTime = 0,
+        .Score = score,
     };
 }
 
@@ -759,11 +765,10 @@ fn pushDropCatchLevelNotify(
     row: Assets.DataTables.DropCatchGameplay,
     info: ActivityProgressInfo,
 ) void {
-    var entries: std.ArrayList(pb.ActPb_ntC) = .empty;
-    entries.append(ctx.alloc.arena, dropCatchLevelEntry(ctx.alloc.arena, ctx.assets, info, activity_id, row) catch return) catch return;
-    ctx.conn.push(ctx.alloc.gpa, ctx.io, pb.Act22284Notify{ .F11 = entries }) catch |err| {
-        log.warn("failed to push dropcatch level notify {d}: {t}", .{ row.Id, err });
-    };
+    _ = ctx;
+    _ = activity_id;
+    _ = row;
+    _ = info;
 }
 
 pub fn buildDropCatch(ctx: simple_activity2.BuildContext) !pb.DropCatchActivityInfo {
@@ -773,12 +778,7 @@ pub fn buildDropCatch(ctx: simple_activity2.BuildContext) !pb.DropCatchActivityI
     for (assets.tables.drop_catch_gameplay.items) |row| {
         if (row.ActivityId != ctx.activity_id) continue;
         const entry = try dropCatchLevelEntry(ctx.allocator, assets, info, ctx.activity_id, row);
-        try data.DropCatchLevelInfos.append(ctx.allocator, .{
-            .DropCatchId = entry.F1,
-            .RewardStates = entry.F2,
-            .UnlockTime = entry.F3,
-            .Score = entry.F4,
-        });
+        try data.DropCatchLevelInfos.append(ctx.allocator, entry);
     }
     return data;
 }
@@ -817,10 +817,15 @@ pub fn claimDropCatchRewards(
     for (rewards.items) |reward| {
         info = try activity_progress.set(ctx.alloc.arena, info, row.ActivityId, grp_dropcatch_reward_state, reward.Id, 2);
     }
-    if (!simple_activity2.saveInfo(ctx.fs, ctx.alloc.arena, ctx.player_id, info)) return .InternalError;
+    var drop_ids: std.ArrayList(i32) = .empty;
     for (rewards.items) |reward| {
-        if (reward.DropId > 0) activity_reward.grantDropOrLog(ctx.reward(), reward.DropId, "dropcatch_reward");
+        if (reward.DropId > 0) try drop_ids.append(ctx.alloc.arena, reward.DropId);
     }
+    const save = activity_progress.prepareSave(ctx.alloc.arena, ctx.player_id, info) catch return .InternalError;
+    _ = activity_reward.grantDropsWithSaves(ctx.reward(), drop_ids.items, &.{save}) catch |err| {
+        log.err("failed to grant dropcatch rewards: {t}", .{err});
+        return .InternalError;
+    };
     pushDropCatchLevelNotify(ctx, row.ActivityId, row, info);
     return .Success;
 }
@@ -1026,13 +1031,16 @@ pub fn completeTetrisLevel(
         info = try activity_progress.set(ctx.alloc.arena, info, activity_id, grp_tetris_unlock_time, level_id, request.F4);
     }
     info = try activity_progress.set(ctx.alloc.arena, info, activity_id, grp_tetris_state, level_id, new_state);
-    if (!simple_activity2.saveInfo(ctx.fs, ctx.alloc.arena, ctx.player_id, info)) {
+    const save = activity_progress.prepareSave(ctx.alloc.arena, ctx.player_id, info) catch {
         out.code = .InternalError;
         return out;
-    }
-    if (completed and !already_finished and row.DropId > 0) {
-        activity_reward.grantDropOrLog(ctx.reward(), row.DropId, "tetris");
-    }
+    };
+    const drop_id: i32 = if (completed and !already_finished and row.DropId > 0) row.DropId else 0;
+    _ = activity_reward.grantDropWithSaves(ctx.reward(), drop_id, &.{save}) catch |err| {
+        log.err("failed to commit tetris: {t}", .{err});
+        out.code = .InternalError;
+        return out;
+    };
     out.results = results;
     return out;
 }
@@ -1191,10 +1199,15 @@ pub fn claimBossPilingTasks(
     for (rows.items) |row| {
         info = try activity_progress.set(ctx.alloc.arena, info, activity_id, grp_boss_task_claimed, row.Id, 1);
     }
-    if (!simple_activity2.saveInfo(ctx.fs, ctx.alloc.arena, ctx.player_id, info)) return .InternalError;
+    var drop_ids: std.ArrayList(i32) = .empty;
     for (rows.items) |row| {
-        if (row.DropId > 0) activity_reward.grantDropOrLog(ctx.reward(), row.DropId, "boss_piling");
+        if (row.DropId > 0) try drop_ids.append(ctx.alloc.arena, row.DropId);
     }
+    const save = activity_progress.prepareSave(ctx.alloc.arena, ctx.player_id, info) catch return .InternalError;
+    _ = activity_reward.grantDropsWithSaves(ctx.reward(), drop_ids.items, &.{save}) catch |err| {
+        log.err("failed to commit boss_piling: {t}", .{err});
+        return .InternalError;
+    };
 
     var updates: std.ArrayList(pb.ConditionTask) = .empty;
     for (assets.tables.boss_piling_task.items) |row| {
@@ -1347,10 +1360,15 @@ pub fn claimMotorParkourRewards(
     for (rewards.items) |reward| {
         info = try activity_progress.set(ctx.alloc.arena, info, row.ActivityId, grp_parkour_reward_claimed, reward.Id, 1);
     }
-    if (!simple_activity2.saveInfo(ctx.fs, ctx.alloc.arena, ctx.player_id, info)) return .InternalError;
+    var drop_ids: std.ArrayList(i32) = .empty;
     for (rewards.items) |reward| {
-        if (reward.DropId > 0) activity_reward.grantDropOrLog(ctx.reward(), reward.DropId, "motor_parkour");
+        if (reward.DropId > 0) try drop_ids.append(ctx.alloc.arena, reward.DropId);
     }
+    const save = activity_progress.prepareSave(ctx.alloc.arena, ctx.player_id, info) catch return .InternalError;
+    _ = activity_reward.grantDropsWithSaves(ctx.reward(), drop_ids.items, &.{save}) catch |err| {
+        log.err("failed to commit motor_parkour: {t}", .{err});
+        return .InternalError;
+    };
     var updates: std.ArrayList(pb.ActPb_zIf) = .empty;
     try updates.append(ctx.alloc.arena, try parkourNotifyEntry(ctx.alloc.arena, assets, info, row.ActivityId, row));
     ctx.conn.push(ctx.alloc.gpa, ctx.io, pb.Act16941Notify{ .F12 = updates }) catch |err| {
@@ -1524,19 +1542,23 @@ pub fn claimOnlineMotorRewards(
     for (accepted.items) |task_id| {
         info = try activity_progress.set(ctx.alloc.arena, info, activity_id, group, task_id, 1);
     }
-    if (!simple_activity2.saveInfo(ctx.fs, ctx.alloc.arena, ctx.player_id, info)) return .InternalError;
-
+    var drop_ids: std.ArrayList(i32) = .empty;
     for (accepted.items) |task_id| {
         if (is_global) {
             if (assets.tables.online_motor_global_task.getDataById(task_id)) |row| {
-                if (row.DropId > 0) activity_reward.grantDropOrLog(ctx.reward(), row.DropId, "online_motor_global");
+                if (row.DropId > 0) try drop_ids.append(ctx.alloc.arena, row.DropId);
             }
         } else {
             if (assets.tables.online_motor_level_task.getDataById(task_id)) |row| {
-                if (row.DropId > 0) activity_reward.grantDropOrLog(ctx.reward(), row.DropId, "online_motor_level");
+                if (row.DropId > 0) try drop_ids.append(ctx.alloc.arena, row.DropId);
             }
         }
     }
+    const save = activity_progress.prepareSave(ctx.alloc.arena, ctx.player_id, info) catch return .InternalError;
+    _ = activity_reward.grantDropsWithSaves(ctx.reward(), drop_ids.items, &.{save}) catch |err| {
+        log.err("failed to commit online_motor tasks: {t}", .{err});
+        return .InternalError;
+    };
 
     var level_tasks: std.ArrayList(pb.ActPb_cjp) = .empty;
     var global_tasks: std.ArrayList(pb.ActPb_cjp) = .empty;

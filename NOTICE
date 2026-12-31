@@ -13,10 +13,9 @@ authors. Changes in this repository (including the 4.0 protocol port, quest
 runner, world/reward/spawn helpers, documentation and client-side patch
 scripts authored here) are maintained by the maintainers of this fork.
 
-No license file is included in this repository because the upstream project
-does not ship an explicit license text. This repository does not grant,
-extend, or relicense any rights to the upstream code. If the upstream authors
-publish terms, those terms take precedence for the upstream portions.
+The upstream project's license is included in this repository as LICENSE
+(AGPL-3.0). Its terms apply to the upstream portions of this code base. This
+repository does not relicense or extend rights beyond what that license grants.
 
 Game assets (BinData, client pak files, and any extracted game data) are NOT
 included in this repository. See README for how to supply your own BinData.

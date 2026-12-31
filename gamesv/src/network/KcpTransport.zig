@@ -11,6 +11,9 @@ const OwnedMessage = network.OwnedMessage;
 
 pub const pre_auth_idle_timeout_ms: i64 = 10_000;
 pub const authenticated_idle_timeout_ms: i64 = 5 * 60_000;
+pub const max_message_bytes: usize = 1024 * 1024;
+pub const max_sessions: usize = 2048;
+pub const max_pre_auth_sessions: usize = 256;
 pub const overhead = kcp_module.overhead;
 const send_failure_limit = 3;
 const action_limit = 64;
@@ -61,6 +64,7 @@ const StreamAssembler = struct {
 
                 const body_len = std.mem.readInt(u24, &assembler.length_prefix, .little);
                 assembler.length_prefix_len = 0;
+                if (body_len > max_message_bytes) return error.MessageTooLarge;
                 assembler.body = try assembler.gpa.alloc(u8, body_len);
                 assembler.body_len = 0;
 
@@ -167,7 +171,6 @@ const Session = struct {
         session.kcp = try Kcp.init(gpa, handle.conv_id, @intFromPtr(&session.output));
         errdefer session.assembler.deinit();
         session.kcp.setOutput(kcpOutput);
-        _ = session.kcp.noDelay(1, 10, 2, 1);
     }
 
     fn deinit(session: *Session, gpa: Allocator) void {
@@ -387,6 +390,13 @@ pub const Registry = struct {
         handle: *ConnectionHandle,
         now_ms: i64,
     ) !void {
+        if (registry.all.count() >= max_sessions) return error.SessionLimitReached;
+        var pre_auth: usize = 0;
+        var active_iter = registry.active.valueIterator();
+        while (active_iter.next()) |session_ptr| {
+            if (session_ptr.*.phase == .pre_auth) pre_auth += 1;
+        }
+        if (pre_auth >= max_pre_auth_sessions) return error.PreAuthSessionLimitReached;
         const session = try registry.gpa.create(Session);
         errdefer registry.gpa.destroy(session);
         try session.init(registry.gpa, io, handle, now_ms);
@@ -400,11 +410,6 @@ pub const Registry = struct {
         errdefer _ = registry.order.pop();
 
         try registry.scheduleSession(session, now_ms);
-
-        std.log.scoped(.kcp_transport).info(
-            "session opened, conv: {d}, endpoint: {f}",
-            .{ handle.conv_id, handle.address },
-        );
     }
 
     pub fn containsActive(registry: *const Registry, conv_id: u32) bool {
@@ -634,18 +639,6 @@ pub const Registry = struct {
 
         const frame = frames[0];
         defer registry.gpa.free(frame.bytes);
-        const small = frame.bytes.len <= 32;
-        const large = frame.bytes.len > 16 * 1024;
-        if (small) {
-            std.log.scoped(.heartbeat).info("outbound small frame dequeued conv={d} len={d}", .{
-                session.handle.conv_id, frame.bytes.len,
-            });
-        }
-        if (large) {
-            std.log.scoped(.heartbeat).info("outbound large frame dequeued conv={d} len={d}", .{
-                session.handle.conv_id, frame.bytes.len,
-            });
-        }
         const chunk = 64 * 1024;
         var off: usize = 0;
         while (off < frame.bytes.len) {
@@ -661,16 +654,6 @@ pub const Registry = struct {
             registry.markClosing(io, session, .send_failed);
             return true;
         };
-        if (small) {
-            std.log.scoped(.heartbeat).info("outbound small frame flushed conv={d} failures={d}", .{
-                session.handle.conv_id, session.output.consecutive_send_failures,
-            });
-        }
-        if (large) {
-            std.log.scoped(.heartbeat).info("outbound large frame flushed conv={d} len={d} failures={d}", .{
-                session.handle.conv_id, frame.bytes.len, session.output.consecutive_send_failures,
-            });
-        }
         if (session.output.consecutive_send_failures >= send_failure_limit) {
             registry.markClosing(io, session, .send_failed);
             return true;
@@ -867,17 +850,24 @@ test "stream assembler frees truncated storage on reset and deinit" {
     assembler.deinit();
 }
 
-test "stream assembler accepts the maximum prefix and recovers from allocation failure" {
-    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{
-        .fail_index = 0,
-    });
-    var assembler = StreamAssembler.init(failing.allocator());
+test "stream assembler rejects oversized prefixes and recovers from allocation failure" {
+    var assembler = StreamAssembler.init(std.testing.allocator);
     defer assembler.deinit();
 
     const maximum_prefix: [3]u8 = @splat(0xff);
-    try std.testing.expectError(error.OutOfMemory, assembler.consume(&maximum_prefix));
+    try std.testing.expectError(error.MessageTooLarge, assembler.consume(&maximum_prefix));
     try std.testing.expectEqual(@as(usize, 0), assembler.length_prefix_len);
     try std.testing.expect(assembler.body == null);
+
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{
+        .fail_index = 0,
+    });
+    var failing_assembler = StreamAssembler.init(failing.allocator());
+    defer failing_assembler.deinit();
+    const small_prefix = [_]u8{ 4, 0, 0 };
+    try std.testing.expectError(error.OutOfMemory, failing_assembler.consume(&small_prefix));
+    try std.testing.expectEqual(@as(usize, 0), failing_assembler.length_prefix_len);
+    try std.testing.expect(failing_assembler.body == null);
 }
 
 test "KCP rejects malformed and truncated packet input" {

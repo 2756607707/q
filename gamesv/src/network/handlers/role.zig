@@ -8,25 +8,29 @@ const Scene = @import("../../logic/Scene.zig");
 const FileSystem = @import("common").FileSystem;
 const Transaction = @import("../handlers.zig").Transaction;
 const PlayerRoleComponent = @import("../../logic/component/player/PlayerRoleComponent.zig");
-const PlayerSettingsComponent = @import("../../logic/component/player/PlayerSettingsComponent.zig");
+const PlayerQuestComponent = @import("../../logic/component/player/PlayerQuestComponent.zig");
+const PlayerSideQuestComponent = @import("../../logic/component/player/PlayerSideQuestComponent.zig");
+const RoleFavor = @import("../../logic/helpers/role_favor.zig");
+const quest_runner = @import("../../logic/quest_runner.zig");
 const PlayerBasicComponent = @import("../../logic/component/player/PlayerBasicComponent.zig");
+const PlayerSettingsComponent = @import("../../logic/component/player/PlayerSettingsComponent.zig");
 const PlayerWeaponComponent = @import("../../logic/component/player/PlayerWeaponComponent.zig");
 const PlayerEchoComponent = @import("../../logic/component/player/PlayerEchoComponent.zig");
 const PlayerInventoryComponent = @import("../../logic/component/player/PlayerInventoryComponent.zig");
 const InventoryInfo = @import("../../fs/InventoryInfo.zig");
 const RoleInfo = @import("../../fs/RoleInfo.zig");
+const file_util = @import("../../fs/file_util.zig");
+const item_txn = @import("../../logic/helpers/item_txn.zig");
+const log_capture = @import("../../log_capture.zig");
 const PlayerSettingsInfo = @import("../../fs/PlayerSettingsInfo.zig");
 const Account = @import("../../fs/Account.zig");
-const comp_util = @import("../../logic/component/comp_util.zig");
 const EventQueue = @import("../../logic/EventQueue.zig");
 const Events = @import("../../logic/events.zig");
 const RoleAttributeSync = @import("../helpers/role_attribute_sync.zig");
 const RoleStats = @import("../../logic/helpers/role_stats.zig");
 const RoleHelper = @import("../../logic/helpers/role.zig");
-const daily_progress = @import("../../logic/helpers/daily_progress.zig");
 const EchoShared = @import("echo/shared.zig");
 const BuffTimerScheduler = @import("../../logic/schedulers/BuffTimerScheduler.zig");
-const energy_persist = @import("../../logic/helpers/energy_persist.zig");
 
 fn pushWeaponEquipNotify(txn: anytype, alloc: mem.Alloc, role_id: i32, weapon_id: i32, io: std.Io) !void {
     if (weapon_id == 0) return;
@@ -67,102 +71,149 @@ pub fn onRoleFavorListRequest(
     alloc: mem.Alloc,
     assets: *const Assets,
     role_comp: *PlayerRoleComponent,
+    quest_comp: *const PlayerQuestComponent,
+    side_quest_comp: *const PlayerSideQuestComponent,
 ) !void {
-    var favor_list: std.ArrayList(pb.RoleFavor) = .empty;
-
-    var iterator = role_comp.role_map.iterator();
-    while (iterator.next()) |role_entry| {
-        const role_id = role_entry.key_ptr.*;
-
-        var role_favor: pb.RoleFavor = .{
-            .RoleId = role_id,
-            .Level = 5,
-            .Exp = 16800,
-        };
-
-        for (assets.tables.favor_word.items) |word| {
-            if (word.RoleId == role_id) {
-                try role_favor.WordIds.append(alloc.arena, .{
-                    .Id = word.Id,
-                    .Status = .ItemUnLocked,
-                });
-            }
-        }
-
-        for (assets.tables.favor_story.items) |story| {
-            if (story.RoleId == role_id) {
-                try role_favor.StoryIds.append(alloc.arena, .{
-                    .Id = story.Id,
-                    .Status = .ItemUnLocked,
-                });
-            }
-        }
-
-        for (assets.tables.favor_goods.items) |goods| {
-            if (goods.RoleId == role_id) {
-                try role_favor.GoodsIds.append(alloc.arena, .{
-                    .Id = goods.Id,
-                    .Status = .ItemUnLocked,
-                });
-            }
-        }
-
-        try favor_list.append(alloc.arena, role_favor);
-    }
-
-    // RoleController updates the favor panel only on G9n === KRs and raises an
-    // error tip otherwise; an omitted Optional decodes client-side as undefined.
+    const favor_list = try RoleFavor.buildList(
+        alloc.arena,
+        assets,
+        role_comp,
+        quest_comp,
+        side_quest_comp,
+    );
     txn.respond(.{ .ErrorCode = .Success, .FavorList = favor_list });
 }
 
-pub fn onRoleFavorUnlockRequest(
-    txn: *Transaction(pb.RoleFavorUnlockRequest),
+// The client only sends this when it has shown the entry as ItemCanUnLock
+// (RoleFavorInfoView.HandleLockItemData).  The unlock lives in the quest save
+// so a reconnect keeps it; the response echoes the three ids, and RoleFavorActive
+// plus RoleFavorNewCanUnLock tell the client what to repaint.
+pub fn onRoleFavorUnLockRequest(
+    txn: *Transaction(pb.RoleFavorUnLockRequest),
+    alloc: mem.Alloc,
+    assets: *const Assets,
+    fs: *FileSystem,
     role_comp: *PlayerRoleComponent,
+    quest_comp: *PlayerQuestComponent,
+    side_quest_comp: *const PlayerSideQuestComponent,
+    io: std.Io,
 ) !void {
-    if (role_comp.role_map.get(txn.message.RoleId) == null) {
-        txn.respond(.{
-            .RoleId = txn.message.RoleId,
-            .UnlockId = txn.message.UnlockId,
-            .Param = txn.message.Param,
-            .ErrorCode = .ErrFavorRoleNotFound,
-        });
+    const item_type = txn.message.ItemType orelse .Word;
+    const role_id = txn.message.RoleId;
+    const item_id = txn.message.UnLockId;
+    const reply = pb.RoleFavorUnLockResponse{
+        .ErrCode = .Success,
+        .ItemType = item_type,
+        .RoleId = role_id,
+        .UnLockId = item_id,
+    };
+
+    const info_ptr: *RoleInfo = role_comp.role_map.getPtr(role_id) orelse {
+        var reply_not_found = reply;
+        reply_not_found.ErrCode = .ErrFavorRoleNotFound;
+        txn.respond(reply_not_found);
+        return;
+    };
+
+    // Only existence matters: a missing row is the only conf error, and the
+    // unlock state itself is derived from the row's condition group below.
+    switch (item_type) {
+        .Word => if (assets.tables.favor_word.getDataById(item_id) == null) {
+            var bad = reply;
+            bad.ErrCode = .ErrFavorConfNotFound;
+            txn.respond(bad);
+            return;
+        },
+        .Story => if (assets.tables.favor_story.getDataById(item_id) == null) {
+            var bad = reply;
+            bad.ErrCode = .ErrFavorConfNotFound;
+            txn.respond(bad);
+            return;
+        },
+        .Goods => if (assets.tables.favor_goods.getDataById(item_id) == null) {
+            var bad = reply;
+            bad.ErrCode = .ErrFavorConfNotFound;
+            txn.respond(bad);
+            return;
+        },
+    }
+
+    const key = try RoleFavor.unlockKey(alloc.arena, role_id, item_type);
+    if (quest_comp.info.findVar(RoleFavor.unlock_scope, key, item_id) != null) {
+        var done = reply;
+        done.ErrCode = .ErrFavorItemHasUnLocked;
+        txn.respond(done);
         return;
     }
-    txn.respond(.{
-        .RoleId = txn.message.RoleId,
-        .UnlockId = txn.message.UnlockId,
-        .Param = txn.message.Param,
-        .ErrorCode = .Success,
+
+    const status = try RoleFavor.buildOneWithUnlocked(
+        alloc.arena,
+        assets,
+        role_id,
+        info_ptr,
+        quest_comp,
+        side_quest_comp,
+        .{},
+    );
+    const current = switch (item_type) {
+        .Word => itemInList(status.WordIds.items, item_id),
+        .Story => itemInList(status.StoryIds.items, item_id),
+        .Goods => itemInList(status.GoodsIds.items, item_id),
+    };
+    // Baseline rows (no condition group) are already owned, so the only thing
+    // the client can still be asking for is an ItemCanUnLock entry.
+    if (current != @as(?pb.FavorItemStatus, .ItemCanUnLock)) {
+        var locked = reply;
+        locked.ErrCode = .ErrFavorItemLocked;
+        txn.respond(locked);
+        return;
+    }
+
+    try quest_comp.info.setVar(alloc.gpa, RoleFavor.unlock_scope, key, item_id, 1, 1, true, "");
+    quest_runner.saveQuestInfo(fs, alloc, quest_comp) catch |err| {
+        log_capture.err(.role, "failed to save favour unlock {d}/{d}: {t}", .{ role_id, item_id, err });
+    };
+
+    txn.respond(reply);
+
+    // RoleFavorActiveNotify carries a whole RoleFavor row and the client
+    // replaces its copy with it, so it must list every stored unlock (typed
+    // per bucket, so a Story unlock never leaks into a same-id Goods row).
+    const rebuilt = try RoleFavor.buildOnePersisted(
+        alloc.arena,
+        assets,
+        role_id,
+        info_ptr,
+        quest_comp,
+        side_quest_comp,
+    );
+    try txn.conn.push(alloc.gpa, io, pb.RoleFavorActiveNotify{ .RoleFavorInfo = rebuilt });
+    // 3.8's 24807 (RoleFavorNewCanUnLock) means "this other entry just became
+    // unlockable", not "this one was unlocked"; 0 when there is none.
+    var next_id: i32 = 0;
+    const pending = switch (item_type) {
+        .Word => rebuilt.WordIds.items,
+        .Story => rebuilt.StoryIds.items,
+        .Goods => rebuilt.GoodsIds.items,
+    };
+    for (pending) |entry| {
+        if (entry.Status == .ItemCanUnLock) {
+            next_id = entry.Id;
+            break;
+        }
+    }
+    try txn.conn.push(alloc.gpa, io, pb.RoleFavorNewCanUnLockNotify{
+        .ItemType = item_type,
+        .RoleId = role_id,
+        .CanUnLockId = next_id,
     });
 }
 
-pub fn onRoleOperateSelfBgmRequest(
-    txn: *Transaction(pb.RoleOperateSelfBgmRequest),
-    alloc: mem.Alloc,
-    fs: *FileSystem,
-    role_comp: *PlayerRoleComponent,
-) !void {
-    const role = role_comp.role_map.getPtr(txn.message.RoleId) orelse {
-        txn.respond(.{
-            .ErrorCode = .ErrRoleNoConfig,
-            .RoleId = txn.message.RoleId,
-            .IsOpen = txn.message.IsOpen,
-        });
-        return;
-    };
-    role.enable_self_bgm = txn.message.IsOpen;
-    const path = try std.fmt.allocPrint(alloc.arena, "player/{}/role/{}", .{
-        role_comp.player_id,
-        txn.message.RoleId,
-    });
-    comp_util.saveStruct(fs, role.*, path, alloc.arena) catch |err| {
-        std.log.scoped(.role).err("failed to save role self bgm {d}: {t}", .{ txn.message.RoleId, err });
-    };
-    txn.respond(.{
-        .ErrorCode = .Success,
-        .RoleId = txn.message.RoleId,
-        .IsOpen = txn.message.IsOpen,
-    });
+fn itemInList(list: []const pb.FavorItem, item_id: i32) ?pb.FavorItemStatus {
+    for (list) |entry| {
+        if (entry.Id == item_id) return entry.Status;
+    }
+    return null;
 }
 
 pub fn onRoleSexChangeRequest(
@@ -177,6 +228,7 @@ pub fn onRoleSexChangeRequest(
     weapon_comp: *PlayerWeaponComponent,
     echo_comp: *PlayerEchoComponent,
     buff_timers: *BuffTimerScheduler,
+    mechas: Scene.Query(&.{ Scene.Entity, *Scene.Entity.MechaComponent, *Scene.Entity.ConfigComponent, *Scene.Entity.PlayerIDComponent }),
     io: std.Io,
 ) !void {
     const now_ms = (std.Io.Clock.awake).now(io).toMilliseconds();
@@ -245,6 +297,7 @@ pub fn onRoleSexChangeRequest(
             &.{target_role_id},
             buff_timers,
             now_ms,
+            mechas,
             io,
         );
         try buff_timers.ensureAllRegistered(alloc.gpa, scene, assets, now_ms);
@@ -299,6 +352,7 @@ pub fn onRoleElementChangeRequest(
     weapon_comp: *PlayerWeaponComponent,
     echo_comp: *PlayerEchoComponent,
     buff_timers: *BuffTimerScheduler,
+    mechas: Scene.Query(&.{ Scene.Entity, *Scene.Entity.MechaComponent, *Scene.Entity.ConfigComponent, *Scene.Entity.PlayerIDComponent }),
     io: std.Io,
 ) !void {
     const now_ms = (std.Io.Clock.awake).now(io).toMilliseconds();
@@ -338,6 +392,7 @@ pub fn onRoleElementChangeRequest(
             &.{target_role_id},
             buff_timers,
             now_ms,
+            mechas,
             io,
         );
         try buff_timers.ensureAllRegistered(alloc.gpa, scene, assets, now_ms);
@@ -377,19 +432,19 @@ pub fn SwitchRoleRequest(
     alloc: mem.Alloc,
     assets: *const Assets,
     buff_timers: *BuffTimerScheduler,
-    role_comp: *PlayerRoleComponent,
-    events: *EventQueue,
     io: std.Io,
 ) !void {
     const now_ms = (std.Io.Clock.awake).now(io).toMilliseconds();
     const request: pb.SwitchRoleRequest = txn.payload;
-    if (scene.plot_party) |party| {
-        if (party.active != 0) {
-            txn.respond(.{ .ErrorCode = .Success, .RoleId = party.active });
-            return;
-        }
+    const cur_idx = std.math.cast(usize, scene.formation_info.cur_formation) orelse {
+        txn.respond(.{ .ErrorCode = .ErrFormationIdOutOfRange });
+        return;
+    };
+    if (cur_idx >= scene.formation_info.formations.len) {
+        txn.respond(.{ .ErrorCode = .ErrFormationIdOutOfRange });
+        return;
     }
-    const formation = &scene.formation_info.formations[@intCast(scene.formation_info.cur_formation)];
+    const formation = &scene.formation_info.formations[cur_idx];
     const previous_role = formation.cur_role;
     formation.cur_role = request.RoleId;
 
@@ -402,26 +457,10 @@ pub fn SwitchRoleRequest(
         }
     }
 
-    // Persist the outgoing role's liberation energy before the swap, otherwise
-    // only the characters created at scene load would ever have it stored.
-    persistRoleEnergy(role_comp, scene, previous_role);
-    try events.enqueue(.role_info_modified, .{ .role_id = previous_role });
-
     try buff_timers.ensureAllRegistered(alloc.gpa, scene, assets, now_ms);
     buff_timers.syncAllLeftDurations(scene, now_ms);
     try scene.save(fs, alloc.gpa);
     txn.respond(.{ .ErrorCode = .Success, .RoleId = request.RoleId });
-}
-
-/// Copies the live Energy value of the role's scene entity into its RoleInfo so
-/// it survives relogs. Called on role switch and scene leave; a missing entity
-/// (role never spawned in this scene) leaves the stored value untouched.
-fn persistRoleEnergy(
-    role_comp: *PlayerRoleComponent,
-    scene: *Scene,
-    role_id: i32,
-) void {
-    _ = energy_persist.persistRoleEnergy(role_comp, scene, role_id);
 }
 
 fn setSkillLevel(role: *RoleInfo, gpa: std.mem.Allocator, skill_id: i32, level: i32) !void {
@@ -486,6 +525,80 @@ fn hasActivateConsumeItems(info: InventoryInfo, chain: Assets.DataTables.Resonan
     }
     return true;
 }
+
+fn skillCurrencyValue(basic_comp: *PlayerBasicComponent, item_id: i32) ?*i32 {
+    return switch (item_id) {
+        1 => &basic_comp.info.attributes.exp,
+        2 => &basic_comp.info.attributes.coin,
+        3 => &basic_comp.info.attributes.cash_coin,
+        4 => &basic_comp.info.attributes.rare_coin,
+        else => null,
+    };
+}
+
+pub fn canConsumeCosts(
+    basic_comp: *PlayerBasicComponent,
+    inventory_comp: *PlayerInventoryComponent,
+    costs: *const std.AutoHashMapUnmanaged(i32, i32),
+) bool {
+    var iterator = costs.iterator();
+    while (iterator.next()) |cost| {
+        if (cost.value_ptr.* <= 0) continue;
+        if (skillCurrencyValue(basic_comp, cost.key_ptr.*)) |value| {
+            if (value.* < cost.value_ptr.*) return false;
+        } else if (inventory_comp.info.normalItemCount(cost.key_ptr.*) < cost.value_ptr.*) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Shared cost path for weapon growth: currencies live on basic_info, materials
+// on the inventory. Callers stage a copy first so a failed save leaves both
+// stores as they were.
+pub fn consumeCosts(
+    basic_comp: *PlayerBasicComponent,
+    inventory_comp: *PlayerInventoryComponent,
+    alloc: mem.Alloc,
+    costs: *const std.AutoHashMapUnmanaged(i32, i32),
+    item_map: *std.ArrayList(pb.MapEntry(i32, i32)),
+    basic_spent: *bool,
+) !void {
+    var iterator = costs.iterator();
+    while (iterator.next()) |cost| {
+        if (cost.value_ptr.* <= 0) continue;
+        var remaining: i32 = undefined;
+        if (skillCurrencyValue(basic_comp, cost.key_ptr.*)) |value| {
+            if (value.* < cost.value_ptr.*) return error.ConsumeNotEnough;
+            value.* -= cost.value_ptr.*;
+            basic_spent.* = true;
+            remaining = value.*;
+        } else {
+            if (!try InventoryInfo.consumeNormalItem(
+                &inventory_comp.info,
+                alloc.gpa,
+                cost.key_ptr.*,
+                cost.value_ptr.*,
+            )) {
+                return error.ConsumeNotEnough;
+            }
+            remaining = inventory_comp.info.normalItemCount(cost.key_ptr.*);
+        }
+        try item_map.append(alloc.arena, .{
+            .key = cost.key_ptr.*,
+            .value = remaining,
+        });
+    }
+}
+
+pub fn notifyItemBalances(conn: *@import("../Connection.zig"), alloc: mem.Alloc, io: std.Io, updates: []const pb.MapEntry(i32, i32)) !void {
+    var items: std.ArrayList(pb.NormalItem) = .empty;
+    for (updates) |entry| {
+        try items.append(alloc.arena, .{ .Id = entry.key, .Count = entry.value, .ExpireTime = 0 });
+    }
+    try conn.push(alloc.gpa, io, pb.NormalItemUpdateNotify{ .NormalItemList = items, .NoTips = true });
+}
+
 
 fn consumeActivateItems(
     info: *InventoryInfo,
@@ -577,165 +690,10 @@ pub fn onRobotRolePropRequest(
     });
 }
 
-fn skillCurrencyValue(basic_comp: *PlayerBasicComponent, item_id: i32) ?*i32 {
-    return switch (item_id) {
-        1 => &basic_comp.info.attributes.exp,
-        2 => &basic_comp.info.attributes.coin,
-        3 => &basic_comp.info.attributes.cash_coin,
-        4 => &basic_comp.info.attributes.rare_coin,
-        else => null,
-    };
-}
-
-fn roleLevelExp(assets: *const Assets, group_id: i32, level: i32) i32 {
-    for (assets.tables.role_level_consume.items) |entry| {
-        if (entry.ConsumeGroupId == group_id and entry.Level == level) return entry.ExpCount;
-    }
-    return 0;
-}
-
-fn roleBreachConfig(assets: *const Assets, group_id: i32, breach_level: i32) ?Assets.DataTables.RoleBreach {
-    for (assets.tables.role_breach.items) |entry| {
-        if (entry.BreachGroupId == group_id and entry.BreachLevel == breach_level) return entry;
-    }
-    return null;
-}
-
-fn roleLevelLimit(assets: *const Assets, config: Assets.DataTables.RoleInfo, breakthrough: i32) i32 {
-    if (roleBreachConfig(assets, config.BreachId, breakthrough)) |breach| return breach.MaxLevel;
-    return config.MaxLevel;
-}
-
-fn addExpItemCosts(
-    assets: *const Assets,
-    items: []const pb.ArrayIntInt,
-    costs: *std.AutoHashMapUnmanaged(i32, i32),
-    gpa: std.mem.Allocator,
-) !i64 {
-    var gained_exp: i64 = 0;
-    for (items) |item| {
-        if (item.Value <= 0) continue;
-        const exp_item = assets.tables.role_exp_item.getDataById(item.Key) orelse return error.InvalidExpItem;
-        const added_exp = std.math.mul(i64, @as(i64, exp_item.BasicExp), @as(i64, item.Value)) catch return error.InvalidExpItem;
-        gained_exp = std.math.add(i64, gained_exp, added_exp) catch return error.InvalidExpItem;
-        if (gained_exp > std.math.maxInt(i32)) return error.InvalidExpItem;
-
-        const gop = try costs.getOrPut(gpa, item.Key);
-        if (!gop.found_existing) gop.value_ptr.* = 0;
-        gop.value_ptr.* = std.math.add(i32, gop.value_ptr.*, item.Value) catch return error.InvalidExpItem;
-    }
-    return gained_exp;
-}
-
-fn canConsumeCosts(
-    basic_comp: *PlayerBasicComponent,
-    inventory_comp: *PlayerInventoryComponent,
-    costs: *const std.AutoHashMapUnmanaged(i32, i32),
-) bool {
-    var iterator = costs.iterator();
-    while (iterator.next()) |cost| {
-        if (cost.value_ptr.* <= 0) continue;
-        if (skillCurrencyValue(basic_comp, cost.key_ptr.*)) |value| {
-            if (value.* < cost.value_ptr.*) return false;
-        } else if (inventory_comp.info.normalItemCount(cost.key_ptr.*) < cost.value_ptr.*) {
-            return false;
-        }
-    }
-    return true;
-}
-
-pub fn consumeCosts(
-    basic_comp: *PlayerBasicComponent,
-    inventory_comp: *PlayerInventoryComponent,
-    alloc: mem.Alloc,
-    costs: *const std.AutoHashMapUnmanaged(i32, i32),
-    item_map: *std.ArrayList(pb.MapEntry(i32, i32)),
-    basic_spent: *bool,
-) !void {
-    var iterator = costs.iterator();
-    while (iterator.next()) |cost| {
-        if (cost.value_ptr.* <= 0) continue;
-        var remaining: i32 = undefined;
-        if (skillCurrencyValue(basic_comp, cost.key_ptr.*)) |value| {
-            if (value.* < cost.value_ptr.*) return error.ConsumeNotEnough;
-            value.* -= cost.value_ptr.*;
-            basic_spent.* = true;
-            remaining = value.*;
-        } else {
-            if (!try InventoryInfo.consumeNormalItem(
-                &inventory_comp.info,
-                alloc.gpa,
-                cost.key_ptr.*,
-                cost.value_ptr.*,
-            )) {
-                return error.ConsumeNotEnough;
-            }
-            remaining = inventory_comp.info.normalItemCount(cost.key_ptr.*);
-        }
-        try item_map.append(alloc.arena, .{
-            .key = cost.key_ptr.*,
-            .value = remaining,
-        });
-    }
-}
-
-fn saveSkillConsumption(
-    alloc: mem.Alloc,
-    fs: *FileSystem,
-    inventory_comp: *PlayerInventoryComponent,
-    basic_comp: *PlayerBasicComponent,
-    basic_changed: bool,
-) !void {
-    const inventory_path = try std.fmt.allocPrint(alloc.arena, "player/{d}/{s}", .{
-        inventory_comp.player_id,
-        InventoryInfo.data_path,
-    });
-    comp_util.saveStruct(fs, inventory_comp.info, inventory_path, alloc.arena) catch |err| {
-        std.log.scoped(.role).err("failed to save inventory after role upgrade: {t}", .{err});
-    };
-
-    if (basic_changed) {
-        RoleHelper.saveBasicInfo(fs, alloc.arena, basic_comp) catch |err| {
-            std.log.scoped(.role).err("failed to save basic info after role upgrade: {t}", .{err});
-        };
-    }
-}
-
-fn saveRoleSync(alloc: mem.Alloc, fs: *FileSystem, role_comp: *PlayerRoleComponent, role_id: i32) void {
-    const role = role_comp.role_map.getPtr(role_id) orelse return;
-    const path = std.fmt.allocPrint(alloc.arena, "player/{}/role/{}", .{ role_comp.player_id, role_id }) catch return;
-    comp_util.saveStruct(fs, role.*, path, alloc.arena) catch |err| {
-        std.log.scoped(.role).err("failed to save role {d} after upgrade: {t}", .{ role_id, err });
-    };
-}
-
-fn applyRoleExp(
-    assets: *const Assets,
-    config: Assets.DataTables.RoleInfo,
-    role: *RoleInfo,
-    gained_exp: i64,
-    limit: i32,
-) void {
-    var total_exp = std.math.add(i64, @as(i64, role.exp), gained_exp) catch std.math.maxInt(i32);
-    while (role.level < limit) {
-        const needed_exp = roleLevelExp(assets, config.LevelConsumeId, role.level + 1);
-        if (needed_exp <= 0 or total_exp < needed_exp) break;
-        total_exp -= needed_exp;
-        role.level += 1;
-    }
-    role.exp = if (role.level >= limit) 0 else @intCast(@min(total_exp, std.math.maxInt(i32)));
-}
-
-pub fn notifyItemBalances(conn: *@import("../Connection.zig"), alloc: mem.Alloc, io: std.Io, updates: []const pb.MapEntry(i32, i32)) !void {
-    var items: std.ArrayList(pb.NormalItem) = .empty;
-    for (updates) |entry| {
-        try items.append(alloc.arena, .{ .Id = entry.key, .Count = entry.value, .ExpireTime = 0 });
-    }
-    try conn.push(alloc.gpa, io, pb.NormalItemUpdateNotify{ .NormalItemList = items, .NoTips = true });
-}
-
 fn upgradeSkill(
     alloc: mem.Alloc,
+    conn: *@import("../Connection.zig"),
+    io: std.Io,
     fs: *FileSystem,
     assets: *const Assets,
     role: *RoleInfo,
@@ -758,11 +716,9 @@ fn upgradeSkill(
     var level = current;
     while (level < next) {
         level += 1;
-        // SkillLevel.SkillId is the destination level within the cost group.
         const row = for (assets.tables.skill_level.items) |entry| {
             if (entry.SkillLevelGroupId == skill.SkillLevelGroupId and entry.SkillId == level) break entry;
         } else return .ErrSkillInfoParamError;
-        // Condition.json RoleBreach entries for the deployed data set.
         const breach = switch (row.Condition) {
             0 => 0,
             500005...500009 => row.Condition - 500003,
@@ -780,320 +736,46 @@ fn upgradeSkill(
     }
     if (!canConsumeCosts(basic, inventory, &costs)) return .ErrConsumeNotEnough;
 
-    var staged = inventory.*;
-    staged.info.normal_items = try alloc.gpa.dupe(InventoryInfo.NormalItem, inventory.info.normal_items);
-    errdefer alloc.gpa.free(staged.info.normal_items);
-    var balance = basic.*;
-    var spent = false;
-    try consumeCosts(&balance, &staged, alloc, &costs, updates, &spent);
-    const inv_path = try std.fmt.allocPrint(alloc.arena, "player/{d}/{s}", .{ inventory.player_id, InventoryInfo.data_path });
-    const role_path = try std.fmt.allocPrint(alloc.arena, "player/{d}/role/{d}", .{ inventory.player_id, role_id });
-    const log = std.log.scoped(.role);
-    errdefer comp_util.saveStruct(fs, inventory.info, inv_path, alloc.arena) catch |e| log.err("skill inventory rollback failed: {t}", .{e});
-    try comp_util.saveStruct(fs, staged.info, inv_path, alloc.arena);
-    errdefer if (spent) {
-        RoleHelper.saveBasicInfo(fs, alloc.arena, basic) catch |e| log.err("skill balance rollback failed: {t}", .{e});
-    };
-    if (spent) try RoleHelper.saveBasicInfo(fs, alloc.arena, &balance);
-    try setSkillLevel(role, alloc.gpa, skill_id, next);
-    errdefer {
-        setSkillLevel(role, alloc.gpa, skill_id, current) catch unreachable;
-        comp_util.saveStruct(fs, role, role_path, alloc.arena) catch |e| log.err("skill role rollback failed: {t}", .{e});
-    }
-    try comp_util.saveStruct(fs, role, role_path, alloc.arena);
-    alloc.gpa.free(inventory.info.normal_items);
-    inventory.* = staged;
-    basic.* = balance;
-    return .Success;
-}
-
-pub fn onPbUpLevelSkillRequest(
-    txn: *Transaction(pb.PbUpLevelSkillRequest),
-    events: *EventQueue,
-    alloc: mem.Alloc,
-    assets: *const Assets,
-    role_comp: *PlayerRoleComponent,
-    fs: *FileSystem,
-    inventory: *PlayerInventoryComponent,
-    basic: *PlayerBasicComponent,
-    io: std.Io,
-) !void {
-    const request = txn.message;
-    const role = role_comp.role_map.getPtr(request.RoleId) orelse {
-        txn.respond(.{ .ErrorCode = .RequestParamError });
-        return;
-    };
-
-    var updates: std.ArrayList(pb.MapEntry(i32, i32)) = .empty;
-    const result = try upgradeSkill(alloc, fs, assets, role, request.RoleId, request.SkillId, null, inventory, basic, &updates);
-    if (result != .Success) {
-        txn.respond(.{ .ErrorCode = result });
-        return;
-    }
-    try notifyItemBalances(txn.conn, alloc, io, updates.items);
-    try events.enqueue(.role_info_modified, .{ .role_id = request.RoleId });
-
-    txn.respond(.{
-        .ErrorCode = .Success,
-        .RoleId = request.RoleId,
-        .SkillInfo = .{ .Key = request.SkillId, .Value = getSkillLevel(role, request.SkillId) },
-    });
-}
-
-pub fn onPbUpLevelRoleRequest(
-    txn: *Transaction(pb.PbUpLevelRoleRequest),
-    events: *EventQueue,
-    alloc: mem.Alloc,
-    fs: *FileSystem,
-    assets: *const Assets,
-    role_comp: *PlayerRoleComponent,
-    inventory_comp: *PlayerInventoryComponent,
-    basic_comp: *PlayerBasicComponent,
-) !void {
-    const request = txn.message;
-    const role = role_comp.role_map.getPtr(request.RoleId) orelse {
-        txn.respond(.{ .ErrorCode = .RequestParamError, .RoleId = request.RoleId });
-        return;
-    };
-    const config = assets.tables.role_info.getDataById(request.RoleId) orelse {
-        txn.respond(.{ .ErrorCode = .RequestParamError, .RoleId = request.RoleId });
-        return;
-    };
-
-    const limit = roleLevelLimit(assets, config, role.breakthrough);
-    if (role.level >= limit) {
-        txn.respond(.{
-            .ErrorCode = .Success,
-            .RoleId = request.RoleId,
-            .Exp = role.exp,
-            .Level = role.level,
-        });
-        return;
-    }
-    const limit_before = role.level;
-
-    var costs: std.AutoHashMapUnmanaged(i32, i32) = .empty;
-    defer costs.deinit(alloc.gpa);
-
-    const gained_exp = addExpItemCosts(assets, request.ItemList.items, &costs, alloc.gpa) catch {
-        txn.respond(.{ .ErrorCode = .RequestParamError, .RoleId = request.RoleId });
-        return;
-    };
-    if (gained_exp <= 0) {
-        txn.respond(.{ .ErrorCode = .RequestParamError, .RoleId = request.RoleId });
-        return;
-    }
-
-    if (!canConsumeCosts(basic_comp, inventory_comp, &costs)) {
-        txn.respond(.{ .ErrorCode = .ErrConsumeNotEnough, .RoleId = request.RoleId });
-        return;
-    }
-
-    var item_map: std.ArrayList(pb.MapEntry(i32, i32)) = .empty;
-    var basic_spent = false;
-    consumeCosts(basic_comp, inventory_comp, alloc, &costs, &item_map, &basic_spent) catch {
-        txn.respond(.{ .ErrorCode = .ErrConsumeNotEnough, .RoleId = request.RoleId });
-        return;
-    };
-    try saveSkillConsumption(alloc, fs, inventory_comp, basic_comp, basic_spent);
-
-    applyRoleExp(assets, config, role, gained_exp, limit);
-    role.resetProperties(alloc.gpa, assets, request.RoleId) catch |err| {
-        std.log.scoped(.role).err("failed to reset properties for role {d}: {t}", .{ request.RoleId, err });
-    };
-    saveRoleSync(alloc, fs, role_comp, request.RoleId);
-    try events.enqueue(.role_info_modified, .{ .role_id = request.RoleId });
-    if (role.level > limit_before) {
-        daily_progress.bump(.{
-            .gpa = alloc.gpa,
-            .arena = alloc.arena,
-            .fs = fs,
-            .player_id = role_comp.player_id,
-        }, .role_levelup, 1);
-    }
-
-    txn.respond(.{
-        .ErrorCode = .Success,
-        .RoleId = request.RoleId,
-        .Exp = role.exp,
-        .Level = role.level,
-        .ItemMap = item_map,
-    });
-}
-
-pub fn onRoleLevelUpViewRequest(
-    txn: *Transaction(pb.RoleLevelUpViewRequest),
-    alloc: mem.Alloc,
-    assets: *const Assets,
-    role_comp: *PlayerRoleComponent,
-) !void {
-    const request = txn.message;
-    const role = role_comp.role_map.get(request.RoleId) orelse {
-        txn.respond(.{ .ErrorCode = .RequestParamError });
-        return;
-    };
-    const config = assets.tables.role_info.getDataById(request.RoleId) orelse {
-        txn.respond(.{ .ErrorCode = .RequestParamError });
-        return;
-    };
-
-    var costs: std.AutoHashMapUnmanaged(i32, i32) = .empty;
-    defer costs.deinit(alloc.gpa);
-    const gained_exp = addExpItemCosts(assets, request.ItemList.items, &costs, alloc.gpa) catch {
-        txn.respond(.{ .ErrorCode = .RequestParamError });
-        return;
-    };
-
-    var cost_list: std.ArrayList(pb.ArrayIntInt) = .empty;
-    var iterator = costs.iterator();
-    while (iterator.next()) |cost| {
-        try cost_list.append(alloc.arena, .{ .Key = cost.key_ptr.*, .Value = cost.value_ptr.* });
-    }
-
-    const limit = roleLevelLimit(assets, config, role.breakthrough);
-    var preview_level = role.level;
-    var preview_exp: i64 = @as(i64, role.exp) + gained_exp;
-    while (preview_level < limit) {
-        const needed_exp = roleLevelExp(assets, config.LevelConsumeId, preview_level + 1);
-        if (needed_exp <= 0 or preview_exp < needed_exp) break;
-        preview_exp -= needed_exp;
-        preview_level += 1;
-    }
-    if (preview_level >= limit) preview_exp = 0;
-
-    txn.respond(.{
-        .ErrorCode = .Success,
-        .Level = preview_level,
-        .Exp = @intCast(@min(preview_exp, std.math.maxInt(i32))),
-        .AddExp = @intCast(gained_exp),
-        .CostList = cost_list,
-        .ItemList = cost_list,
-    });
-}
-
-pub fn onPbOverRoleRequest(
-    txn: *Transaction(pb.PbOverRoleRequest),
-    events: *EventQueue,
-    alloc: mem.Alloc,
-    fs: *FileSystem,
-    assets: *const Assets,
-    role_comp: *PlayerRoleComponent,
-    inventory_comp: *PlayerInventoryComponent,
-    basic_comp: *PlayerBasicComponent,
-) !void {
-    const request = txn.message;
-    const role = role_comp.role_map.getPtr(request.RoleId) orelse {
-        txn.respond(.{ .ErrorCode = .RequestParamError, .RoleId = request.RoleId });
-        return;
-    };
-    const config = assets.tables.role_info.getDataById(request.RoleId) orelse {
-        txn.respond(.{ .ErrorCode = .RequestParamError, .RoleId = request.RoleId });
-        return;
-    };
-
-    const current_limit = roleLevelLimit(assets, config, role.breakthrough);
-    const next_breach_level = role.breakthrough + 1;
-    const breach = roleBreachConfig(assets, config.BreachId, next_breach_level) orelse {
-        txn.respond(.{
-            .ErrorCode = .Success,
-            .RoleId = request.RoleId,
-            .Breakthrough = role.breakthrough,
-        });
-        return;
-    };
-    if (role.level < current_limit) {
-        txn.respond(.{ .ErrorCode = .ErrRoleLevelNotEnough, .RoleId = request.RoleId });
-        return;
-    }
-    if (!breachConditionSatisfied(assets, basic_comp, breach.ConditionId)) {
-        txn.respond(.{ .ErrorCode = .ErrRoleConditionNoEnough, .RoleId = request.RoleId });
-        return;
-    }
-
-    var costs: std.AutoHashMapUnmanaged(i32, i32) = .empty;
-    defer costs.deinit(alloc.gpa);
-    var iterator = breach.BreachConsume.map.iterator();
-    while (iterator.next()) |cost| {
-        const gop = try costs.getOrPut(alloc.gpa, cost.key_ptr.*);
-        if (!gop.found_existing) gop.value_ptr.* = 0;
-        gop.value_ptr.* = std.math.add(i32, gop.value_ptr.*, cost.value_ptr.*) catch {
-            txn.respond(.{ .ErrorCode = .RequestParamError, .RoleId = request.RoleId });
-            return;
-        };
-    }
-
-    if (!canConsumeCosts(basic_comp, inventory_comp, &costs)) {
-        txn.respond(.{ .ErrorCode = .ErrConsumeNotEnough, .RoleId = request.RoleId });
-        return;
-    }
-
-    var item_map: std.ArrayList(pb.MapEntry(i32, i32)) = .empty;
-    var basic_spent = false;
-    consumeCosts(basic_comp, inventory_comp, alloc, &costs, &item_map, &basic_spent) catch {
-        txn.respond(.{ .ErrorCode = .ErrConsumeNotEnough, .RoleId = request.RoleId });
-        return;
-    };
-    try saveSkillConsumption(alloc, fs, inventory_comp, basic_comp, basic_spent);
-
-    role.breakthrough = next_breach_level;
-    role.resetProperties(alloc.gpa, assets, request.RoleId) catch |err| {
-        std.log.scoped(.role).err("failed to reset properties for role {d}: {t}", .{ request.RoleId, err });
-    };
-    saveRoleSync(alloc, fs, role_comp, request.RoleId);
-    try events.enqueue(.role_info_modified, .{ .role_id = request.RoleId });
-
-    txn.respond(.{
-        .ErrorCode = .Success,
-        .RoleId = request.RoleId,
-        .Breakthrough = role.breakthrough,
-    });
-}
-
-pub fn onRoleBreakThroughViewRequest(
-    txn: *Transaction(pb.RoleBreakThroughViewRequest),
-    alloc: mem.Alloc,
-    assets: *const Assets,
-    role_comp: *PlayerRoleComponent,
-    basic_comp: *PlayerBasicComponent,
-) !void {
-    const request = txn.message;
-    const role = role_comp.role_map.get(request.RoleId) orelse {
-        txn.respond(.{ .ErrorCode = .RequestParamError });
-        return;
-    };
-    const config = assets.tables.role_info.getDataById(request.RoleId) orelse {
-        txn.respond(.{ .ErrorCode = .RequestParamError });
-        return;
-    };
-
-    const current_limit = roleLevelLimit(assets, config, role.breakthrough);
-    var cost_list: std.ArrayList(pb.ArrayIntInt) = .empty;
-    var level_limit = current_limit;
-
-    if (roleBreachConfig(assets, config.BreachId, role.breakthrough + 1)) |breach| {
-        level_limit = breach.MaxLevel;
-        var iterator = breach.BreachConsume.map.iterator();
-        while (iterator.next()) |cost| {
-            try cost_list.append(alloc.arena, .{ .Key = cost.key_ptr.*, .Value = cost.value_ptr.* });
+    var consumes: std.ArrayList(item_txn.Item) = .empty;
+    {
+        var it = costs.iterator();
+        while (it.next()) |cost| {
+            if (cost.value_ptr.* <= 0) continue;
+            try consumes.append(alloc.arena, .{ .id = cost.key_ptr.*, .count = cost.value_ptr.* });
         }
     }
 
-    txn.respond(.{
-        .ErrorCode = .Success,
-        .LevelLimit = level_limit,
-        .CostList = cost_list,
-        .IsConditionFinish = role.level >= current_limit and
-            breachConditionSatisfied(
-                assets,
-                basic_comp,
-                if (roleBreachConfig(assets, config.BreachId, role.breakthrough + 1)) |breach| breach.ConditionId else 0,
-            ),
-    });
+    try setSkillLevel(role, alloc.gpa, skill_id, next);
+    var committed = false;
+    defer if (!committed) setSkillLevel(role, alloc.gpa, skill_id, current) catch {};
+
+    const role_path = try std.fmt.allocPrint(alloc.arena, "player/{d}/role/{d}", .{ inventory.player_id, role_id });
+    const role_save: FileSystem.Save = .{
+        .path = role_path,
+        .content = try file_util.serializeZon(alloc.arena, role.*),
+    };
+    const extra_saves = [_]FileSystem.Save{role_save};
+    const result = item_txn.transact(
+        alloc,
+        fs,
+        conn,
+        io,
+        assets,
+        inventory,
+        basic,
+        consumes.items,
+        &.{},
+        &extra_saves,
+    ) catch |err| {
+        if (err == error.ConsumeNotEnough) return .ErrConsumeNotEnough;
+        log_capture.err(.role, "failed to commit skill upgrade for role {d} skill {d}: {t}", .{ role_id, skill_id, err });
+        return .InternalError;
+    };
+    committed = true;
+    try updates.appendSlice(alloc.arena, result.item_map.items);
+    return .Success;
 }
 
-/// RoleBreach rows carry a ConditionId (504001..504007 = CheckOriginWorldLevel
-/// >= 1..7). Nothing used to read it, so a role could breach straight past
-/// its world-level gate. ConditionId 0 means no gate.
 fn breachConditionSatisfied(
     assets: *const Assets,
     basic_comp: *const PlayerBasicComponent,
@@ -1121,17 +803,45 @@ fn addNodeCosts(
     }
 }
 
+pub fn onPbUpLevelSkillRequest(
+    txn: *Transaction(pb.PbUpLevelSkillRequest),
+    events: *EventQueue,
+    alloc: mem.Alloc,
+    assets: *const Assets,
+    role_comp: *PlayerRoleComponent,
+    fs: *FileSystem,
+    inventory: *PlayerInventoryComponent,
+    basic: *PlayerBasicComponent,
+    io: std.Io,
+) !void {
+    const request = txn.message;
+    const role = role_comp.role_map.getPtr(request.RoleId) orelse {
+        txn.respond(.{ .ErrorCode = .RequestParamError });
+        return;
+    };
+
+    var updates: std.ArrayList(pb.MapEntry(i32, i32)) = .empty;
+    const result = try upgradeSkill(alloc, txn.conn, io, fs, assets, role, request.RoleId, request.SkillId, null, inventory, basic, &updates);
+    if (result != .Success) {
+        txn.respond(.{ .ErrorCode = result });
+        return;
+    }
+    if (updates.items.len != 0) try notifyItemBalances(txn.conn, alloc, io, updates.items);
+    try events.enqueue(.role_info_modified, .{ .role_id = request.RoleId });
+
+    txn.respond(.{
+        .ErrorCode = .Success,
+        .RoleId = request.RoleId,
+        .SkillInfo = .{ .Key = request.SkillId, .Value = getSkillLevel(role, request.SkillId) },
+    });
+}
+
 pub fn onRoleActivateSkillRequest(
     txn: *Transaction(pb.RoleActivateSkillRequest),
     events: *EventQueue,
     alloc: mem.Alloc,
     fs: *FileSystem,
-    scene: *Scene,
-    stat_query: Scene.Query(&.{
-        Scene.Entity,
-        *Scene.Entity.ConfigComponent,
-        *Scene.Entity.AttributeComponent,
-    }),
+    scene_opt: *?Scene,
     assets: *const Assets,
     role_comp: *PlayerRoleComponent,
     weapon_comp: *PlayerWeaponComponent,
@@ -1180,21 +890,61 @@ pub fn onRoleActivateSkillRequest(
         txn.respond(.{ .ErrorCode = .ErrConsumeNotEnough });
         return;
     }
-    if (costs.count() != 0) {
-        var item_map: std.ArrayList(pb.MapEntry(i32, i32)) = .empty;
-        var basic_spent = false;
-        consumeCosts(basic_comp, inventory_comp, alloc, &costs, &item_map, &basic_spent) catch {
-            txn.respond(.{ .ErrorCode = .ErrConsumeNotEnough });
-            return;
-        };
-        try saveSkillConsumption(alloc, fs, inventory_comp, basic_comp, basic_spent);
+    var consumes: std.ArrayList(item_txn.Item) = .empty;
+    {
+        var cost_iterator = costs.iterator();
+        while (cost_iterator.next()) |cost| {
+            if (cost.value_ptr.* <= 0) continue;
+            try consumes.append(alloc.arena, .{ .id = cost.key_ptr.*, .count = cost.value_ptr.* });
+        }
     }
 
-    try setSkillNodeState(role, alloc.gpa, request.SkillNodeId, true, node.SkillId);
-    if (node.SkillId != 0 and getSkillLevel(role, node.SkillId) == 0) {
-        try setSkillLevel(role, alloc.gpa, node.SkillId, 1);
+    var staged = role.*;
+    staged.skills = try alloc.gpa.dupe(@typeInfo(@TypeOf(role.skills)).pointer.child, role.skills);
+    staged.skill_node_state = alloc.gpa.dupe(@typeInfo(@TypeOf(role.skill_node_state)).pointer.child, role.skill_node_state) catch |err| {
+        alloc.gpa.free(staged.skills);
+        return err;
+    };
+    var staged_owned = true;
+    defer if (staged_owned) {
+        alloc.gpa.free(staged.skills);
+        alloc.gpa.free(staged.skill_node_state);
+    };
+
+    try setSkillNodeState(&staged, alloc.gpa, request.SkillNodeId, true, node.SkillId);
+    if (node.SkillId != 0 and getSkillLevel(&staged, node.SkillId) == 0) {
+        try setSkillLevel(&staged, alloc.gpa, node.SkillId, 1);
     }
-    saveRoleSync(alloc, fs, role_comp, request.RoleId);
+    const role_save: FileSystem.Save = .{
+        .path = try std.fmt.allocPrint(alloc.arena, "player/{d}/role/{d}", .{ role_comp.player_id, request.RoleId }),
+        .content = try file_util.serializeZon(alloc.arena, staged),
+    };
+    const extra_saves = [_]FileSystem.Save{role_save};
+    _ = item_txn.transact(
+        alloc,
+        fs,
+        txn.conn,
+        io,
+        assets,
+        inventory_comp,
+        basic_comp,
+        consumes.items,
+        &.{},
+        &extra_saves,
+    ) catch |err| {
+        if (err == error.ConsumeNotEnough) {
+            txn.respond(.{ .ErrorCode = .ErrConsumeNotEnough });
+            return;
+        }
+        log_capture.err(.role, "failed to commit skill node activation for role {d}: {t}", .{ request.RoleId, err });
+        txn.respond(.{ .ErrorCode = .InternalError });
+        return;
+    };
+
+    alloc.gpa.free(role.skills);
+    alloc.gpa.free(role.skill_node_state);
+    role.* = staged;
+    staged_owned = false;
     try events.enqueue(.role_info_modified, .{ .role_id = request.RoleId });
 
     var node_states: std.ArrayList(pb.ArraySkillNode) = .empty;
@@ -1211,7 +961,14 @@ pub fn onRoleActivateSkillRequest(
         .RoleId = request.RoleId,
         .SkillNodeState = node_states,
     });
-    try RoleAttributeSync.refreshRole(txn, alloc, fs, scene, assets, role_comp, weapon_comp, echo_comp, stat_query, request.RoleId, io);
+    if (scene_opt.*) |*scene| {
+        const stat_query: Scene.Query(&.{
+            Scene.Entity,
+            *Scene.Entity.ConfigComponent,
+            *Scene.Entity.AttributeComponent,
+        }) = .{ .iterator = .{ .entities = &scene.entities } };
+        try RoleAttributeSync.refreshRole(txn, alloc, fs, scene, assets, role_comp, weapon_comp, echo_comp, stat_query, request.RoleId, io);
+    }
 
     const skill_info: ?pb.ArrayIntInt = if (node.SkillId != 0)
         .{ .Key = node.SkillId, .Value = @max(getSkillLevel(role, node.SkillId), 1) }
@@ -1224,30 +981,129 @@ pub fn onRoleActivateSkillRequest(
     });
 }
 
-pub fn onRoleSkillLevelUpViewRequest(
-    txn: *Transaction(pb.RoleSkillLevelUpViewRequest),
-    assets: *const Assets,
-) !void {
-    if (assets.tables.skill.getDataById(txn.message.SkillId) == null) {
-        txn.respond(.{ .ErrorCode = .ErrSkillInfoParamError });
-        return;
+fn findSkillLevelRow(assets: *const Assets, group_id: i32, level: i32) ?*const Assets.DataTables.SkillLevel {
+    for (assets.tables.skill_level.items) |*row| {
+        if (row.SkillLevelGroupId == group_id and row.SkillId == level) return row;
     }
-
-    txn.respond(.{ .ErrorCode = .Success });
+    return null;
 }
 
-pub fn onRoleSkillViewRequest(
-    txn: *Transaction(pb.RoleSkillViewRequest),
+fn skillUpgradeConditionSatisfied(role: *const RoleInfo, condition: i32) bool {
+    return switch (condition) {
+        0 => true,
+        500005...500009 => role.breakthrough >= condition - 500003,
+        else => false,
+    };
+}
+
+fn buildSkillEffect(
     assets: *const Assets,
+    alloc: mem.Alloc,
+    skill: Assets.DataTables.Skill,
+    level: i32,
+) !pb.SkillEffect {
+    const effective_level = @max(level, 1);
+    var rows: std.ArrayList(*const Assets.DataTables.SkillDescription) = .empty;
+    defer rows.deinit(alloc.arena);
+    for (assets.tables.skill_description.items) |*row| {
+        if (row.SkillLevelGroupId != skill.SkillLevelGroupId) continue;
+        try rows.append(alloc.arena, row);
+    }
+    var index: usize = 1;
+    while (index < rows.items.len) : (index += 1) {
+        const current_row = rows.items[index];
+        var insert: usize = index;
+        while (insert > 0 and rows.items[insert - 1].Order > current_row.Order) : (insert -= 1) {
+            rows.items[insert] = rows.items[insert - 1];
+        }
+        rows.items[insert] = current_row;
+    }
+    var effects: std.ArrayList(pb.OneSkillEffect) = .empty;
+    try effects.ensureTotalCapacity(alloc.arena, rows.items.len);
+    for (rows.items) |row| {
+        var effect: pb.OneSkillEffect = .{ .Id = row.Id, .Desc = .empty };
+        for (row.SkillDetailNum) |detail| {
+            const values = detail.ArrayString;
+            if (values.len == 0) continue;
+            if (effective_level <= 0 or effective_level > @as(i32, @intCast(values.len))) continue;
+            try effect.Desc.append(alloc.arena, values[@intCast(effective_level - 1)]);
+        }
+        effects.appendAssumeCapacity(effect);
+    }
+    return .{ .Level = effective_level, .EffectDescList = effects };
+}
+
+pub fn onRoleSkillLevelUpViewRequest(
+    txn: *Transaction(pb.RoleSkillLevelUpViewRequest),
+    alloc: mem.Alloc,
+    assets: *const Assets,
+    role_comp: *PlayerRoleComponent,
 ) !void {
-    if (assets.tables.skill.getDataById(txn.message.SkillId) == null) {
+    const role = role_comp.role_map.getPtr(txn.message.RoleId) orelse {
+        txn.respond(.{ .ErrorCode = .RequestParamError });
+        return;
+    };
+    const skill = assets.tables.skill.getDataById(txn.message.SkillId) orelse {
         txn.respond(.{ .ErrorCode = .ErrSkillInfoParamError });
         return;
+    };
+    const current = @min(@max(getSkillLevel(role, skill.Id), 1), skill.MaxSkillLevel);
+    const next = if (current < skill.MaxSkillLevel) current + 1 else skill.MaxSkillLevel;
+
+    var effects: std.ArrayList(pb.SkillEffect) = .empty;
+    try effects.append(alloc.arena, try buildSkillEffect(assets, alloc, skill, next));
+    var costs: std.ArrayList(pb.ArrayIntInt) = .empty;
+    if (next > current) {
+        const row = findSkillLevelRow(assets, skill.SkillLevelGroupId, next) orelse {
+            txn.respond(.{ .ErrorCode = .ErrSkillInfoParamError });
+            return;
+        };
+        var iterator = row.Consume.map.iterator();
+        while (iterator.next()) |cost| {
+            if (cost.value_ptr.* <= 0) continue;
+            try costs.append(alloc.arena, .{ .Key = cost.key_ptr.*, .Value = cost.value_ptr.* });
+        }
     }
 
     txn.respond(.{
         .ErrorCode = .Success,
-        .IsConditionFinish = true,
+        .SkillEffectList = effects,
+        .CostList = costs,
+    });
+}
+
+pub fn onRoleSkillViewRequest(
+    txn: *Transaction(pb.RoleSkillViewRequest),
+    alloc: mem.Alloc,
+    assets: *const Assets,
+    role_comp: *PlayerRoleComponent,
+) !void {
+    const role = role_comp.role_map.getPtr(txn.message.RoleId) orelse {
+        txn.respond(.{ .ErrorCode = .RequestParamError });
+        return;
+    };
+    const skill = assets.tables.skill.getDataById(txn.message.SkillId) orelse {
+        txn.respond(.{ .ErrorCode = .ErrSkillInfoParamError });
+        return;
+    };
+    const current = @min(@max(getSkillLevel(role, skill.Id), 1), skill.MaxSkillLevel);
+    const next = if (current < skill.MaxSkillLevel) current + 1 else skill.MaxSkillLevel;
+
+    var current_effects: std.ArrayList(pb.SkillEffect) = .empty;
+    try current_effects.append(alloc.arena, try buildSkillEffect(assets, alloc, skill, current));
+    var next_effects: std.ArrayList(pb.SkillEffect) = .empty;
+    try next_effects.append(alloc.arena, try buildSkillEffect(assets, alloc, skill, next));
+
+    const condition_finish = if (current >= skill.MaxSkillLevel) true else blk: {
+        const row = findSkillLevelRow(assets, skill.SkillLevelGroupId, current + 1) orelse break :blk false;
+        break :blk skillUpgradeConditionSatisfied(role, row.Condition);
+    };
+
+    txn.respond(.{
+        .ErrorCode = .Success,
+        .SkillEffectList = next_effects,
+        .PreSkillEffectList = current_effects,
+        .IsConditionFinish = condition_finish,
     });
 }
 
@@ -1271,12 +1127,12 @@ pub fn onRoleSkillQuickLevelUpRequest(
     };
 
     var updates: std.ArrayList(pb.MapEntry(i32, i32)) = .empty;
-    const result = try upgradeSkill(alloc, fs, assets, role, request.RoleId, request.SkillId, request.TargetLevel, inventory, basic, &updates);
+    const result = try upgradeSkill(alloc, txn.conn, io, fs, assets, role, request.RoleId, request.SkillId, request.TargetLevel, inventory, basic, &updates);
     if (result != .Success) {
         txn.respond(.{ .ErrorCode = result });
         return;
     }
-    try notifyItemBalances(txn.conn, alloc, io, updates.items);
+    if (updates.items.len != 0) try notifyItemBalances(txn.conn, alloc, io, updates.items);
     try events.enqueue(.role_info_modified, .{ .role_id = request.RoleId });
 
     txn.respond(.{
@@ -1299,9 +1155,6 @@ pub fn onPlayerVoiceLanguageRequest(
     settings_comp: *PlayerSettingsComponent,
     alloc: mem.Alloc,
 ) !void {
-    // The client treats NoRoleVoiceDataSet as "nothing stored yet" and
-    // uploads its local role-voice map; without this code the local map is
-    // never uploaded because the client treats an empty success as in sync.
     if (settings_comp.info.role_voices.len == 0) {
         txn.respond(.{ .ErrorCode = .NoRoleVoiceDataSet });
         return;
@@ -1336,8 +1189,6 @@ pub fn onPlayerRoleVoiceSetRequest(
     if (txn.message.RoleVoices.items.len != 0) {
         try entries.appendSlice(scratch, settings_comp.info.role_voices);
         for (txn.message.RoleVoices.items) |voice| {
-            // Main-role voice keys are the gender ids 0/1 sent by the client,
-            // other entries use real role ids; keep them as-is.
             if (voice.RoleId < 0) continue;
             var replaced = false;
             for (entries.items) |*entry| {
@@ -1360,9 +1211,36 @@ pub fn onPlayerRoleVoiceSetRequest(
     next.role_voices = entries.items;
     settings_comp.applyInfo(fs, alloc.gpa, alloc.arena, next) catch |err| {
         std.log.scoped(.settings).err("failed to save role voice setting for {d}: {t}", .{ settings_comp.player_id, err });
+        txn.respond(.{ .ErrorCode = .InternalError });
+        return;
     };
 
     txn.respond(.{ .ErrorCode = .Success });
+}
+
+/// 4.0 kept the exact RoleOperateSelfBgm request; the flag round-trips into
+/// RoleInfo.EnableSelfBgm on every role push, so the toggle has to persist or
+/// the client's toggle reverts on the next relog.
+pub fn onRoleOperateSelfBgmRequest(
+    txn: *Transaction(pb.RoleOperateSelfBgmRequest),
+    events: *EventQueue,
+    role_comp: *PlayerRoleComponent,
+) !void {
+    const role = role_comp.role_map.getPtr(txn.message.RoleId) orelse {
+        txn.respond(.{
+            .ErrorCode = .ErrRoleNoConfig,
+            .RoleId = txn.message.RoleId,
+            .IsOpen = txn.message.IsOpen,
+        });
+        return;
+    };
+    role.enable_self_bgm = txn.message.IsOpen;
+    try events.enqueue(.role_info_modified, .{ .role_id = txn.message.RoleId });
+    txn.respond(.{
+        .ErrorCode = .Success,
+        .RoleId = txn.message.RoleId,
+        .IsOpen = txn.message.IsOpen,
+    });
 }
 
 pub fn onResonantChainUnlockRequest(
@@ -1385,6 +1263,7 @@ pub fn onResonantChainUnlockRequest(
     weapon_comp: *PlayerWeaponComponent,
     echo_comp: *PlayerEchoComponent,
     inventory_comp: *PlayerInventoryComponent,
+    basic_comp: *PlayerBasicComponent,
     io: std.Io,
 ) !void {
     const request = txn.message;
@@ -1420,9 +1299,43 @@ pub fn onResonantChainUnlockRequest(
         txn.respond(.{ .ErrorCode = .ErrRoleItemListNoEnough });
         return;
     }
-    const updated_items = try consumeActivateItems(&inventory_comp.info, alloc.gpa, alloc.arena, chain);
 
-    role.resonant_chain_group_index = @min(role.resonant_chain_group_index + 1, max_index);
+    var consumes: std.ArrayList(item_txn.Item) = .empty;
+    {
+        var consume_iterator = chain.ActivateConsume.map.iterator();
+        while (consume_iterator.next()) |entry| {
+            if (entry.value_ptr.* <= 0) continue;
+            try consumes.append(alloc.arena, .{ .id = entry.key_ptr.*, .count = entry.value_ptr.* });
+        }
+    }
+    var staged = role.*;
+    staged.resonant_chain_group_index = @min(role.resonant_chain_group_index + 1, max_index);
+    const role_save: FileSystem.Save = .{
+        .path = try std.fmt.allocPrint(alloc.arena, "player/{d}/role/{d}", .{ role_comp.player_id, request.RoleId }),
+        .content = try file_util.serializeZon(alloc.arena, staged),
+    };
+    const extra_saves = [_]FileSystem.Save{role_save};
+    _ = item_txn.transact(
+        alloc,
+        fs,
+        txn.conn,
+        io,
+        assets,
+        inventory_comp,
+        basic_comp,
+        consumes.items,
+        &.{},
+        &extra_saves,
+    ) catch |err| {
+        if (err == error.ConsumeNotEnough) {
+            txn.respond(.{ .ErrorCode = .ErrRoleItemListNoEnough });
+            return;
+        }
+        log_capture.err(.role, "failed to commit resonant chain unlock for role {d}: {t}", .{ request.RoleId, err });
+        txn.respond(.{ .ErrorCode = .InternalError });
+        return;
+    };
+    role.resonant_chain_group_index = staged.resonant_chain_group_index;
     try events.enqueue(.role_info_modified, .{ .role_id = request.RoleId });
 
     if (getResonantChainByIndex(assets, role_config.ResonantChainGroupId, role.resonant_chain_group_index)) |new_chain| {
@@ -1438,8 +1351,7 @@ pub fn onResonantChainUnlockRequest(
             }
 
             if (entity_handle) |handle| {
-                var buffs = try std.ArrayList(Events.BuffAdditionEntry).initCapacity(alloc.gpa, new_chain.BuffIds.len);
-                defer buffs.deinit(alloc.gpa);
+                var buffs = try std.ArrayList(Events.BuffAdditionEntry).initCapacity(alloc.arena, new_chain.BuffIds.len);
                 for (new_chain.BuffIds) |buff_id| {
                     buffs.appendAssumeCapacity(.{
                         .id = buff_id,
@@ -1450,18 +1362,12 @@ pub fn onResonantChainUnlockRequest(
                 try events.enqueue(.buff_addition, .{
                     .target = handle,
                     .instigator = handle,
-                    .buffs = try buffs.toOwnedSlice(alloc.gpa),
+                    .buffs = buffs.items,
                 });
             }
         }
     }
 
-    const path = try std.fmt.allocPrint(alloc.arena, "player/{}/{s}", .{ inventory_comp.player_id, InventoryInfo.data_path });
-    try comp_util.saveStruct(fs, inventory_comp.info, path, alloc.arena);
-    try txn.conn.push(alloc.gpa, io, pb.NormalItemUpdateNotify{
-        .NormalItemList = updated_items,
-        .NoTips = true,
-    });
     try RoleAttributeSync.refreshRole(txn, alloc, fs, scene, assets, role_comp, weapon_comp, echo_comp, stat_query, request.RoleId, io);
 
     txn.respond(.{
@@ -1476,65 +1382,80 @@ pub fn onRoleSkillBranchModifyRequest(
     alloc: mem.Alloc,
     assets: *const Assets,
     events: *EventQueue,
+    io: std.Io,
     role_comp: *PlayerRoleComponent,
     query: Scene.Query(&.{
         Scene.Entity,
         *Scene.Entity.ConfigComponent,
     }),
 ) !void {
-    if (role_comp.role_map.getPtr(txn.message.RoleId)) |role| {
-        const prev_skill_branch = role.skill_branch;
-
-        if (assets.tables.skill_branch_buff.getDataById(prev_skill_branch)) |prev_branch_data| {
-            var entity_handle: ?Scene.Entity = null;
-            var it = query.iterator;
-            while (it.next()) |item| {
-                const entity, const config = item;
-                if (config.config_id == txn.message.RoleId) {
-                    entity_handle = entity;
-                    break;
-                }
-            }
-
-            if (entity_handle) |handle| {
-                for (prev_branch_data.Buffs) |buff_id| {
-                    try events.enqueue(.buff_removal_by_id, .{
-                        .entity = handle,
-                        .buff_id = buff_id,
-                    });
-                }
-
-                if (assets.tables.skill_branch_buff.getDataById(txn.message.SkillBranch)) |new_branch_data| {
-                    var add_buffs: std.ArrayList(Events.BuffAdditionEntry) = .empty;
-                    for (new_branch_data.Buffs) |buff_id| {
-                        try add_buffs.append(alloc.arena, .{
-                            .id = buff_id,
-                            .is_active = true,
-                            .stack_count = 1,
-                        });
-                    }
-                    try events.enqueue(.buff_addition, .{
-                        .target = handle,
-                        .instigator = handle,
-                        .buffs = add_buffs.items,
-                    });
-                } else {
-                    txn.respond(.{ .ErrorCode = .ErrSkillBranchNotValid });
-                    return;
-                }
-            }
-        } else {
-            txn.respond(.{ .ErrorCode = .ErrSkillBranchNotValid });
-            return;
-        }
-
-        role.*.skill_branch = txn.message.SkillBranch;
-        try events.enqueue(.role_info_modified, .{ .role_id = txn.message.RoleId });
-        try events.enqueue(.update_formations, .{});
-    } else {
+    const role = role_comp.role_map.getPtr(txn.message.RoleId) orelse {
         txn.respond(.{ .ErrorCode = .ErrSkillBranchRoleValid });
         return;
+    };
+    const new_branch_id = txn.message.SkillBranch;
+    const new_branch_data = assets.tables.skill_branch_buff.getDataById(new_branch_id) orelse {
+        txn.respond(.{ .ErrorCode = .ErrSkillBranchNotValid });
+        return;
+    };
+    const branch_belongs = blk: {
+        if (assets.tables.role_info.getDataById(txn.message.RoleId)) |role_config| {
+            if (role_config.SkillBranchIds.len != 0) {
+                break :blk std.mem.indexOfScalar(i32, role_config.SkillBranchIds, new_branch_id) != null;
+            }
+        }
+        break :blk new_branch_data.RoleId == txn.message.RoleId;
+    };
+    if (!branch_belongs) {
+        txn.respond(.{ .ErrorCode = .ErrSkillBranchNotValid });
+        return;
     }
+    if (role.skill_branch == new_branch_id) {
+        txn.respond(.{ .ErrorCode = .Success });
+        return;
+    }
+
+    var entity_handle: ?Scene.Entity = null;
+    var it = query.iterator;
+    while (it.next()) |item| {
+        const entity, const config = item;
+        if (config.config_id == txn.message.RoleId) {
+            entity_handle = entity;
+            break;
+        }
+    }
+    if (entity_handle) |handle| {
+        if (assets.tables.skill_branch_buff.getDataById(role.skill_branch)) |prev_branch_data| {
+            for (prev_branch_data.Buffs) |buff_id| {
+                try events.enqueue(.buff_removal_by_id, .{
+                    .entity = handle,
+                    .buff_id = buff_id,
+                });
+            }
+        }
+        if (new_branch_data.Buffs.len > 0) {
+            var add_buffs: std.ArrayList(Events.BuffAdditionEntry) = .empty;
+            for (new_branch_data.Buffs) |buff_id| {
+                try add_buffs.append(alloc.arena, .{
+                    .id = buff_id,
+                    .is_active = true,
+                    .stack_count = 1,
+                });
+            }
+            try events.enqueue(.buff_addition, .{
+                .target = handle,
+                .instigator = handle,
+                .buffs = add_buffs.items,
+            });
+        }
+    }
+
+    role.skill_branch = new_branch_id;
+    var configs: std.ArrayList(pb.RoleConfigInfo) = .empty;
+    try configs.append(alloc.arena, .{ .RoleId = txn.message.RoleId, .SkillBranch = new_branch_id });
+    try txn.conn.push(alloc.gpa, io, pb.RoleConfigInfoUpdateNotify{ .RoleConfigs = configs });
+    try events.enqueue(.role_info_modified, .{ .role_id = txn.message.RoleId });
+    try events.enqueue(.update_formations, .{});
 
     txn.respond(.{ .ErrorCode = .Success });
 }

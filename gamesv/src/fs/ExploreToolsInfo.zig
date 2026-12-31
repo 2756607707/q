@@ -15,6 +15,9 @@ function_extra_item_id: i32 = 0,
 active_motorcycle_skill: i32 = 0,
 motorcycle_roulette: []i32 = &.{},
 motorcycle_extra_item_id: i32 = 0,
+active_mecha_skill: i32 = 0,
+mecha_roulette: []i32 = &.{},
+mecha_extra_item_id: i32 = 0,
 
 pub fn deinit(inst: ExploreToolsInfo, gpa: Allocator) void {
     std.zon.parse.free(gpa, inst);

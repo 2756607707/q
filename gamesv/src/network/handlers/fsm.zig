@@ -6,6 +6,9 @@ const EventQueue = @import("../../logic/EventQueue.zig");
 const FsmLifecycle = @import("../../logic/FsmLifecycle.zig");
 const Scene = @import("../../logic/Scene.zig");
 const Entity = Scene.Entity;
+const Connection = @import("../Connection.zig");
+const fsm_handlers = @import("../../logic/helpers/fsm_tags.zig");
+const route_log = std.log.scoped(.route_trace);
 
 const FsmQuery = Scene.Query(&.{
     Entity,
@@ -89,8 +92,8 @@ pub fn AnimationGameplayTagRequest(
         buffs,
         logic_state,
         parts,
-        txn.payload.AddTagIds,
-        txn.payload.RemoveTagIds,
+        txn.payload.ChangedTagId,
+        txn.payload.IsAdd,
         events,
         io,
         alloc,
@@ -123,8 +126,8 @@ pub fn AnimationGameplayTagPush(
         buffs,
         logic_state,
         parts,
-        push.AddTagIds,
-        push.RemoveTagIds,
+        push.ChangedTagId,
+        push.IsAdd,
         events,
         io,
         alloc,
@@ -138,6 +141,7 @@ pub fn ChangeStateRequest(
     query: FsmQuery,
     events: *EventQueue,
     io: std.Io,
+    conn: *Connection,
     alloc: mem.Alloc,
 ) !void {
     const entity_id = commonEntityId(txn.common) orelse {
@@ -195,7 +199,7 @@ pub fn ChangeStateRequest(
         },
         .mismatch => |pending_state| {
             current_state = pending_state;
-            response_error = try errorResult(alloc.arena, .ErrIentityFsmActionNotMatchState, &.{
+            response_error = try errorResult(alloc.arena, .ErrIEntityFsmActionNotMatchState, &.{
                 txn.payload.FsmId,
                 txn.payload.ToState,
                 pending_state,
@@ -207,7 +211,7 @@ pub fn ChangeStateRequest(
             txn.payload.FromState,
             current_state,
         }),
-        .invalid_target => response_error = try errorResult(alloc.arena, .ErrIentityFsmTransitToState, &.{
+        .invalid_target => response_error = try errorResult(alloc.arena, .ErrIEntityFsmActionNotMatchState, &.{
             txn.payload.FsmId,
             txn.payload.ToState,
         }),
@@ -218,16 +222,30 @@ pub fn ChangeStateRequest(
                 if (!try FsmLifecycle.enqueueEffectsWithoutRecheck(entity, fsm, events, alloc, now_ms)) {
                     fsm.clearDirtyReason(Entity.FsmComponent.WakeReason.initial);
                 }
-                const transition = notify.Message.?.CombatNotifyData.?.Message.?.ChangeStateNotify.?;
-                current_state = transition.ToState;
-                response_error = try errorResult(alloc.arena, .ErrIentityFsmConfirmNotWait, &.{
-                    transition.FsmId,
-                    transition.FromState,
-                    transition.ToState,
-                });
+                const transition = if (notify.Message) |outer| switch (outer) {
+                    .CombatNotifyData => |maybe_combat| if (maybe_combat) |combat| if (combat.Message) |inner| switch (inner) {
+                        .ChangeStateNotify => |csn| csn,
+                        else => null,
+                    } else null else null,
+                    else => null,
+                } else null;
+                if (transition) |csn| {
+                    current_state = csn.ToState;
+                    response_error = try errorResult(alloc.arena, .ErrIEntityFsmActionNotMatchState, &.{
+                        csn.FsmId,
+                        csn.FromState,
+                        csn.ToState,
+                    });
+                } else {
+                    current_state = fsm.currentState(txn.payload.FsmId) orelse current_state;
+                    response_error = try errorResult(alloc.arena, .ErrIEntityFsmActionNotMatchState, &.{
+                        txn.payload.FsmId,
+                        current_state,
+                    });
+                }
             } else {
                 current_state = fsm.currentState(txn.payload.FsmId) orelse current_state;
-                response_error = try errorResult(alloc.arena, .ErrIentityFsmConfirmNotExist, &.{
+                response_error = try errorResult(alloc.arena, .ErrIEntityFsmActionNotMatchState, &.{
                     txn.payload.FsmId,
                     current_state,
                 });
@@ -236,6 +254,7 @@ pub fn ChangeStateRequest(
     }
     _ = try FsmLifecycle.enqueueEffects(entity, fsm, events, alloc, now_ms);
     try scene.syncFsmDeadlines(alloc.gpa, entity.net_id, fsm);
+    try fsm_handlers.flushBindTagNotifies(entity.net_id, fsm, tags, conn, alloc, io);
 
     txn.respond(.{
         .FsmId = txn.payload.FsmId,
@@ -250,6 +269,7 @@ pub fn ChangeStateConfirmRequest(
     query: FsmQuery,
     events: *EventQueue,
     io: std.Io,
+    conn: *Connection,
     alloc: mem.Alloc,
 ) !void {
     const entity_id = commonEntityId(txn.common) orelse {
@@ -287,18 +307,18 @@ pub fn ChangeStateConfirmRequest(
         },
         .mismatch => |pending_state| {
             response_state = pending_state;
-            response_error = try errorResult(alloc.arena, .ErrIentityFsmActionNotMatchState, &.{
+            response_error = try errorResult(alloc.arena, .ErrIEntityFsmActionNotMatchState, &.{
                 txn.payload.FsmId,
                 txn.payload.State,
                 pending_state,
             });
         },
         .machine_not_found => response_error = try errorResult(alloc.arena, .ErrEntityFsmMachineNotExist, &.{txn.payload.FsmId}),
-        .invalid_target => response_error = try errorResult(alloc.arena, .ErrIentityFsmTransitToState, &.{
+        .invalid_target => response_error = try errorResult(alloc.arena, .ErrIEntityFsmActionNotMatchState, &.{
             txn.payload.FsmId,
             txn.payload.State,
         }),
-        .no_pending => response_error = try errorResult(alloc.arena, .ErrIentityFsmConfirmNotExist, &.{
+        .no_pending => response_error = try errorResult(alloc.arena, .ErrIEntityFsmActionNotMatchState, &.{
             txn.payload.FsmId,
             response_state,
         }),
@@ -310,6 +330,7 @@ pub fn ChangeStateConfirmRequest(
     }
     _ = try FsmLifecycle.enqueueEffects(entity, fsm, events, alloc, now_ms);
     try scene.syncFsmDeadlines(alloc.gpa, entity.net_id, fsm);
+    try fsm_handlers.flushBindTagNotifies(entity.net_id, fsm, tags, conn, alloc, io);
 
     txn.respond(.{
         .FsmId = txn.payload.FsmId,
@@ -549,6 +570,7 @@ pub fn ChangeStateConfirmPush(
     query: FsmQuery,
     events: *EventQueue,
     io: std.Io,
+    conn: *Connection,
     alloc: mem.Alloc,
     receive_data_pack: *std.ArrayList(pb.CombatReceiveData),
 ) !void {
@@ -569,6 +591,7 @@ pub fn ChangeStateConfirmPush(
         }
         _ = try FsmLifecycle.enqueueEffects(entity, fsm, events, alloc, now_ms);
         try scene.syncFsmDeadlines(alloc.gpa, entity.net_id, fsm);
+        try fsm_handlers.flushBindTagNotifies(entity.net_id, fsm, tags, conn, alloc, io);
     }
 }
 
@@ -700,6 +723,14 @@ fn applyGameplayTagChange(
     if (tag_id == 0) return;
     const changed = try tags.adjustGameplayTagCount(alloc.gpa, tag_id, if (add) 1 else -1);
     if (!changed) return;
+    route_log.info("tag_change source=tag_event scene={d} entity={d} config={d} tag={d} add={} count={d}", .{
+        scene.instance_id,
+        entity.net_id,
+        scene.entities.items(.config)[entity.index].config_id,
+        tag_id,
+        add,
+        tags.gameplayTagCount(tag_id),
+    });
 
     const fsm = optional_fsm orelse return;
     const now_ms = queryNow(io);
@@ -747,7 +778,7 @@ fn clientPassError(
             payload.FsmId,
             payload.FromState,
         }),
-        .invalid_target => try errorResult(arena, .ErrIentityFsmTransitToState, &.{
+        .invalid_target => try errorResult(arena, .ErrIEntityFsmActionNotMatchState, &.{
             payload.FsmId,
             payload.ToState,
         }),
@@ -758,7 +789,7 @@ fn clientPassError(
         .condition_context_invalid,
         => try errorResult(
             arena,
-            .ErrIentityFsmActionNotMatchState,
+            .ErrIEntityFsmActionNotMatchState,
             &.{ payload.FsmId, payload.FromState, payload.ToState, payload.ConditionIndex },
         ),
     };

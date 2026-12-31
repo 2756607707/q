@@ -1,0 +1,7 @@
+Id: i32,
+ZoneId: i32 = 0,
+QuestTreeNodeIds: []const i32 = &.{},
+QuestType: i32 = 0,
+FinishType: i32 = 0,
+AreaId: i32 = 0,
+SortId: i32 = 0,

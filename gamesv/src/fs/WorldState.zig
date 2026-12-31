@@ -20,6 +20,14 @@ pub const LevelPlayClaim = struct {
 
 consumed: []Consumed = &.{},
 level_play_claims: []LevelPlayClaim = &.{},
+read_displays: []i32 = &.{},
+// The set of level plays the player is currently inside lives on
+// PlayerWorldComponent (level_play_inside_now), NOT here: it mirrors the
+// client's per-session LevelPlayModel.$pi set, which is dropped on every
+// login. Persisting it meant a player who logged out inside a play never
+// received the Enter notify for that play again in the next session, so the
+// client never put it back into $pi (tracking/map mark missing) until the
+// player first walked past the leave radius.
 
 pub fn has(info: WorldState, map_id: i32, entity_id: i64) bool {
     for (info.consumed) |entry| {
@@ -73,6 +81,22 @@ pub fn markLevelPlayClaim(info: *WorldState, gpa: Allocator, level_play_id: i32,
     if (info.level_play_claims.len != 0) gpa.free(info.level_play_claims);
     info.level_play_claims = claims;
     return claims[claims.len - 1];
+}
+
+pub fn hasReadDisplay(info: *const WorldState, display_id: i32) bool {
+    return std.mem.indexOfScalar(i32, info.read_displays, display_id) != null;
+}
+
+pub fn markReadDisplay(info: *WorldState, gpa: Allocator, display_id: i32) !bool {
+    if (display_id <= 0) return false;
+    if (hasReadDisplay(info, display_id)) return false;
+
+    const next = try gpa.alloc(i32, info.read_displays.len + 1);
+    @memcpy(next[0..info.read_displays.len], info.read_displays);
+    next[info.read_displays.len] = display_id;
+    if (info.read_displays.len != 0) gpa.free(info.read_displays);
+    info.read_displays = next;
+    return true;
 }
 
 pub fn deinit(info: WorldState, gpa: Allocator) void {

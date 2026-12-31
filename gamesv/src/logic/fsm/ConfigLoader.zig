@@ -34,10 +34,6 @@ pub fn getCommonFsm(assets: *const Assets) ?AiStateMachineConfig {
     return assets.tables.ai_state_machine_config.getDataById("SM_Common");
 }
 
-/// Why a specific AiBase produced no graph, or null when it resolves fine.
-/// Spawn uses this to tell the "no AiComponent at all" case (npc/vision props,
-/// expected) apart from the "AiBase exists but the graph is missing" case,
-/// which is a data bug that would otherwise leave a monster standing still.
 pub const AiGraphMiss = enum {
     non_positive_ai_id,
     no_ai_base_row,
@@ -55,7 +51,7 @@ pub fn diagnoseAiBaseId(ai_id: i32, assets: *const Assets) ?AiGraphMiss {
 
 /// Resolve the graph for an AiBase, falling back to SM_Common when the named
 /// state machine is missing. A common graph still gives the entity a runnable
-/// initial state, which beats the silent no-AI spawn we had before.
+/// initial state, which beats the silent no-AI spawn.
 pub fn findAiStateMachineGraphWithFallback(
     ai_id: ?i32,
     assets: *const Assets,
