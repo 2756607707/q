@@ -90,6 +90,17 @@ pub fn state32(info: ActivityProgressInfo, activity_id: i32, group: i32, key: i3
     return clampI32(stateRaw(info, activity_id, group, key));
 }
 
+/// Clear time (seconds) of one EdgeRunner collab Lord Gym trial, 0 when it has
+/// never been cleared. Same ledger buildEdgeRunner surfaces as pass records.
+pub fn edgeRunnerGymPassTime(info: ActivityProgressInfo, activity_id: i32, gym_id: i32) i64 {
+    return stateRaw(info, activity_id, group_edge_gym_pass, gym_id);
+}
+
+/// First EdgeRunner activity id in the table (for gates that carry no hint).
+pub fn edgeRunnerActivityId(assets: *const Assets) i32 {
+    return findActivityIdByType(assets, .EdgeRunnerActivity);
+}
+
 fn slotKey(base: i32, slot: i32) i32 {
     return base * 8 + slot;
 }

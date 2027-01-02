@@ -187,6 +187,16 @@ pub fn onDailyResetDue(
     pushEnergy(conn, alloc, io, reset_comp) catch |err| {
         log.err("failed to push energy after daily reset: {t}", .{err});
     };
+    // `resetDaily` just zeroed the task list and the counter. Without a push the
+    // client keeps showing yesterday's panel until the player reopens it.
+    // `liveness_helper.Context` requires the inventory/quest/echo components
+    // that rebuild a full panel, and this queue does not carry them, so send the
+    // counter message the helper would send for `include_panel = false`.
+    conn.push(alloc.gpa, io, pb.LivenessCountUpdateNotify{
+        .LivenessCount = liveness_comp.info.liveness_count,
+    }) catch |err| {
+        log.err("failed to push liveness count after daily reset: {t}", .{err});
+    };
     if (dungeon_changed) {
         pushDungeonEnterInfos(conn, alloc, io, &dungeon_comp.info, assets, now) catch |err| {
             log.err("failed to push dungeon enter infos after daily reset: {t}", .{err});

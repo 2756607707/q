@@ -8,18 +8,29 @@ Server Emulator for Wuthering Waves, 4.0 branch
 
 # 修复进度 / Progress
 
-数字为当前源码实测统计（`main` 分支，2026-12-31）：
+数字为当前源码实测统计（`main` 分支，2027-01-02）：
 
 | 项目 | 数量 |
 |---|---:|
-| Zig 源文件 | 1,053 |
-| 源码总行数 | 236,636 |
+| Zig 源文件 | 1,069 |
+| 源码总行数 | 242,051 |
 | 网络 handler 模块 | 97 |
-| 数据表模块（`gamesv/src/data/tables`） | 622 |
+| 数据表模块（`gamesv/src/data/tables`） | 638 |
 | 协议消息结构（`proto/src/aki_generated.zig`） | 6,297 |
 | 客户端补丁脚本 | 21 |
 
-本轮（2026-12-31）修复的条目：
+本轮（2027-01-02）修复的条目：
+
+- 团子乱斗（DangoBrawl）数据面接入：新增 10 张表（物品/合成/等级/模板/对手/分组/回合/商店事件/商店刷新），落实货架权重、时段与结束判定
+- 深渊（Abyss）补齐 5 张表并接线
+- 钓鱼：接入 `FishingReputation`，重写 `handlers/fishing.zig`
+- 弹球（Pinball）：接入 `PinballRoleConfig`
+- 扭蛋（Doll）handler 重写、邮件（mail）handler 更新
+- 活动批次：H1/H2/H3、M1/M3/M4、L3/L4 与 `simple_activity2` 条件求值同步更新
+- 协议层重生成（`aki_generated.zig` / `pb.zig`）
+- 角色/武器/声骸/皮肤/地图/任务/成就/活跃度等 handler 与数据表字段同步更新
+
+上一轮（2026-12-31）修复的条目：
 
 - 月圆追逐「投资」无一次性门（`onInvestRequest` 可无限 +EV）——已加 `delegation_done` 门与 `group_trackmoon_invested` 一次性位，并入单笔 `item_txn`
 - 月圆追逐「派遣」可重复领赏（`onAcceptEntrustRequest` 不读台账）——已加已派校验

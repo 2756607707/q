@@ -19,6 +19,12 @@ pub const group_task_claimed: i32 = 3101;
 pub const group_milestone_claimed: i32 = 3102;
 pub const group_fishing_meta: i32 = 3103;
 const group_fishing_handin: i32 = 3104; // delivery progress (key = item id * 100 + delivery id)
+// Catch ledger: one entry per live catch, key = Its IncrId, value = item id
+// * 1000 + size (size is optional, so the low bits carry it only when known).
+// Every catch that leaves the water lands here and is removed when the client
+// sells it or puts it into the hold, so selling cannot be double-counted or
+// performed on fish that were never caught.
+const group_fishing_catch: i32 = 3119;
 pub const group_tech_level: i32 = 3104;
 pub const group_illustrated_claimed: i32 = 3105;
 pub const group_illustrated_discovered: i32 = 3106;
@@ -85,6 +91,84 @@ fn clampI32(value: i64) i32 {
     return @intCast(value);
 }
 
+// One fish from the whole species pool, weighted by its authored SizeWeight
+// bands. Type 1 (fish) rows are the catchable ones; a table with only the
+// non-fish rows falls back to the full table so a catch never ends empty.
+fn pickFishingCatch(assets: *const Assets, rng: std.Random) ?Assets.DataTables.FishingItem {
+    var total: u64 = 0;
+    for (assets.tables.fishing_item.items) |row| {
+        if (row.Type != 1) continue;
+        total += fishingRowWeight(&row);
+    }
+    if (total == 0) {
+        if (assets.tables.fishing_item.items.len == 0) return null;
+        return assets.tables.fishing_item.items[rng.uintLessThan(usize, assets.tables.fishing_item.items.len)];
+    }
+    var pick = rng.uintLessThan(u64, total);
+    for (assets.tables.fishing_item.items) |row| {
+        if (row.Type != 1) continue;
+        const weight = fishingRowWeight(&row);
+        if (pick < weight) return row;
+        pick -= weight;
+    }
+    return null;
+}
+
+fn fishingRowWeight(row: *const Assets.DataTables.FishingItem) u64 {
+    var weight: u64 = 0;
+    for (row.SizeWeight) |band| {
+        if (band.ArrayInt.len >= 3 and band.ArrayInt[2] > 0) weight += @intCast(band.ArrayInt[2]);
+    }
+    return weight;
+}
+
+// SizeWeight bands are [min, max, weight]; roll a band by weight, then a
+// length inside it (inclusive). The band index is also the cup grade: the table
+// authors three bands (small/ordinary/large, weights 2/96/2) which map 1:1 onto
+// the wire enum SilverCup=0 / NormalCup=1 / GoldCup=2.
+const FishGrade = struct { cup: pb.FishCup, size: ?i32 };
+
+fn fishingCatchGrade(row: *const Assets.DataTables.FishingItem, rng: std.Random) FishGrade {
+    var total: u64 = 0;
+    for (row.SizeWeight) |band| {
+        if (band.ArrayInt.len >= 3 and band.ArrayInt[2] > 0) total += @intCast(band.ArrayInt[2]);
+    }
+    if (total == 0) return .{ .cup = .NormalCup, .size = null };
+    var pick = rng.uintLessThan(u64, total);
+    for (row.SizeWeight, 0..) |band, i| {
+        if (band.ArrayInt.len < 3) continue;
+        const weight = band.ArrayInt[2];
+        if (weight <= 0) continue;
+        if (pick < @as(u64, @intCast(weight))) {
+            const lo = band.ArrayInt[0];
+            const hi = @max(band.ArrayInt[1], lo);
+            const span = @as(u64, @intCast(hi - lo + 1));
+            return .{
+                .cup = switch (i) {
+                    0 => .SilverCup,
+                    1 => .NormalCup,
+                    else => .GoldCup,
+                },
+                .size = lo + @as(i32, @intCast(rng.uintLessThan(u64, span))),
+            };
+        }
+        pick -= @as(u64, @intCast(weight));
+    }
+    return .{ .cup = .NormalCup, .size = null };
+}
+
+// Catch-ledger value: item id fills the high bits, cup in bits 10..11, size in
+// the low 10 bits (0 = unknown). Item ids are 8-digit, so this stays under i32.
+fn catchRecordValue(item_id: i32, cup: pb.FishCup, size: ?i32) i64 {
+    const size_bits: i64 = if (size) |s| @as(i64, @intCast(@min(@max(s, 0), 1023))) else 0;
+    const cup_bits: i64 = @as(i64, @intFromEnum(cup));
+    return @as(i64, item_id) * 4096 + cup_bits * 1024 + size_bits;
+}
+
+fn catchRecordItemId(value: i64) i32 {
+    return @intCast(@divTrunc(value, 4096));
+}
+
 fn paramInt(params: std.json.Value, key: []const u8) ?i32 {
     if (params != .object) return null;
     const value = params.object.get(key) orelse return null;
@@ -120,6 +204,34 @@ pub fn fishingActivityConfigId(assets: *const Assets, requested: i32) i32 {
 
 /// The fishing activity id the fishing tech / entrust paths persist under:
 /// the single FishingActivity row when present, else the type-registered one.
+// Fishing reputation level. The 3.8 client derives it purely from an item's
+// stack count (FishingModel.GetFishingReputationLevelByItemCount: the highest
+// FishingReputation row whose Exp the count reaches), and the item is named by
+// CommonParam FishingSailingExpItemId (35). So no exp ledger is needed: the
+// level is a function of the backpack. Reputation rows are a Level/Exp ladder
+// (1:0, 2:200, 3:700 ... 12).
+pub fn fishingReputationExpItem(assets: *const Assets) i32 {
+    const id = assets.tables.common_params.FishingSailingExpItemId;
+    if (id > 0) return id;
+    return 35;
+}
+
+/// Reputation level for `exp_item_count`, mirroring the client exactly:
+/// start at 1 and take the highest row whose Exp the count reaches.
+pub fn fishingReputationLevelByCount(assets: *const Assets, exp_item_count: i32) i32 {
+    var level: i32 = 1;
+    for (assets.tables.fishing_reputation.items) |row| {
+        if (exp_item_count >= row.Exp and level <= row.Level) level = row.Level;
+    }
+    return level;
+}
+
+/// Raw star-reputation progress for a `/target` display: the exp count itself.
+pub fn fishingReputationCount(assets: *const Assets, inventory_comp: ?*const PlayerInventoryComponent) i32 {
+    const inv = inventory_comp orelse return 0;
+    return clampI32(inv.info.normalItemCount(fishingReputationExpItem(assets)));
+}
+
 pub fn fishingActivityForCondition(assets: *const Assets) i32 {
     return fishingActivityConfigId(assets, findActivityIdByType(assets, .FishingActivity, default_fishing_activity_id));
 }
@@ -571,13 +683,21 @@ pub fn fishingEntrustCompleted(assets: *const Assets, info: ActivityProgressInfo
 /// The client's own book counts entries in the illustrated list, and the
 /// server records them under group_illustrated_discovered with the row id.
 pub fn fishingIllustratedDiscovered(assets: *const Assets, info: ActivityProgressInfo, category: i32, cup: i32) i32 {
-    _ = cup;
-    if (category <= 0) return 0;
     const activity_id = fishingActivityForCondition(assets);
+    // Ledger key is the FishingItem id (written by the catch paths), so the
+    // count must be taken over FishingItem, not FishingIllustratedReward
+    // (whose ids 1..13 never appear in the ledger). Category < 0 means "all" —
+    // the authored rows use -1 for the anywhere tiers; a 0 would be a malformed
+    // row rather than "nothing". Cup -1 means any grade; otherwise the entry's
+    // stored best-grade (1=Silver,2=Normal,3=Gold in the value) must reach it.
+    if (category == 0) return 0;
     var count: i32 = 0;
-    for (assets.tables.fishing_illustrated_reward.items) |row| {
-        if (row.Type != category) continue;
-        if (simple_activity2.getValue(info, activity_id, group_illustrated_discovered, row.Id) > 0) count += 1;
+    for (assets.tables.fishing_item.items) |row| {
+        if (category > 0 and row.Category != category) continue;
+        const stored = simple_activity2.getValue(info, activity_id, group_illustrated_discovered, row.Id);
+        if (stored <= 0) continue;
+        if (cup >= 0 and stored - 1 < cup) continue;
+        count += 1;
     }
     return count;
 }
@@ -780,20 +900,18 @@ pub fn fishingBombSkill(ctx: simple_activity2.Ctx, item_id: i32) !BombResult {
     info = try activity_progress.set(ctx.alloc.arena, info, activity_id, group_fishing_meta, meta_fish_caught_count, next_counter);
 
     var result_items: std.ArrayList(pb.FishingItemInfo) = .empty;
-    var picked: ?Assets.DataTables.FishingItem = null;
-    for (ctx.assets.tables.fishing_item.items) |row| {
-        if (row.Type == 1 and row.Category == 1 and row.Price.len > 1) {
-            picked = row;
-            break;
-        }
-    }
-    if (picked == null) {
-        for (ctx.assets.tables.fishing_item.items) |row| {
-            picked = row;
-            break;
-        }
-    }
+    // Roll a fish out of the whole table instead of always taking the first
+    // authored row: the old code pinned every catch to 80121101, so 71 of the
+    // 72 species could never be discovered. `Size` comes from the row's
+    // authored SizeWeight bands; `Cup` (silver/normal/gold) is still a
+    // server-side decision we have no authored threshold for, so let it be
+    // null rather than pinning every catch to the lowest tier.
+    var seed_bytes: [8]u8 = undefined;
+    std.Io.random(ctx.io, &seed_bytes);
+    var prng = std.Random.DefaultPrng.init(std.mem.readInt(u64, &seed_bytes, .little));
+    const picked = pickFishingCatch(ctx.assets, prng.random());
     if (picked) |fish| {
+        const grade = fishingCatchGrade(&fish, prng.random());
         const raw_incr = simple_activity2.getValue(info, activity_id, group_fishing_meta, meta_next_incr_base) + 1;
         const next_incr = @max(raw_incr, 1);
         info = try activity_progress.set(ctx.alloc.arena, info, activity_id, group_fishing_meta, meta_next_incr_base, next_incr);
@@ -804,13 +922,22 @@ pub fn fishingBombSkill(ctx: simple_activity2.Ctx, item_id: i32) !BombResult {
             .IncrId = incr_id,
             .Rotate = null,
             .Pos = null,
-            .Size = 0,
-            .Cup = .SilverCup,
+            .Size = grade.size orelse 0,
+            .Cup = grade.cup,
             .Quality = fish.Quality,
             .Price = price,
         });
-        // Track the fish as illustrated discovery for handbook/task progress.
-        info = try activity_progress.set(ctx.alloc.arena, info, activity_id, group_illustrated_discovered, fish.Id, 1);
+        // Illustrated discovery: the best cup ever landed for this species
+        // (1 = discovered, +cup grade in the high bits) so cup-filtered tiers
+        // can be counted without a second ledger.
+        const prev_discovery = simple_activity2.getValue(info, activity_id, group_illustrated_discovered, fish.Id);
+        const cup_grade: i64 = @intFromEnum(grade.cup);
+        if (prev_discovery <= cup_grade) {
+            info = try activity_progress.set(ctx.alloc.arena, info, activity_id, group_illustrated_discovered, fish.Id, 1 + cup_grade);
+        }
+        // Record the live catch so the sell / cabin paths can verify it exists
+        // and take it out of the ledger when it leaves.
+        info = try activity_progress.set(ctx.alloc.arena, info, activity_id, group_fishing_catch, incr_id, catchRecordValue(fish.Id, grade.cup, grade.size));
     }
     const item_txn = @import("item_txn.zig");
     const save = activity_progress.prepareSave(ctx.alloc.arena, ctx.player_id, info) catch {
@@ -861,6 +988,38 @@ pub fn fishingBaitSkill(ctx: simple_activity2.Ctx, item_id: i32) !pb.ErrorCode {
     return .Success;
 }
 
+// Counter pair for an illustrated reward row: the authored condition is
+// always a single member, so Current is that member's own counter (rep level
+// or discovered-fish count) and Target is its NeedNum. Rows without a group
+// read as a met 1/1 placeholder.
+fn fishingClaimTarget(assets: *const Assets, group_id: i32) i32 {
+    if (group_id <= 0) return 1;
+    const group = assets.tables.condition_group.getDataById(group_id) orelse return 1;
+    for (group.GroupId) |condition_id| {
+        const condition = assets.tables.condition.getDataById(condition_id) orelse continue;
+        return @max(condition.NeedNum, 1);
+    }
+    return 1;
+}
+
+fn fishingClaimCurrent(ctx: simple_activity2.Ctx, group_id: i32) i32 {
+    if (group_id <= 0) return 1;
+    const group = ctx.assets.tables.condition_group.getDataById(group_id) orelse return 1;
+    if (group.Relation != 0 or group.GroupId.len != 1) return 1;
+    const condition = ctx.assets.tables.condition.getDataById(group.GroupId[0]) orelse return 1;
+    if (std.mem.eql(u8, condition.Type, "FishingReputationLevel")) {
+        const count = fishingReputationCount(ctx.assets, ctx.inventory_comp);
+        return fishingReputationLevelByCount(ctx.assets, count);
+    }
+    if (std.mem.eql(u8, condition.Type, "FishingIllustrated")) {
+        const category = paramInt(condition.LimitParams, "Category") orelse -1;
+        const cup = paramInt(condition.LimitParams, "Cup") orelse -1;
+        const info = simple_activity2.loadInfo(ctx.fs, ctx.alloc.arena, ctx.player_id);
+        return fishingIllustratedDiscovered(ctx.assets, info, category, cup);
+    }
+    return if (condition_eval.evaluateCondition(ctx.conditionCtx(), group.GroupId[0], 0)) @max(condition.NeedNum, 1) else 0;
+}
+
 pub fn fishingClaimIllustrated(ctx: simple_activity2.Ctx, ids: []const i32) !ClaimIdsResult {
     if (ids.len == 0) return .{ .code = .RequestParamError, .ids = std.ArrayList(i32).empty };
     const activity_id = fishingActivityConfigId(ctx.assets, findActivityIdByType(ctx.assets, .FishingActivity, default_fishing_activity_id));
@@ -878,12 +1037,11 @@ pub fn fishingClaimIllustrated(ctx: simple_activity2.Ctx, ids: []const i32) !Cla
         }
     }
     var claimed: std.ArrayList(i32) = .empty;
-    for (ids) |id| {
-        info = try activity_progress.set(ctx.alloc.arena, info, activity_id, group_illustrated_claimed, id, 1);
-        try claimed.append(ctx.alloc.arena, id);
-    }
     var drop_ids: std.ArrayList(i32) = .empty;
     for (ids) |id| {
+        // Gate first, then mark: a row whose condition group is not met must
+        // not be recorded as claimed (the progress file is only written on a
+        // successful commit, but a failed row would poison this same batch).
         if (ctx.assets.tables.fishing_illustrated_reward.getDataById(id)) |row| {
             // A row without its condition group is a placeholder; unlockable
             // rows carry their own group and must be earned (13 authored).
@@ -897,6 +1055,8 @@ pub fn fishingClaimIllustrated(ctx: simple_activity2.Ctx, ids: []const i32) !Cla
             }
             if (row.DropId > 0) try drop_ids.append(ctx.alloc.arena, row.DropId);
         }
+        info = try activity_progress.set(ctx.alloc.arena, info, activity_id, group_illustrated_claimed, id, 1);
+        try claimed.append(ctx.alloc.arena, id);
     }
     const save = activity_progress.prepareSave(ctx.alloc.arena, ctx.player_id, info) catch {
         return .{ .code = .InternalError, .ids = std.ArrayList(i32).empty };
@@ -905,6 +1065,28 @@ pub fn fishingClaimIllustrated(ctx: simple_activity2.Ctx, ids: []const i32) !Cla
         log.err("failed to commit fishing illustrated rewards: {t}", .{err});
         return .{ .code = .InternalError, .ids = std.ArrayList(i32).empty };
     };
+    // FishingIllustratedRewardInfoUpdateNotify (20821) is the only way the
+    // handbook learns a row flipped to taken; the claim reply only carries the
+    // error code, so without this the tick never appears until a full reload.
+    for (claimed.items) |id| {
+        const row = ctx.assets.tables.fishing_illustrated_reward.getDataById(id) orelse continue;
+        const current: i32 = @intCast(std.math.clamp(
+            @as(i64, fishingClaimCurrent(ctx, row.ConditionGroup)),
+            0,
+            std.math.maxInt(i32),
+        ));
+        ctx.conn.push(ctx.alloc.gpa, ctx.io, pb.FishingIllustratedRewardInfoUpdateNotify{
+            .RewardInfo = .{
+                .Id = id,
+                .Current = current,
+                .Target = fishingClaimTarget(ctx.assets, row.ConditionGroup),
+                .IsFinished = true,
+                .IsTaken = true,
+            },
+        }) catch |err| {
+            log.warn("failed to push fishing illustrated reward update: {t}", .{err});
+        };
+    }
     pushFishingTasks(ctx, activity_id);
     pushFishingRefresh(ctx, activity_id);
     return .{ .code = .Success, .ids = claimed };
@@ -993,7 +1175,6 @@ pub fn fishingCabinPut(
     left: []const pb.FishingItemInfo,
 ) !pb.ErrorCode {
     _ = request_id;
-    _ = remove_incr_id;
     for (right) |item| {
         if (item.ItemId <= 0) return .ErrFishingItemConfigNotFound;
         if (ctx.assets.tables.fishing_item.getDataById(item.ItemId) == null) return .ErrFishingItemConfigNotFound;
@@ -1005,6 +1186,17 @@ pub fn fishingCabinPut(
     const activity_id = fishingActivityConfigId(ctx.assets, findActivityIdByType(ctx.assets, .FishingActivity, default_fishing_activity_id));
     var info = simple_activity2.loadInfo(ctx.fs, ctx.alloc.arena, ctx.player_id);
     info = try activity_progress.set(ctx.alloc.arena, info, activity_id, group_fishing_meta, 31, req_type);
+    // Fish that go into the hold leave the live-catch ledger, otherwise the
+    // same fish could be both stored and sold.
+    if (remove_incr_id > 0) {
+        info = try activity_progress.set(ctx.alloc.arena, info, activity_id, group_fishing_catch, remove_incr_id, 0);
+    }
+    for (right) |item| {
+        if (item.IncrId > 0) info = try activity_progress.set(ctx.alloc.arena, info, activity_id, group_fishing_catch, item.IncrId, 0);
+    }
+    for (left) |item| {
+        if (item.IncrId > 0) info = try activity_progress.set(ctx.alloc.arena, info, activity_id, group_fishing_catch, item.IncrId, 0);
+    }
     if (!simple_activity2.saveInfo(ctx.fs, ctx.alloc.arena, ctx.player_id, info)) return .InternalError;
     return .Success;
 }
@@ -1036,16 +1228,61 @@ pub fn fishingSell(ctx: simple_activity2.Ctx, incr_ids: []const i32) !pb.ErrorCo
     if (incr_ids.len == 0) return .ErrFishingNoSellItem;
     const activity_id = fishingActivityConfigId(ctx.assets, findActivityIdByType(ctx.assets, .FishingActivity, default_fishing_activity_id));
     var info = simple_activity2.loadInfo(ctx.fs, ctx.alloc.arena, ctx.player_id);
+    // Only catches that are still in the ledger can be sold: the client trusts
+    // its own bookkeeping and sends any IncrId, so paying out for ids the
+    // server never issued would be an unlimited money path.
+    var payout: i64 = 0;
+    var sold: i32 = 0;
+    for (incr_ids) |incr_id| {
+        const record = simple_activity2.getValue(info, activity_id, group_fishing_catch, incr_id);
+        if (record <= 0) continue;
+        const item_id = catchRecordItemId(record);
+        if (ctx.assets.tables.fishing_item.getDataById(item_id)) |row| {
+            // Price[1] is the ordinary catch value; Price[0] is the sell floor
+            // used when only one entry is authored.
+            payout += if (row.Price.len > 1) row.Price[1] else if (row.Price.len == 1) row.Price[0] else 0;
+        }
+        info = try activity_progress.set(ctx.alloc.arena, info, activity_id, group_fishing_catch, incr_id, 0);
+        sold += 1;
+    }
+    if (sold == 0) return .ErrFishingNoSellItem;
     const sold_key: i32 = 22;
     const prev = simple_activity2.getValue(info, activity_id, group_fishing_meta, sold_key);
-    info = try activity_progress.set(ctx.alloc.arena, info, activity_id, group_fishing_meta, sold_key, prev + @as(i64, clampI32(@as(i64, @intCast(incr_ids.len)))));
-    if (!simple_activity2.saveInfo(ctx.fs, ctx.alloc.arena, ctx.player_id, info)) return .InternalError;
+    info = try activity_progress.set(ctx.alloc.arena, info, activity_id, group_fishing_meta, sold_key, prev + @as(i64, sold));
+    var grants: std.ArrayList(activity_reward.ItemGrant) = .empty;
+    if (payout > 0) try grants.append(ctx.alloc.arena, .{ .id = 2, .count = clampI32(payout) });
+    const save = activity_progress.prepareSave(ctx.alloc.arena, ctx.player_id, info) catch return .InternalError;
+    _ = activity_reward.grantItemsWithSaves(ctx.reward(), grants.items, &.{save}) catch |err| {
+        log.err("failed to pay fishing sell: {t}", .{err});
+        return .InternalError;
+    };
+    pushFishingTasks(ctx, activity_id);
+    pushFishingRefresh(ctx, activity_id);
     return .Success;
 }
 
 pub fn fishingQuickSell(ctx: simple_activity2.Ctx) !pb.ErrorCode {
     const activity_id = fishingActivityConfigId(ctx.assets, findActivityIdByType(ctx.assets, .FishingActivity, default_fishing_activity_id));
     var info = simple_activity2.loadInfo(ctx.fs, ctx.alloc.arena, ctx.player_id);
+    // Quick sell empties the whole live ledger; with none left there is
+    // nothing to pay for.
+    var sold: i32 = 0;
+    for (info.entries) |entry| {
+        if (entry.activity_id != activity_id or entry.group != group_fishing_catch) continue;
+        if (entry.value <= 0) continue;
+        sold += 1;
+    }
+    if (sold > 0) {
+        var cleared = info;
+        const entries = try ctx.alloc.arena.dupe(@import("../../fs/ActivityProgressInfo.zig").Entry, info.entries);
+        for (entries) |*entry| {
+            if (entry.activity_id == activity_id and entry.group == group_fishing_catch) entry.value = 0;
+        }
+        cleared.entries = entries;
+        info = cleared;
+    } else {
+        return .ErrFishingNoSellItem;
+    }
     const prev = simple_activity2.getValue(info, activity_id, group_fishing_meta, meta_quick_sell_count) + 1;
     info = try activity_progress.set(ctx.alloc.arena, info, activity_id, group_fishing_meta, meta_quick_sell_count, prev);
     if (!simple_activity2.saveInfo(ctx.fs, ctx.alloc.arena, ctx.player_id, info)) return .InternalError;

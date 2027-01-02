@@ -81,7 +81,7 @@ pub fn onEntityPatrolStopRequest(txn: *Transaction(pb.EntityPatrolStopRequest)) 
     txn.respond(.{ .ErrorCode = .Success });
 }
 
-pub fn onEntityFollowTrackRequest(txn: *Transaction(pb.EntityFollowTrackRequest)) !void {
+pub fn onEntityFollowTrackRequest(txn: *Transaction(pb.FollowTrackRequest)) !void {
     txn.respond(.{ .ErrorCode = .Success });
 }
 

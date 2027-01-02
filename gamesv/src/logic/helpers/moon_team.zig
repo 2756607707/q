@@ -47,12 +47,13 @@ pub fn readInfo(arena: std.mem.Allocator, fs: *FileSystem, player_id: i32) ?Moon
 }
 
 
-/// Releases the store's backing slice; the arena-backed load means callers
-/// whose data lives in a per-request arena can pass any allocator.
+/// Releases the store's backing slice. `loadInfo` always parses through
+/// `file_util.parseZon` with the gpa argument (never the arena), and
+/// MoonTeamInfo.getOrCreate re-allocates the entry slice with that same gpa,
+/// so the whole value is gpa-owned and `zon.parse.free` is exact. (`readInfo`
+/// parses with the arena and must NOT be paired with this call.)
 pub fn deinitInfo(info: MoonTeamInfo, gpa: std.mem.Allocator) void {
-    // The entry slice is arena-owned until the first getOrCreate; freeing the
-    // arena copy would double-free. The caller's arena reclaims everything.
-    _ = .{ info, gpa };
+    std.zon.parse.free(gpa, info);
 }
 
 pub fn saveInfo(fs: *FileSystem, info: MoonTeamInfo, arena: std.mem.Allocator, player_id: i32) !void {

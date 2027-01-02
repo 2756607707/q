@@ -32,20 +32,20 @@ pub fn isWeaponSkinCompatible(assets: *const Assets, role_id: i32, skin_id: i32)
     return skin.IsShow and !skin.HideInSkinView and skin.WeaponSkinType == role.WeaponType;
 }
 
-fn appendLoadEquipData(list: *std.ArrayList(pb.LoadEquipData), arena: std.mem.Allocator, role_id: i32, skin_id: i32) !void {
+fn appendLoadEquipData(list: *std.ArrayList(pb.RoleSkinEquipData), arena: std.mem.Allocator, role_id: i32, skin_id: i32) !void {
     for (list.items) |item| {
-        if (item.RoleId == role_id and item.SkinId == skin_id) return;
+        if (item.RoleID == role_id and item.SkinItemId == skin_id) return;
     }
-    try list.append(arena, .{ .RoleId = role_id, .SkinId = skin_id });
+    try list.append(arena, .{ .RoleID = role_id, .SkinItemId = skin_id });
 }
 
 pub fn buildWeaponSkinCurrentEquipList(
     assets: *const Assets,
     role_comp: *PlayerRoleComponent,
     arena: std.mem.Allocator,
-) !std.ArrayList(pb.LoadEquipData) {
+) !std.ArrayList(pb.RoleSkinEquipData) {
     const log = std.log.scoped(.weapon_skin_equips);
-    var list: std.ArrayList(pb.LoadEquipData) = .empty;
+    var list: std.ArrayList(pb.RoleSkinEquipData) = .empty;
     var iterator = role_comp.role_map.iterator();
     while (iterator.next()) |kv| {
         if (kv.value_ptr.weapon_skin_id == 0) continue;

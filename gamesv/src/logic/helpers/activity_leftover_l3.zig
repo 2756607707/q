@@ -96,7 +96,11 @@ fn ciacconaConditionParamInt(params: std.json.Value, key: []const u8) ?i32 {
     };
 }
 
-fn ciacconaEndingReached(assets: *const Assets, info: ActivityProgressInfo, activity_id: i32, ending_id: i32) bool {
+/// Public so the generic condition evaluator can answer the same
+/// CiacconaActivityResult question for gates outside this module (the Dango
+/// Monopoly task list gates 2 of its 16 rows on it, reached through
+/// condition_eval.evaluateGroup, which never called this file's private walk).
+pub fn ciacconaEndingReached(assets: *const Assets, info: ActivityProgressInfo, activity_id: i32, ending_id: i32) bool {
     if (ending_id <= 0) return false;
     if (simple_activity2.getValue(info, activity_id, grp_ciac_ending_rewarded, ending_id) > 0) return true;
     for (assets.tables.ciaccona_gal_sub_ending.items) |sub| {

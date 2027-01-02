@@ -97,8 +97,8 @@ pub fn onButtonIsEnableRequest(
     });
 }
 
-pub fn onWebSignRequest(txn: *Transaction(pb.WebSignRequest)) !void {
-    txn.respond(.{ .NoticeSign = "" });
+pub fn onWebSignRequest(txn: *Transaction(pb.PlayerGameTokenRequest)) !void {
+    txn.respond(.{ .GameToken = "" });
 }
 
 pub fn onPrivateChatOperateRequest(txn: *Transaction(pb.PrivateChatOperateRequest)) !void {
@@ -128,7 +128,7 @@ pub fn onPlayerXboxBlockListRequest(txn: *Transaction(pb.PlayerXboxBlockListRequ
     txn.respond(.{});
 }
 
-pub fn onServerPlayStationPlayOnlyStateRequest(txn: *Transaction(pb.ServerPlayStationPlayOnlyStateRequest)) !void {
+pub fn onServerPlayStationPlayOnlyStateRequest(txn: *Transaction(pb.PsnSettingRequest)) !void {
     txn.respond(.{});
 }
 
@@ -189,7 +189,7 @@ pub fn onTeleportFinishRequest(
 }
 
 pub fn onWeatherControlInfoWithoutCheckAsyncRequest(
-    txn: *Transaction(pb.WeatherControlInfoWithoutCheckAsyncRequest),
+    txn: *Transaction(pb.WeatherSwitchInfoRequest),
     alloc: mem.Alloc,
     assets: *const Assets,
 ) !void {
@@ -198,7 +198,7 @@ pub fn onWeatherControlInfoWithoutCheckAsyncRequest(
         if (row.UnlockCondition != 0) continue;
         try unlocked.append(alloc.arena, row.Id);
     }
-    txn.respond(.{ .UnlockedWeatherSwitchConfigIdList = unlocked });
+    txn.respond(.{ .UnlockedSwitchIds = unlocked });
 }
 
 pub fn onEnergySyncRequest(

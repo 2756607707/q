@@ -174,9 +174,9 @@ fn pushWeaponSkinEquipTakeOnNotify(txn: anytype, alloc: mem.Alloc, role_id: i32,
     try txn.conn.push(alloc.gpa, io, pb.EquipTakeOnNotify{ .DataList = data_list });
 }
 
-fn buildSingleWeaponSkinEquipList(alloc: mem.Alloc, role_id: i32, skin_id: i32) !std.ArrayList(pb.LoadEquipData) {
-    var list: std.ArrayList(pb.LoadEquipData) = .empty;
-    try list.append(alloc.arena, .{ .RoleId = role_id, .SkinId = skin_id });
+fn buildSingleWeaponSkinEquipList(alloc: mem.Alloc, role_id: i32, skin_id: i32) !std.ArrayList(pb.RoleSkinEquipData) {
+    var list: std.ArrayList(pb.RoleSkinEquipData) = .empty;
+    try list.append(alloc.arena, .{ .RoleID = role_id, .SkinItemId = skin_id });
     return list;
 }
 
@@ -391,16 +391,16 @@ fn pushEntityCalabashSkinChange(
     }
 }
 
-pub fn onCalabashSkinDataRequest(
-    txn: *Transaction(pb.CalabashSkinDataRequest),
+pub fn onLoadCalabashSkinInfoRequest(
+    txn: *Transaction(pb.LoadCalabashSkinInfoRequest),
     alloc: mem.Alloc,
     assets: *const Assets,
     role_comp: *PlayerRoleComponent,
 ) !void {
     txn.respond(.{
         .ErrorCode = .Success,
-        .EquipedSkinId = equippedCalabashSkinId(assets, role_comp),
-        .SkinIdList = try calabashSkinIdList(assets, alloc.arena),
+        .EquipSkinId = equippedCalabashSkinId(assets, role_comp),
+        .SkinItemIds = try calabashSkinIdList(assets, alloc.arena),
     });
 }
 
@@ -442,15 +442,15 @@ pub fn onCalabashSkinTakeOnRequest(
 }
 
 pub fn onUnlockRoleSkinListRequest(
-    txn: *Transaction(pb.UnlockRoleSkinListRequest),
+    txn: *Transaction(pb.RoleSkinRequest),
     alloc: mem.Alloc,
     cosmetic_comp: *PlayerCosmeticComponent,
 ) !void {
-    txn.respond(.{ .RoleSkinList = try CosmeticInfo.intList(cosmetic_comp.info.role_skins, alloc.arena) });
+    txn.respond(.{ .SkinIds = try CosmeticInfo.intList(cosmetic_comp.info.role_skins, alloc.arena) });
 }
 
 pub fn onWeaponSkinRequest(
-    txn: *Transaction(pb.WeaponSkinRequest),
+    txn: *Transaction(pb.LoadEquipInfoRequest),
     alloc: mem.Alloc,
     assets: *const Assets,
     role_comp: *PlayerRoleComponent,
@@ -463,7 +463,7 @@ pub fn onWeaponSkinRequest(
 }
 
 pub fn onEquipWeaponSkinRequest(
-    txn: *Transaction(pb.EquipWeaponSkinRequest),
+    txn: *Transaction(pb.EquipSkinTakeOnRequest),
     events: *EventQueue,
     alloc: mem.Alloc,
     assets: *const Assets,
@@ -478,25 +478,25 @@ pub fn onEquipWeaponSkinRequest(
         return;
     };
 
-    const role = role_comp.role_map.getPtr(data.RoleId) orelse {
+    const role = role_comp.role_map.getPtr(data.RoleID) orelse {
         txn.respond(.{ .ErrorCode = .RequestParamError });
         return;
     };
 
-    if (!isOwnedWeaponSkin(cosmetic_comp.info, data.SkinId) or !CosmeticsHelper.isWeaponSkinCompatible(assets, data.RoleId, data.SkinId)) {
+    if (!isOwnedWeaponSkin(cosmetic_comp.info, data.SkinItemId) or !CosmeticsHelper.isWeaponSkinCompatible(assets, data.RoleID, data.SkinItemId)) {
         txn.respond(.{ .ErrorCode = .RequestParamError });
         return;
     }
 
-    role.weapon_skin_id = data.SkinId;
-    try events.enqueue(.role_info_modified, .{ .role_id = data.RoleId });
+    role.weapon_skin_id = data.SkinItemId;
+    try events.enqueue(.role_info_modified, .{ .role_id = data.RoleID });
     try events.enqueue(.update_formations, .{});
-    try pushEntityWeaponSkinChange(txn, alloc, fs, scene, data.RoleId, data.SkinId, io);
-    try pushWeaponSkinEquipTakeOnNotify(txn, alloc, data.RoleId, data.SkinId, io);
+    try pushEntityWeaponSkinChange(txn, alloc, fs, scene, data.RoleID, data.SkinItemId, io);
+    try pushWeaponSkinEquipTakeOnNotify(txn, alloc, data.RoleID, data.SkinItemId, io);
 
     txn.respond(.{
         .ErrorCode = .Success,
-        .DataList = try buildSingleWeaponSkinEquipList(alloc, data.RoleId, data.SkinId),
+        .DataList = try buildSingleWeaponSkinEquipList(alloc, data.RoleID, data.SkinItemId),
     });
 }
 

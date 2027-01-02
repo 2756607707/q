@@ -224,45 +224,57 @@ pub fn finishPb(state: AchievementInfo.GroupState) pb.AchievementGroupEntry {
     };
 }
 
+/// One achievement entry's live progress. 4.0's `AchievementProgressNotify`
+/// (27720, `AchievementEntry@12`) is exactly this shape, so every silent
+/// progress path (kills, item pickup, quest completion) can tell the client
+/// without waiting for the player to reopen the achievement page.
 pub fn pushProgress(
     conn: *Connection,
     alloc: mem.Alloc,
     io: std.Io,
     state: AchievementInfo.AchievementState,
 ) !void {
-    // 4.0 sends entry deltas on UpdateAchievementInfoResponse instead of the
-    // removed AchievementUpdateNotify; an unsolicited progress push has no
-    // wire message, so the caller refreshes through that response.
-    _ = conn;
-    _ = alloc;
-    _ = io;
-    _ = state;
+    try conn.push(alloc.gpa, io, pb.AchievementProgressNotify{
+        .AchievementEntry = progressPb(alloc.arena, state),
+    });
 }
 
+/// A whole achievement group (the "complete all of these" row) finishing.
+/// `AchievementGroupProgressNotify` (28521, `AchievementGroupEntry@12`).
 pub fn pushGroupFinish(
     conn: *Connection,
     alloc: mem.Alloc,
     io: std.Io,
     state: AchievementInfo.GroupState,
 ) !void {
-    _ = conn;
-    _ = alloc;
-    _ = io;
-    _ = state;
+    try conn.push(alloc.gpa, io, pb.AchievementGroupProgressNotify{
+        .AchievementGroupEntry = finishPb(state),
+    });
 }
 
+/// Several entries at once - used by batched reports that touch many ids in
+/// one pass. `AchievementListProgressNotify` (21317, `AchievementEntryList@1`).
 pub fn pushMulti(
     conn: *Connection,
     alloc: mem.Alloc,
     io: std.Io,
     states: []const AchievementInfo.AchievementState,
 ) !void {
-    _ = conn;
-    _ = alloc;
-    _ = io;
-    _ = states;
+    var entries: std.ArrayList(pb.AchievementEntry) = .empty;
+    for (states) |state| try entries.append(alloc.arena, progressPb(alloc.arena, state));
+    try conn.push(alloc.gpa, io, pb.AchievementListProgressNotify{
+        .AchievementEntryList = entries,
+    });
 }
 
+/// Star / finish totals for the achievement hub badge.
+/// `AchievementCountChangeNotify` (17410, `StarCount@8`, `FinishCount@12`).
+///
+/// Only `FinishCount` is derived here: the 4.0 `Achievement` table has no star
+/// column (`Level` carries values like 2001/3001, which are id-style, not a 1-3
+/// star rating), so there is no authored source for `StarCount`. Sending a
+/// guessed value would be worse than sending 0 - the client would show a star
+/// total that no table can justify.
 pub fn pushCount(
     conn: *Connection,
     alloc: mem.Alloc,
@@ -270,11 +282,14 @@ pub fn pushCount(
     assets: *const Assets,
     info: *AchievementInfo,
 ) !void {
-    _ = conn;
-    _ = alloc;
-    _ = io;
     _ = assets;
-    _ = info;
+    var finish_count: i32 = 0;
+    for (info.achievements) |state| {
+        if (isFinished(state)) finish_count += 1;
+    }
+    try conn.push(alloc.gpa, io, pb.AchievementCountChangeNotify{
+        .FinishCount = finish_count,
+    });
 }
 
 pub fn resolveRewardItems(
@@ -336,10 +351,13 @@ pub fn finishAchievement(
     const group_state = try syncGroupCompletion(ctx, info, cfg.GroupId, now);
     try saveInfo(ctx.fs, ctx.player_id, info.*, ctx.alloc.arena);
 
-    // 4.0 carries achievement progress inside UpdateAchievementInfoResponse;
-    // the state was persisted just above, and the next request reports it.
-    _ = progressPb(ctx.alloc.arena, state.*);
     if (!was_finished) {
+        pushProgress(ctx.conn, ctx.alloc, ctx.io, state.*) catch |err| {
+            log.err("failed to push achievement finish {d}: {t}", .{ achievement_id, err });
+        };
+        pushCount(ctx.conn, ctx.alloc, ctx.io, ctx.assets, info) catch |err| {
+            log.err("failed to push achievement count: {t}", .{err});
+        };
         // Ladder chains ("累计N次" 50/100/200) inherit the running total, so the
         // next tier starts at the predecessor's value instead of at zero.
         if (cfg.NextLink > 0) {
@@ -348,7 +366,13 @@ pub fn finishAchievement(
             };
         }
     }
-    _ = group_state;
+    // A group only reports once: syncGroupCompletion returns the state exactly
+    // on the call that stamped its finish_time.
+    if (group_state) |gs| {
+        pushGroupFinish(ctx.conn, ctx.alloc, ctx.io, gs) catch |err| {
+            log.err("failed to push achievement group {d}: {t}", .{ gs.id, err });
+        };
+    }
     return .Success;
 }
 

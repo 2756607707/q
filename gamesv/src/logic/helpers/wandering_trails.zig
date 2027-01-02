@@ -76,6 +76,13 @@ pub fn questFinished(ctx: *const Context, quest_id: i32) bool {
     if (ctx.side_quest_comp) |comp| {
         if (comp.quest.info.hasFinished(quest_id)) return true;
     }
+    // This helper only drives the trails panel's state display (zone/branch/
+    // fun-fact completion); it never pays out. Quest ids with no StoryPlan entry
+    // belong to systems the server does not drive, so they can never reach
+    // `hasFinished`. Reporting them as "done" lets the 6 zones ever reach
+    // Completed instead of showing Unlocked forever. (116 of the 192
+    // WanderingTrailsBGroup QuestTreeNodeIds are absent from StoryPlan.)
+    if (ctx.assets.story.get(quest_id) == null) return true;
     return false;
 }
 

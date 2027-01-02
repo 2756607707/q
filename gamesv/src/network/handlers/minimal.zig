@@ -108,7 +108,7 @@ pub fn buildVisionFetterRecommendation(
     arena: std.mem.Allocator,
     assets: *const Assets,
     group_id: i32,
-) !?pb.VisionFetterRecommendInfo {
+) !?pb.PhantomFetterRecommendInfo {
     const group = assets.tables.phantom_fetter_group.getDataById(group_id) orelse return null;
 
     var counts: std.ArrayList(i32) = .empty;
@@ -121,10 +121,10 @@ pub fn buildVisionFetterRecommendation(
         }
     }.lessThan);
 
-    var group_infos: std.ArrayList(pb.RecommendFetterGroupInfo) = .empty;
+    var group_infos: std.ArrayList(pb.PhantomFetterGroupInfo) = .empty;
     for (counts.items) |count| {
         try group_infos.append(arena, .{
-            .RecommendFetterGroupId = group_id,
+            .PhantomFetterGroupId = group_id,
             .CountNeed = count,
         });
     }
@@ -137,18 +137,18 @@ pub fn buildVisionFetterRecommendation(
 
     return .{
         .Usage = 0,
-        .RecommendFetterGroupInfos = group_infos,
+        .PhantomFetterGroupInfos = group_infos,
         .CostCombinationInfos = cost_infos,
         .MainPhantomRecommendInfos = main_phantoms,
     };
 }
 
 pub fn onRoleVisionRecommendDataRequest(
-    txn: *Transaction(pb.RoleVisionRecommendDataRequest),
+    txn: *Transaction(pb.PhantomFetterRecommendRequest),
     alloc: mem.Alloc,
     assets: *const Assets,
 ) !void {
-    var recommendations: std.ArrayList(pb.VisionFetterRecommendInfo) = .empty;
+    var recommendations: std.ArrayList(pb.PhantomFetterRecommendInfo) = .empty;
     if (assets.tables.phantom_recommend.getDataById(txn.message.RoleId)) |row| {
         for (row.RecommendFetterGroups) |group_id| {
             const info = try buildVisionFetterRecommendation(alloc.arena, assets, group_id) orelse continue;
@@ -157,21 +157,21 @@ pub fn onRoleVisionRecommendDataRequest(
     }
     txn.respond(.{
         .ErrorCode = .Success,
-        .VisionFetterRecommendInfo = recommendations,
+        .PhantomFetterRecommendInfos = recommendations,
     });
 }
 
 pub fn buildVisionAttrRecommendations(
     arena: std.mem.Allocator,
     assets: *const Assets,
-) !std.ArrayList(pb.CostVisionAttrRecommendInfo) {
+) !std.ArrayList(pb.CostPhantomAttrRecommendInfo) {
     const common = assets.tables.common_params;
     const costs: []const i32 = if (common.AvailableMainPhantomCost.len > 0)
         common.AvailableMainPhantomCost
     else
         &default_main_phantom_costs;
 
-    var infos: std.ArrayList(pb.CostVisionAttrRecommendInfo) = .empty;
+    var infos: std.ArrayList(pb.CostPhantomAttrRecommendInfo) = .empty;
     for (costs) |cost| {
         const pro_limit: []const i32 = switch (cost) {
             1 => common.OneCostPhantomRecommendProLimit,
@@ -179,7 +179,7 @@ pub fn buildVisionAttrRecommendations(
             4 => common.FourCostPhantomRecommendProLimit,
             else => &.{},
         };
-        var main_attrs: std.ArrayList(pb.VisionAttrRecommendInfo) = .empty;
+        var main_attrs: std.ArrayList(pb.PhantomAttrRecommendInfo) = .empty;
         if (pro_limit.len >= 2) {
             try main_attrs.append(arena, .{
                 .AttrType = pro_limit[0],
@@ -189,27 +189,27 @@ pub fn buildVisionAttrRecommendations(
         }
         try infos.append(arena, .{
             .Cost = cost,
-            .GetMainAttrRecommendInfo = main_attrs,
-            .GetSubAttrRecommendInfo = .empty,
+            .MainAttrRecommendInfos = main_attrs,
+            .ViceAttrRecommendInfos = .empty,
         });
     }
     return infos;
 }
 
 pub fn onRoleVisionRecommendAttrRequest(
-    txn: *Transaction(pb.RoleVisionRecommendAttrRequest),
+    txn: *Transaction(pb.PhantomAttrRecommendRequest),
     alloc: mem.Alloc,
     assets: *const Assets,
 ) !void {
     _ = txn.message;
     txn.respond(.{
         .ErrorCode = .Success,
-        .VisionAttrRecommendInfos = try buildVisionAttrRecommendations(alloc.arena, assets),
+        .CostPhantomAttrRecommendInfos = try buildVisionAttrRecommendations(alloc.arena, assets),
     });
 }
 
 pub fn onRoleVisionMainPhantomRequest(
-    txn: *Transaction(pb.RoleVisionMainPhantomRequest),
+    txn: *Transaction(pb.MainPhantomRecommendRequest),
     alloc: mem.Alloc,
     assets: *const Assets,
 ) !void {
@@ -237,7 +237,7 @@ pub fn onRoleVisionMainPhantomRequest(
     }
     txn.respond(.{
         .ErrorCode = .Success,
-        .RecommendInfo = recommendations,
+        .MainPhantomRecommendInfos = recommendations,
     });
 }
 

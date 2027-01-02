@@ -130,7 +130,7 @@ fn buildSideCtx(
 }
 
 pub fn onQuestReviewDataRequest(
-    txn: *Transaction(pb.QuestReviewDataRequest),
+    txn: *Transaction(pb.QuestReviewInfoRequest),
     fs: *FileSystem,
     conn: *Connection,
     alloc: mem.Alloc,

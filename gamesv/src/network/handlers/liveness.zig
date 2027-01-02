@@ -189,3 +189,59 @@ pub fn onLivenessTaskClaimRequest(
         .LivenessCount = liveness_comp.info.liveness_count,
     });
 }
+
+// 4.0 entry for the daily-task reward: same payload as the 3.8 name, but the
+// response only echoes the accepted task ids (the client refreshes its own
+// liveness panel from the notify instead).
+pub fn onLivenessTaskTakeRequest(
+    txn: *Transaction(pb.LivenessTaskTakeRequest),
+    alloc: mem.Alloc,
+    io: std.Io,
+    fs: *FileSystem,
+    assets: *const Assets,
+    liveness_comp: *PlayerLivenessComponent,
+    basic_comp: *PlayerBasicComponent,
+    inventory_comp: *PlayerInventoryComponent,
+    quest_comp: *const PlayerQuestComponent,
+    side_quest_comp: *const PlayerSideQuestComponent,
+    echo_comp: *const PlayerEchoComponent,
+    reset_comp: *const PlayerResetComponent,
+    map_comp: *const PlayerMapComponent,
+) !void {
+    const ctx = makeContext(
+        txn.conn,
+        alloc,
+        fs,
+        io,
+        assets,
+        liveness_comp,
+        basic_comp,
+        inventory_comp,
+        quest_comp,
+        side_quest_comp,
+        echo_comp,
+        reset_comp,
+        map_comp,
+    );
+    const now = nowSeconds(io);
+    _ = liveness_helper.ensureDaily(&ctx, now) catch |err| {
+        log_capture.err(.liveness_handler, "failed to prepare daily liveness for player {d}: {t}", .{ liveness_comp.player_id, err });
+        txn.respond(.{ .ErrorCode = .InternalError });
+        return;
+    };
+    const resp = liveness_helper.claimTasks(&ctx, txn.message.TaskIds.items) catch |err| {
+        log_capture.err(.liveness_handler, "failed to commit liveness task take for player {d}: {t}", .{ liveness_comp.player_id, err });
+        txn.respond(.{ .ErrorCode = .InternalError });
+        return;
+    };
+    if (resp.ErrorCode) |code| {
+        if (code != .Success) {
+            txn.respond(.{ .ErrorCode = code });
+            return;
+        }
+    }
+    try txn.conn.push(alloc.gpa, io, pb.LivenessUpdateNotify{
+        .LivenessInfo = liveness_helper.buildInfoPb(&ctx, now) catch null,
+    });
+    txn.respond(.{ .ErrorCode = .Success, .TaskIds = resp.TaskIds });
+}

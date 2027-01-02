@@ -867,7 +867,7 @@ pub fn onInitRangeRequest(
 }
 
 pub fn onSimpleTrackReportAsyncRequest(
-    txn: *Transaction(pb.SimpleTrackReportAsyncRequest),
+    txn: *Transaction(pb.SimpleTrackReportRequest),
     assets: *const Assets,
     world_comp: *const PlayerWorldComponent,
     scene: *?Scene,
@@ -899,7 +899,7 @@ pub fn onSimpleTrackReportAsyncRequest(
 }
 
 pub fn onLevelPlayVarAsyncRequest(
-    txn: *Transaction(pb.LevelPlayVarAsyncRequest),
+    txn: *Transaction(pb.LevelPlayVarRequest),
     assets: *const Assets,
     alloc: mem.Alloc,
 ) !void {
@@ -922,7 +922,7 @@ pub fn onLevelPlayVarAsyncRequest(
 }
 
 pub fn onPlayPointStateAsyncRequest(
-    txn: *Transaction(pb.PlayPointStateAsyncRequest),
+    txn: *Transaction(pb.LevelPlayStateRequest),
     assets: *const Assets,
     alloc: mem.Alloc,
     fs: *FileSystem,

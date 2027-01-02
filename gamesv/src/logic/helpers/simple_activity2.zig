@@ -785,11 +785,11 @@ pub fn buildLifePointData(ctx: BuildContext) !pb.LifePointDrawActivityData {
         }
         try data.LifePointChallengeData.append(ctx.allocator, .{
             .ChallengeId = row.Id,
-            .CanGetReward = isClaimed(info, ctx.activity_id, group_life_claimed, row.Id),
+            .Rewarded = isClaimed(info, ctx.activity_id, group_life_claimed, row.Id),
             .OpenTime = open_seconds * 1000,
             .RewardId = row.RewardId,
             .EntityConfigId = row.EntityConfigId,
-            .IsPreChallengeState = pre_done,
+            .PreChallenged = pre_done,
         });
     }
     return data;
@@ -1734,11 +1734,11 @@ pub fn completeLifePointChallenge(ctx: Ctx) !pb.ErrorCode {
     var list: std.ArrayList(pb.LifePointChallengeData) = .empty;
     try list.append(ctx.alloc.arena, .{
         .ChallengeId = row.Id,
-        .CanGetReward = true,
+        .Rewarded = true,
         .OpenTime = 0,
         .RewardId = row.RewardId,
         .EntityConfigId = row.EntityConfigId,
-        .IsPreChallengeState = true,
+        .PreChallenged = true,
     });
     ctx.conn.push(ctx.alloc.gpa, ctx.io, pb.LifePointChallengeUpdateNotify{ .Challenges = list }) catch |err| {
         log.warn("failed to push lifepoint update notify: {t}", .{err});

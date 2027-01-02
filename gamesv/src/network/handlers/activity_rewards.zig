@@ -67,16 +67,321 @@ pub fn onDangoBrawlFightOverRequest(
     echo_comp: *PlayerEchoComponent,
     quest_comp: *const PlayerQuestComponent,
     side_quest_comp: *const PlayerSideQuestComponent,
+    dungeon_comp: *const PlayerDungeonComponent,
 ) !void {
     const ctx = makeCtx(txn, alloc, io, fs, assets, events, basic_comp, inventory_comp, role_comp, weapon_comp, echo_comp, quest_comp, side_quest_comp);
-    // The request only carries ContinueAddition; the run's win state is
-    // implied by reaching the settle at all, so settle as a win.
-    const code = h2.dangoBrawlFightOver(ctx, 0, true) catch |err| blk: {
+    // ContinueAddition is the authored "this round goes to overtime", not the
+    // match verdict. The verdict was already reported by the fight simulator on
+    // 24940; this request only advances the round marker and carries the
+    // overtime flag.
+    const code = h2.dangoBrawlFightOverAdvance(
+        ctx,
+        0,
+        txn.message.ContinueAddition,
+        dungeon_comp.info.current_instance_id,
+    ) catch |err| blk: {
         log.err("dango brawl fight over failed: {t}", .{err});
         break :blk pb.ErrorCode.InternalError;
     };
     txn.respond(.{ .ErrorCode = code });
-    _ = txn.message;
+}
+
+pub fn onDangoBrawlShopBuyRequest(
+    txn: *Transaction(pb.DangoBrawlShopBuyRequest),
+    alloc: mem.Alloc,
+    io: std.Io,
+    fs: *common.FileSystem,
+    assets: *const Assets,
+    events: *EventQueue,
+    basic_comp: *PlayerBasicComponent,
+    inventory_comp: *PlayerInventoryComponent,
+    role_comp: *PlayerRoleComponent,
+    weapon_comp: *PlayerWeaponComponent,
+    echo_comp: *PlayerEchoComponent,
+    quest_comp: *const PlayerQuestComponent,
+    side_quest_comp: *const PlayerSideQuestComponent,
+) !void {
+    const ctx = makeCtx(txn, alloc, io, fs, assets, events, basic_comp, inventory_comp, role_comp, weapon_comp, echo_comp, quest_comp, side_quest_comp);
+    const result = h2.dangoBrawlShopBuy(ctx, 0, txn.message.SlotUid, txn.message.ToBench, txn.message.Slot, txn.message.ToBenchUids.items) catch |err| blk: {
+        log.err("dango brawl shop buy failed: {t}", .{err});
+        break :blk h2.ShopBuyResult{ .code = pb.ErrorCode.InternalError };
+    };
+    // The shelf a slot came from is server-generated, so the client can only
+    // render the new shelf if the server pushes it.
+    if (result.code == .Success) {
+        txn.conn.push(alloc.gpa, io, result.notify) catch |err| {
+            log.warn("failed to push dango brawl board: {t}", .{err});
+        };
+        txn.conn.push(alloc.gpa, io, result.coin_notify) catch |err| {
+            log.warn("failed to push dango brawl coin: {t}", .{err});
+        };
+    }
+    txn.respond(.{ .ErrorCode = result.code, .UseServerBagUpdate = true });
+}
+pub fn onDangoBrawlShopSellRequest(
+    txn: *Transaction(pb.DangoBrawlShopSellRequest),
+    alloc: mem.Alloc,
+    io: std.Io,
+    fs: *common.FileSystem,
+    assets: *const Assets,
+    events: *EventQueue,
+    basic_comp: *PlayerBasicComponent,
+    inventory_comp: *PlayerInventoryComponent,
+    role_comp: *PlayerRoleComponent,
+    weapon_comp: *PlayerWeaponComponent,
+    echo_comp: *PlayerEchoComponent,
+    quest_comp: *const PlayerQuestComponent,
+    side_quest_comp: *const PlayerSideQuestComponent,
+) !void {
+    const ctx = makeCtx(txn, alloc, io, fs, assets, events, basic_comp, inventory_comp, role_comp, weapon_comp, echo_comp, quest_comp, side_quest_comp);
+    const code = h2.dangoBrawlShopSell(ctx, 0, txn.message.ItemUid, txn.message.FromBench, txn.message.ToBenchUids.items) catch |err| blk: {
+        log.err("dango brawl shop sell failed: {t}", .{err});
+        break :blk pb.ErrorCode.InternalError;
+    };
+    txn.respond(.{ .ErrorCode = code });
+}
+pub fn onDangoBrawlShopComposeRequest(
+    txn: *Transaction(pb.DangoBrawlShopComposeRequest),
+    alloc: mem.Alloc,
+    io: std.Io,
+    fs: *common.FileSystem,
+    assets: *const Assets,
+    events: *EventQueue,
+    basic_comp: *PlayerBasicComponent,
+    inventory_comp: *PlayerInventoryComponent,
+    role_comp: *PlayerRoleComponent,
+    weapon_comp: *PlayerWeaponComponent,
+    echo_comp: *PlayerEchoComponent,
+    quest_comp: *const PlayerQuestComponent,
+    side_quest_comp: *const PlayerSideQuestComponent,
+) !void {
+    const ctx = makeCtx(txn, alloc, io, fs, assets, events, basic_comp, inventory_comp, role_comp, weapon_comp, echo_comp, quest_comp, side_quest_comp);
+    const code = h2.dangoBrawlShopCompose(ctx, 0, txn.message.ItemUids.items, txn.message.DangoBrawlItemComposeId, txn.message.ToBench, txn.message.Slot) catch |err| blk: {
+        log.err("dango brawl shop compose failed: {t}", .{err});
+        break :blk pb.ErrorCode.InternalError;
+    };
+    txn.respond(.{ .ErrorCode = code });
+}
+pub fn onDangoBrawlShopRefreshRequest(
+    txn: *Transaction(pb.DangoBrawlShopRefreshRequest),
+    alloc: mem.Alloc,
+    io: std.Io,
+    fs: *common.FileSystem,
+    assets: *const Assets,
+    events: *EventQueue,
+    basic_comp: *PlayerBasicComponent,
+    inventory_comp: *PlayerInventoryComponent,
+    role_comp: *PlayerRoleComponent,
+    weapon_comp: *PlayerWeaponComponent,
+    echo_comp: *PlayerEchoComponent,
+    quest_comp: *const PlayerQuestComponent,
+    side_quest_comp: *const PlayerSideQuestComponent,
+) !void {
+    const ctx = makeCtx(txn, alloc, io, fs, assets, events, basic_comp, inventory_comp, role_comp, weapon_comp, echo_comp, quest_comp, side_quest_comp);
+    const result = h2.dangoBrawlShopRefresh(ctx, 0) catch |err| blk: {
+        log.err("dango brawl shop refresh failed: {t}", .{err});
+        break :blk h2.ShopRefreshResult{ .code = pb.ErrorCode.InternalError };
+    };
+    if (result.code == .Success) {
+        txn.conn.push(alloc.gpa, io, result.notify) catch |err| {
+            log.warn("failed to push dango brawl board: {t}", .{err});
+        };
+    }
+    txn.respond(.{ .ErrorCode = result.code, .Shop = result.notify.Shop });
+}
+
+pub fn onDangoBrawlShopLockRequest(
+    txn: *Transaction(pb.DangoBrawlShopLockRequest),
+    alloc: mem.Alloc,
+    io: std.Io,
+    fs: *common.FileSystem,
+    assets: *const Assets,
+    events: *EventQueue,
+    basic_comp: *PlayerBasicComponent,
+    inventory_comp: *PlayerInventoryComponent,
+    role_comp: *PlayerRoleComponent,
+    weapon_comp: *PlayerWeaponComponent,
+    echo_comp: *PlayerEchoComponent,
+    quest_comp: *const PlayerQuestComponent,
+    side_quest_comp: *const PlayerSideQuestComponent,
+) !void {
+    const ctx = makeCtx(txn, alloc, io, fs, assets, events, basic_comp, inventory_comp, role_comp, weapon_comp, echo_comp, quest_comp, side_quest_comp);
+    const code = h2.dangoBrawlShopLock(ctx, 0, txn.message.SlotUid, txn.message.Locked) catch |err| blk: {
+        log.err("dango brawl shop lock failed: {t}", .{err});
+        break :blk pb.ErrorCode.InternalError;
+    };
+    txn.respond(.{ .ErrorCode = code });
+}
+
+pub fn onDangoBrawlEventRefreshRequest(
+    txn: *Transaction(pb.DangoBrawlEventRefreshRequest),
+    alloc: mem.Alloc,
+    io: std.Io,
+    fs: *common.FileSystem,
+    assets: *const Assets,
+    events: *EventQueue,
+    basic_comp: *PlayerBasicComponent,
+    inventory_comp: *PlayerInventoryComponent,
+    role_comp: *PlayerRoleComponent,
+    weapon_comp: *PlayerWeaponComponent,
+    echo_comp: *PlayerEchoComponent,
+    quest_comp: *const PlayerQuestComponent,
+    side_quest_comp: *const PlayerSideQuestComponent,
+) !void {
+    const ctx = makeCtx(txn, alloc, io, fs, assets, events, basic_comp, inventory_comp, role_comp, weapon_comp, echo_comp, quest_comp, side_quest_comp);
+    // A slot refresh re-rolls which event that slot offers; it must not share
+    // the selection path, which only marks a slot taken.
+    const result = h2.dangoBrawlEventRefresh(ctx, 0, txn.message.SlotIndex) catch |err| blk: {
+        log.err("dango brawl event refresh failed: {t}", .{err});
+        break :blk h2.EventRefreshResult{ .code = pb.ErrorCode.InternalError };
+    };
+    txn.respond(.{ .ErrorCode = result.code, .SlotIndex = txn.message.SlotIndex, .Slot = result.slot });
+}
+
+pub fn onDangoBrawlEventSelectRequest(
+    txn: *Transaction(pb.DangoBrawlEventSelectRequest),
+    alloc: mem.Alloc,
+    io: std.Io,
+    fs: *common.FileSystem,
+    assets: *const Assets,
+    events: *EventQueue,
+    basic_comp: *PlayerBasicComponent,
+    inventory_comp: *PlayerInventoryComponent,
+    role_comp: *PlayerRoleComponent,
+    weapon_comp: *PlayerWeaponComponent,
+    echo_comp: *PlayerEchoComponent,
+    quest_comp: *const PlayerQuestComponent,
+    side_quest_comp: *const PlayerSideQuestComponent,
+) !void {
+    const ctx = makeCtx(txn, alloc, io, fs, assets, events, basic_comp, inventory_comp, role_comp, weapon_comp, echo_comp, quest_comp, side_quest_comp);
+    const code = h2.dangoBrawlEventSelect(ctx, 0, txn.message.SlotIndex) catch |err| blk: {
+        log.err("dango brawl event select failed: {t}", .{err});
+        break :blk pb.ErrorCode.InternalError;
+    };
+    txn.respond(.{ .ErrorCode = code, .ActiveEventIds = .empty });
+}
+
+pub fn onDangoBrawlBagOperateRequest(
+    txn: *Transaction(pb.DangoBrawlBagOperateRequest),
+    alloc: mem.Alloc,
+    io: std.Io,
+    fs: *common.FileSystem,
+    assets: *const Assets,
+    events: *EventQueue,
+    basic_comp: *PlayerBasicComponent,
+    inventory_comp: *PlayerInventoryComponent,
+    role_comp: *PlayerRoleComponent,
+    weapon_comp: *PlayerWeaponComponent,
+    echo_comp: *PlayerEchoComponent,
+    quest_comp: *const PlayerQuestComponent,
+    side_quest_comp: *const PlayerSideQuestComponent,
+) !void {
+    const ctx = makeCtx(txn, alloc, io, fs, assets, events, basic_comp, inventory_comp, role_comp, weapon_comp, echo_comp, quest_comp, side_quest_comp);
+    const code = h2.dangoBrawlBagOperate(ctx, 0, txn.message.Ops.items) catch |err| blk: {
+        log.err("dango brawl bag operate failed: {t}", .{err});
+        break :blk pb.ErrorCode.InternalError;
+    };
+    // The bag change itself is reported by DangoBrawlBagUpdateNotify; the
+    // response only carries the verdict.
+    txn.respond(.{ .ErrorCode = code });
+}
+
+pub fn onDangoBrawlStartFightRequest(
+    txn: *Transaction(pb.DangoBrawlStartFightRequest),
+    alloc: mem.Alloc,
+    io: std.Io,
+    fs: *common.FileSystem,
+    assets: *const Assets,
+    events: *EventQueue,
+    basic_comp: *PlayerBasicComponent,
+    inventory_comp: *PlayerInventoryComponent,
+    role_comp: *PlayerRoleComponent,
+    weapon_comp: *PlayerWeaponComponent,
+    echo_comp: *PlayerEchoComponent,
+    quest_comp: *const PlayerQuestComponent,
+    side_quest_comp: *const PlayerSideQuestComponent,
+) !void {
+    const ctx = makeCtx(txn, alloc, io, fs, assets, events, basic_comp, inventory_comp, role_comp, weapon_comp, echo_comp, quest_comp, side_quest_comp);
+    const code = h2.dangoBrawlStartFight(ctx, 0) catch |err| blk: {
+        log.err("dango brawl start fight failed: {t}", .{err});
+        break :blk pb.ErrorCode.InternalError;
+    };
+    txn.respond(.{ .ErrorCode = code });
+}
+
+pub fn onDangoBrawlSettleRequest(
+    txn: *Transaction(pb.DangoBrawlSettleRequest),
+    alloc: mem.Alloc,
+    io: std.Io,
+    fs: *common.FileSystem,
+    assets: *const Assets,
+    events: *EventQueue,
+    basic_comp: *PlayerBasicComponent,
+    inventory_comp: *PlayerInventoryComponent,
+    role_comp: *PlayerRoleComponent,
+    weapon_comp: *PlayerWeaponComponent,
+    echo_comp: *PlayerEchoComponent,
+    quest_comp: *const PlayerQuestComponent,
+    side_quest_comp: *const PlayerSideQuestComponent,
+) !void {
+    const ctx = makeCtx(txn, alloc, io, fs, assets, events, basic_comp, inventory_comp, role_comp, weapon_comp, echo_comp, quest_comp, side_quest_comp);
+    const result = h2.dangoBrawlSettle(ctx, alloc.arena, 0) catch |err| blk: {
+        log.err("dango brawl settle failed: {t}", .{err});
+        break :blk h2.SettleResult{ .code = pb.ErrorCode.InternalError };
+    };
+    // The settle verdict is rendered from the notification, not the response.
+    if (result.code == .Success) {
+        txn.conn.push(alloc.gpa, io, result.notify) catch |err| {
+            log.warn("failed to push dango brawl settle: {t}", .{err});
+        };
+    }
+    txn.respond(.{ .ErrorCode = result.code });
+}
+
+pub fn onDangoBrawlTaskRewardRequest(
+    txn: *Transaction(pb.DangoBrawlTaskRewardRequest),
+    alloc: mem.Alloc,
+    io: std.Io,
+    fs: *common.FileSystem,
+    assets: *const Assets,
+    events: *EventQueue,
+    basic_comp: *PlayerBasicComponent,
+    inventory_comp: *PlayerInventoryComponent,
+    role_comp: *PlayerRoleComponent,
+    weapon_comp: *PlayerWeaponComponent,
+    echo_comp: *PlayerEchoComponent,
+    quest_comp: *const PlayerQuestComponent,
+    side_quest_comp: *const PlayerSideQuestComponent,
+) !void {
+    const ctx = makeCtx(txn, alloc, io, fs, assets, events, basic_comp, inventory_comp, role_comp, weapon_comp, echo_comp, quest_comp, side_quest_comp);
+    const code = h2.dangoBrawlClaimTask(ctx, txn.message.ActivityId, txn.message.TaskIds.items) catch |err| blk: {
+        log.err("dango brawl task reward failed: {t}", .{err});
+        break :blk pb.ErrorCode.InternalError;
+    };
+    txn.respond(.{ .ErrCode = code });
+}
+
+pub fn onDangoBrawlScoreRewardRequest(
+    txn: *Transaction(pb.DangoBrawlScoreRewardRequest),
+    alloc: mem.Alloc,
+    io: std.Io,
+    fs: *common.FileSystem,
+    assets: *const Assets,
+    events: *EventQueue,
+    basic_comp: *PlayerBasicComponent,
+    inventory_comp: *PlayerInventoryComponent,
+    role_comp: *PlayerRoleComponent,
+    weapon_comp: *PlayerWeaponComponent,
+    echo_comp: *PlayerEchoComponent,
+    quest_comp: *const PlayerQuestComponent,
+    side_quest_comp: *const PlayerSideQuestComponent,
+) !void {
+    const ctx = makeCtx(txn, alloc, io, fs, assets, events, basic_comp, inventory_comp, role_comp, weapon_comp, echo_comp, quest_comp, side_quest_comp);
+    const code = h2.dangoBrawlClaimScore(ctx, txn.message.ActivityId, txn.message.ScoreIds.items) catch |err| blk: {
+        log.err("dango brawl score reward failed: {t}", .{err});
+        break :blk pb.ErrorCode.InternalError;
+    };
+    txn.respond(.{ .ErrCode = code });
 }
 
 pub fn onDangoMonopolyBoardRewardRequest(
@@ -394,4 +699,123 @@ pub fn onRegressTrialRoleLvUpRequest(
 comptime {
     if (!@hasDecl(pb, "DangoBrawlFightOverRequest")) @compileError("DangoBrawlFightOverRequest missing from pb");
     if (!@hasDecl(pb, "MotorFightSettleRequest")) @compileError("MotorFightSettleRequest missing from pb");
+}
+
+// PhantomArena (Type 52) claim entries. Badge rewards carry a real authored
+// ConditionGroup and are gated; card/task/master rows have no authored
+// completion source yet (see activity_heavy_h2.phantomBattleRewardEarned), so
+// they are claimed-once without a fabricated predicate.
+pub fn onPhantomBattleBadgeRewardRequest(
+    txn: *Transaction(pb.PhantomBattleBadgeRewardRequest),
+    alloc: mem.Alloc,
+    io: std.Io,
+    fs: *common.FileSystem,
+    assets: *const Assets,
+    events: *EventQueue,
+    basic_comp: *PlayerBasicComponent,
+    inventory_comp: *PlayerInventoryComponent,
+    role_comp: *PlayerRoleComponent,
+    weapon_comp: *PlayerWeaponComponent,
+    echo_comp: *PlayerEchoComponent,
+    quest_comp: *const PlayerQuestComponent,
+    side_quest_comp: *const PlayerSideQuestComponent,
+) !void {
+    const ctx = makeCtx(txn, alloc, io, fs, assets, events, basic_comp, inventory_comp, role_comp, weapon_comp, echo_comp, quest_comp, side_quest_comp);
+    const code = h2.phantomBattleClaim(ctx, txn.message.ActivityId, .badge, txn.message.BadgeRewardId.items) catch |err| blk: {
+        log.err("phantom battle badge reward failed: {t}", .{err});
+        break :blk pb.ErrorCode.InternalError;
+    };
+    txn.respond(.{ .ErrorCode = code });
+}
+
+pub fn onPhantomBattleCardRewardRequest(
+    txn: *Transaction(pb.PhantomBattleCardRewardRequest),
+    alloc: mem.Alloc,
+    io: std.Io,
+    fs: *common.FileSystem,
+    assets: *const Assets,
+    events: *EventQueue,
+    basic_comp: *PlayerBasicComponent,
+    inventory_comp: *PlayerInventoryComponent,
+    role_comp: *PlayerRoleComponent,
+    weapon_comp: *PlayerWeaponComponent,
+    echo_comp: *PlayerEchoComponent,
+    quest_comp: *const PlayerQuestComponent,
+    side_quest_comp: *const PlayerSideQuestComponent,
+) !void {
+    const ctx = makeCtx(txn, alloc, io, fs, assets, events, basic_comp, inventory_comp, role_comp, weapon_comp, echo_comp, quest_comp, side_quest_comp);
+    const code = h2.phantomBattleClaim(ctx, txn.message.ActivityId, .card, txn.message.CardRewardId.items) catch |err| blk: {
+        log.err("phantom battle card reward failed: {t}", .{err});
+        break :blk pb.ErrorCode.InternalError;
+    };
+    txn.respond(.{ .ErrorCode = code });
+}
+
+pub fn onPhantomBattleTaskRewardRequest(
+    txn: *Transaction(pb.PhantomBattleTaskRewardRequest),
+    alloc: mem.Alloc,
+    io: std.Io,
+    fs: *common.FileSystem,
+    assets: *const Assets,
+    events: *EventQueue,
+    basic_comp: *PlayerBasicComponent,
+    inventory_comp: *PlayerInventoryComponent,
+    role_comp: *PlayerRoleComponent,
+    weapon_comp: *PlayerWeaponComponent,
+    echo_comp: *PlayerEchoComponent,
+    quest_comp: *const PlayerQuestComponent,
+    side_quest_comp: *const PlayerSideQuestComponent,
+) !void {
+    const ctx = makeCtx(txn, alloc, io, fs, assets, events, basic_comp, inventory_comp, role_comp, weapon_comp, echo_comp, quest_comp, side_quest_comp);
+    const code = h2.phantomBattleClaim(ctx, 0, .task, &[_]i32{txn.message.TaskId}) catch |err| blk: {
+        log.err("phantom battle task reward failed: {t}", .{err});
+        break :blk pb.ErrorCode.InternalError;
+    };
+    txn.respond(.{ .ErrorCode = code });
+}
+
+pub fn onPhantomBattleMasterLevelRewardRequest(
+    txn: *Transaction(pb.PhantomBattleMasterLevelRewardRequest),
+    alloc: mem.Alloc,
+    io: std.Io,
+    fs: *common.FileSystem,
+    assets: *const Assets,
+    events: *EventQueue,
+    basic_comp: *PlayerBasicComponent,
+    inventory_comp: *PlayerInventoryComponent,
+    role_comp: *PlayerRoleComponent,
+    weapon_comp: *PlayerWeaponComponent,
+    echo_comp: *PlayerEchoComponent,
+    quest_comp: *const PlayerQuestComponent,
+    side_quest_comp: *const PlayerSideQuestComponent,
+) !void {
+    const ctx = makeCtx(txn, alloc, io, fs, assets, events, basic_comp, inventory_comp, role_comp, weapon_comp, echo_comp, quest_comp, side_quest_comp);
+    const code = h2.phantomBattleClaimMasterLevel(ctx, 0, &[_]i32{txn.message.PhantomBattleMasterLevelId}) catch |err| blk: {
+        log.err("phantom battle master level reward failed: {t}", .{err});
+        break :blk pb.ErrorCode.InternalError;
+    };
+    txn.respond(.{ .ErrorCode = code });
+}
+
+pub fn onPhantomBattleCardUnlockRequest(
+    txn: *Transaction(pb.PhantomBattleCardUnlockRequest),
+    alloc: mem.Alloc,
+    io: std.Io,
+    fs: *common.FileSystem,
+    assets: *const Assets,
+    events: *EventQueue,
+    basic_comp: *PlayerBasicComponent,
+    inventory_comp: *PlayerInventoryComponent,
+    role_comp: *PlayerRoleComponent,
+    weapon_comp: *PlayerWeaponComponent,
+    echo_comp: *PlayerEchoComponent,
+    quest_comp: *const PlayerQuestComponent,
+    side_quest_comp: *const PlayerSideQuestComponent,
+) !void {
+    const ctx = makeCtx(txn, alloc, io, fs, assets, events, basic_comp, inventory_comp, role_comp, weapon_comp, echo_comp, quest_comp, side_quest_comp);
+    const code = h2.phantomBattleUnlockCard(ctx, txn.message.CardId) catch |err| blk: {
+        log.err("phantom battle card unlock failed: {t}", .{err});
+        break :blk pb.ErrorCode.InternalError;
+    };
+    txn.respond(.{ .ErrorCode = code });
 }

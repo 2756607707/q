@@ -156,19 +156,42 @@ pub fn pushUnlockedTeams(
     team_info: ?*const MoonTeamInfo,
     before: []const i32,
 ) void {
-    _ = conn;
-    _ = gpa;
-    _ = io;
-    _ = team_info;
-    // 4.0's protocol carries no edit-team request/notify pair at all (the
-    // 3.8 Act20217/Act23338 types do not exist upstream, and the activity
-    // panel has no MoonChasing handler in the baseline). There is no message
-    // to push without inventing one, so record the transition and let the
-    // activity panel read the real set the next time it opens.
+    // 4.0 carries no Act20217/Act23338 pair. Ownership is not persisted
+    // client-side, so a team that unlocks mid-session stays invisible until the
+    // player reopens the activity panel - unless it is pushed.
+    //
+    // The 4.0 equivalent of 3.8's Act23338Notify is
+    // `TrackMoonConditionNotify{TrackMoonConditionType, TrackMoonUpdateInfo}`
+    // (17113). Its consumer shape is fixed by the client, and the payload is
+    // NOT optional: 3.8's handler is
+    //
+    //   pRn(e) { e.iOs === Proto_TrackMoonRole
+    //             ? MoonChasingBusinessModel.ConditionUnlockEditTeamData(e.rOs.$Gs)
+    //             : ... }
+    //
+    // `iOs`/`rOs` are the 4.0 field numbers 14 (`TrackMoonConditionType`) and
+    // 11 (`TrackMoonUpdateInfo`); `$Gs` is `EntrustRoleInfo`. `root.zig` drops a
+    // null Optional entirely, so sending the type alone delivers `rOs:
+    // undefined` and the client throws on `.GS` - a message that is worse than
+    // no message. Every newly unlocked team therefore carries its real
+    // `EntrustRoleInfo` (the same `teamEntry` the 27096 reply uses).
+    var infos: std.ArrayList(pb.EntrustRoleInfo) = .empty;
     for (assets.tables.entrust_role.items) |row| {
         if (!editTeamUnlocked(assets, basic, main, side, building_info, row)) continue;
         if (containsId(before, row.Id)) continue;
-        log.info("moon chasing team {d} unlocked by quest transition (no 4.0 wire push)", .{row.Id});
+        log.info("moon chasing team {d} unlocked by quest transition", .{row.Id});
+        infos.append(gpa, teamEntry(team_info, row)) catch return;
+    }
+    if (infos.items.len == 0) return;
+    // One message per team: the client's handler reads a single `$Gs`, and 3.8
+    // sent one 23338 per unlock for the same reason.
+    for (infos.items) |info| {
+        conn.push(gpa, io, pb.TrackMoonConditionNotify{
+            .TrackMoonConditionType = .TrackMoonRole,
+            .TrackMoonUpdateInfo = .{ .Data = .{ .EntrustRoleInfo = info } },
+        }) catch |err| {
+            log.warn("failed to push trackmoon role condition: {t}", .{err});
+        };
     }
 }
 

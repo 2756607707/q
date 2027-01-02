@@ -498,11 +498,11 @@ pub fn buildLineCross(ctx: simple_activity2.BuildContext) !pb.ActivityLineCrossD
         const claimed = simple_activity2.isClaimed(info, ctx.activity_id, group_line_cross_claimed, row.Id);
         try data.Challenges.append(ctx.allocator, .{
             .ChallengeId = row.Id,
-            .CanGetReward = claimed,
+            .Rewarded = claimed,
             .OpenTime = 0,
-            .RewardDataId = row.RewardId,
+            .RewardId = row.RewardId,
             .EntityConfigId = row.EntityConfigId,
-            .IsPreChallengeState = lineCrossPreChallengeState(ctx.assets, info, ctx.activity_id, row.GroupId),
+            .PreChallenged = lineCrossPreChallengeState(ctx.assets, info, ctx.activity_id, row.GroupId),
         });
     }
     return data;

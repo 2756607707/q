@@ -189,26 +189,28 @@ pub fn buildTrapDefense(ctx: simple_activity2.BuildContext) !pb.ActivityTrapDefe
         while (i < @min(stars, max_stars)) : (i += 1) {
             try targets.append(ctx.allocator, i + 1);
         }
-        // CanGetReward must mirror the claim gate, not the pass flag: the
-        // claim pays a reward row when its star target is covered and it is
-        // unclaimed, so a challenge is exhausted only when the row's claim
-        // gate is reached for every reward row of this activity.
-
-        var claimable: bool = false;
+        // Reward-taking for this challenge: a row is done when every authored
+        // reward row whose star target the challenge reached has been claimed
+        // and no such row remains. 4.0 field is `Rewarded` (#5) — already paid
+        // out, not "has something to claim".
+        var all_reached_claimed: bool = true;
+        var any_reached: bool = false;
         for (assets.tables.trap_defense_reward.items) |rw| {
             if (rw.ActivityId != row.ActivityId) continue;
-            if (simple_activity2.getValue(info, ctx.activity_id, grp_td_reward, rw.Id) > 0) continue;
-            if (total_stars >= tdRewardStarTarget(rw.Id)) claimable = true;
+            if (total_stars < tdRewardStarTarget(rw.Id)) continue;
+            any_reached = true;
+            if (simple_activity2.getValue(info, ctx.activity_id, grp_td_reward, rw.Id) == 0) all_reached_claimed = false;
         }
+        const rewarded = any_reached and all_reached_claimed;
         try data.Challenges.append(ctx.allocator, .{
             .ChallengeId = row.Id,
-            .CanUnlock = true,
-            .TargetProgress = targets,
-            .IsPassed = passed,
-            .CanGetReward = claimable,
+            .Unlock = true,
+            .Target = targets,
+            .Passed = passed,
+            .Rewarded = rewarded,
             .UnlockTime = data.StartTime,
-            .IsLeaved = simple_activity2.getValue(info, ctx.activity_id, grp_td_leaved, row.Id) > 0,
-            .MaxFinishWaveTimes = clampI32(simple_activity2.getValue(info, ctx.activity_id, grp_td_max_wave, row.Id)),
+            .Leaved = simple_activity2.getValue(info, ctx.activity_id, grp_td_leaved, row.Id) > 0,
+            .MaxWave = clampI32(simple_activity2.getValue(info, ctx.activity_id, grp_td_max_wave, row.Id)),
         });
     }
     return data;
@@ -1622,6 +1624,20 @@ pub fn pinballQuit(ctx: simple_activity2.Ctx, payload: ?pb.PinballSettlePayload)
         if (!simple_activity2.saveInfo(ctx.fs, ctx.alloc.arena, ctx.player_id, info)) return .InternalError;
     }
     return .Success;
+}
+
+/// Best CowLevel score recorded for one pinball level (group 5324 keyed by
+/// level id). 0 when the level was never played.
+pub fn pinballCowScore(info: ActivityProgressInfo, activity_id: i32, level_id: i32) i32 {
+    return clampI32(simple_activity2.getValue(info, activity_id, grp_pb_cow_score, level_id));
+}
+
+/// A pinball role's current level: its authored InitLevelId plus the upgrades
+/// accumulated in group 5322 keyed by PinballRoleConfig.Id. The client adds the
+/// requested AddLv directly onto GetLevel(), so this is the same arithmetic.
+pub fn pinballRoleLevel(info: ActivityProgressInfo, activity_id: i32, role: Assets.DataTables.PinballRoleConfig) i32 {
+    const delta = clampI32(simple_activity2.getValue(info, activity_id, grp_pb_role_level, role.Id));
+    return role.InitLevelId + delta;
 }
 
 pub fn pinballRoleLevelUp(ctx: simple_activity2.Ctx, activity_id_hint: i32, config_id: i32, delta: i32) !pb.ErrorCode {

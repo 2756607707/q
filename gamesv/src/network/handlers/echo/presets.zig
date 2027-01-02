@@ -22,18 +22,18 @@ const pushRolePropUpdate = shared.pushRolePropUpdate;
 const refreshRoleEntities = shared.refreshRoleEntities;
 
 pub fn onVisionEquipGroupInfoRequest(
-    txn: *Transaction(pb.VisionEquipGroupInfoRequest),
+    txn: *Transaction(pb.PhantomEquipGroupInfosRequest),
     alloc: mem.Alloc,
     echo_comp: *PlayerEchoComponent,
 ) !void {
     txn.respond(.{
         .ErrorCode = .Success,
-        .VisionEquipList = try visionEquipGroupList(echo_comp, alloc.arena),
+        .PhantomEquipGroupInfos = try phantomEquipGroupList(echo_comp, alloc.arena),
     });
 }
 
 pub fn onAddVisionEquipGroupRequest(
-    txn: *Transaction(pb.AddVisionEquipGroupRequest),
+    txn: *Transaction(pb.AddPhantomEquipGroupRequest),
     alloc: mem.Alloc,
     fs: *FileSystem,
     role_comp: *PlayerRoleComponent,
@@ -55,12 +55,12 @@ pub fn onAddVisionEquipGroupRequest(
 
     txn.respond(.{
         .ErrorCode = .Success,
-        .VisionEquipList = try visionEquipGroupList(echo_comp, alloc.arena),
+        .PhantomEquipGroupInfos = try phantomEquipGroupList(echo_comp, alloc.arena),
     });
 }
 
 pub fn onApplyVisionGroupRequest(
-    txn: *Transaction(pb.ApplyVisionGroupRequest),
+    txn: *Transaction(pb.UsePhantomEquipGroupRequest),
     alloc: mem.Alloc,
     fs: *FileSystem,
     assets: *const Assets,
@@ -166,7 +166,7 @@ pub fn onApplyVisionGroupRequest(
 }
 
 pub fn onPutVisionGroupToTopRequest(
-    txn: *Transaction(pb.PutVisionGroupToTopRequest),
+    txn: *Transaction(pb.TopPhantomEquipGroupRequest),
     alloc: mem.Alloc,
     fs: *FileSystem,
     echo_comp: *PlayerEchoComponent,
@@ -185,7 +185,7 @@ pub fn onPutVisionGroupToTopRequest(
 
     txn.respond(.{
         .ErrorCode = .Success,
-        .VisionEquipList = try visionEquipGroupList(echo_comp, alloc.arena),
+        .PhantomEquipGroupInfos = try phantomEquipGroupList(echo_comp, alloc.arena),
     });
 }
 
@@ -221,7 +221,7 @@ pub fn onChangeVisionGroupNameRequest(
 }
 
 pub fn onDeleteVisionEquipGroupRequest(
-    txn: *Transaction(pb.DeleteVisionEquipGroupRequest),
+    txn: *Transaction(pb.DeletePhantomEquipGroupRequest),
     alloc: mem.Alloc,
     fs: *FileSystem,
     echo_comp: *PlayerEchoComponent,
@@ -235,7 +235,7 @@ pub fn onDeleteVisionEquipGroupRequest(
 
     txn.respond(.{
         .ErrorCode = .Success,
-        .VisionEquipList = try visionEquipGroupList(echo_comp, alloc.arena),
+        .PhantomEquipGroupInfos = try phantomEquipGroupList(echo_comp, alloc.arena),
     });
 }
 

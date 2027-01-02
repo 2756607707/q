@@ -14,6 +14,7 @@ const PlayerQuestComponent = @import("../../logic/component/player/PlayerQuestCo
 const PlayerSideQuestComponent = @import("../../logic/component/player/PlayerSideQuestComponent.zig");
 const PlayerDungeonComponent = @import("../../logic/component/player/PlayerDungeonComponent.zig");
 const simple_activity2 = @import("../../logic/helpers/simple_activity2.zig");
+const activity_progress = @import("../../logic/helpers/activity_progress.zig");
 const h2 = @import("../../logic/helpers/activity_heavy_h2.zig");
 
 const log = std.log.scoped(.abyss);
@@ -92,10 +93,16 @@ pub fn onAbyssSelfPassRequest(
     var ctx = makeCtx(txn, alloc, io, fs, assets, events, basic_comp, inventory_comp, role_comp, weapon_comp, echo_comp, quest_comp, side_quest_comp);
     ctx.dungeon_comp = dungeon_comp;
     const current_instance: i32 = dungeon_comp.info.current_instance_id;
-    _ = h2.abyssSelfPass(ctx, txn.message.Id, current_instance) catch |err| blk: {
+    // AbyssSelfPassResponse carries no ErrorCode, so a rejected pass can only
+    // be expressed by not growing the list. Log the code and answer with the
+    // unchanged list rather than pretending the write happened.
+    if (h2.abyssSelfPass(ctx, txn.message.Id, current_instance)) |code| {
+        if (code != .Success) {
+            log.warn("abyss self pass rejected: {t} challenge={d} inst={d}", .{ code, txn.message.Id, current_instance });
+        }
+    } else |err| {
         log.err("abyss self pass failed: {t}", .{err});
-        break :blk pb.ErrorCode.InternalError;
-    };
+    }
     const list = try selfPassList(ctx, alloc.arena);
     txn.respond(.{ .SelfPassData = list });
 }
@@ -176,6 +183,214 @@ pub fn onAbyssRewardRequest(
     txn.respond(.{ .ErrorCode = code });
 }
 
+pub fn onAbyssPluginPutRequest(
+    txn: *Transaction(pb.AbyssPluginPutRequest),
+    alloc: mem.Alloc,
+    io: std.Io,
+    fs: *common.FileSystem,
+    assets: *const Assets,
+    events: *EventQueue,
+    basic_comp: *PlayerBasicComponent,
+    inventory_comp: *PlayerInventoryComponent,
+    role_comp: *PlayerRoleComponent,
+    weapon_comp: *PlayerWeaponComponent,
+    echo_comp: *PlayerEchoComponent,
+    quest_comp: *const PlayerQuestComponent,
+    side_quest_comp: *const PlayerSideQuestComponent,
+) !void {
+    const ctx = makeCtx(txn, alloc, io, fs, assets, events, basic_comp, inventory_comp, role_comp, weapon_comp, echo_comp, quest_comp, side_quest_comp);
+    const code = h2.abyssPutPlugin(ctx, 0, txn.message.LittleRoleId, txn.message.EquipItems.items) catch |err| blk: {
+        log.err("abyss plugin put failed: {t}", .{err});
+        break :blk pb.ErrorCode.InternalError;
+    };
+    txn.respond(.{ .ErrorCode = code });
+}
+
+pub fn onAbyssPluginSynthesisRequest(
+    txn: *Transaction(pb.AbyssPluginSynthesisRequest),
+    alloc: mem.Alloc,
+    io: std.Io,
+    fs: *common.FileSystem,
+    assets: *const Assets,
+    events: *EventQueue,
+    basic_comp: *PlayerBasicComponent,
+    inventory_comp: *PlayerInventoryComponent,
+    role_comp: *PlayerRoleComponent,
+    weapon_comp: *PlayerWeaponComponent,
+    echo_comp: *PlayerEchoComponent,
+    quest_comp: *const PlayerQuestComponent,
+    side_quest_comp: *const PlayerSideQuestComponent,
+) !void {
+    const ctx = makeCtx(txn, alloc, io, fs, assets, events, basic_comp, inventory_comp, role_comp, weapon_comp, echo_comp, quest_comp, side_quest_comp);
+    const result = h2.abyssPluginSynthesis(ctx, 0, txn.message.PluginItemIncrId.items) catch |err| blk: {
+        log.err("abyss plugin synthesis failed: {t}", .{err});
+        break :blk h2.SynthesisResult{ .code = pb.ErrorCode.InternalError };
+    };
+    txn.respond(.{ .ErrorCode = result.code, .OutputItems = result.output });
+}
+
+pub fn onAbyssRankListRequest(
+    txn: *Transaction(pb.AbyssRankListRequest),
+    alloc: mem.Alloc,
+    io: std.Io,
+    fs: *common.FileSystem,
+    assets: *const Assets,
+    events: *EventQueue,
+    basic_comp: *PlayerBasicComponent,
+    inventory_comp: *PlayerInventoryComponent,
+    role_comp: *PlayerRoleComponent,
+    weapon_comp: *PlayerWeaponComponent,
+    echo_comp: *PlayerEchoComponent,
+    quest_comp: *const PlayerQuestComponent,
+    side_quest_comp: *const PlayerSideQuestComponent,
+) !void {
+    const ctx = makeCtx(txn, alloc, io, fs, assets, events, basic_comp, inventory_comp, role_comp, weapon_comp, echo_comp, quest_comp, side_quest_comp);
+    // There is no cross-player pass ledger server-side (single-player shard),
+    // so the friend board stays empty and the self board is the same list
+    // AbyssSelfPassResponse carries. The IsSingle flag marks them as self rows.
+    var self_list: std.ArrayList(pb.AbyssChallengeInfo) = .empty;
+    if (txn.message.Id >= 0) {
+        self_list = selfPassList(ctx, alloc.arena) catch .empty;
+    }
+    txn.respond(.{
+        .ErrorCode = pb.ErrorCode.Success,
+        .FriendPassData = .empty,
+        .SelfPassData = self_list,
+    });
+}
+
+pub fn onAbyssShowNameRequest(
+    txn: *Transaction(pb.AbyssShowNameRequest),
+    alloc: mem.Alloc,
+    io: std.Io,
+    fs: *common.FileSystem,
+    assets: *const Assets,
+    events: *EventQueue,
+    basic_comp: *PlayerBasicComponent,
+    inventory_comp: *PlayerInventoryComponent,
+    role_comp: *PlayerRoleComponent,
+    weapon_comp: *PlayerWeaponComponent,
+    echo_comp: *PlayerEchoComponent,
+    quest_comp: *const PlayerQuestComponent,
+    side_quest_comp: *const PlayerSideQuestComponent,
+) !void {
+    const ctx = makeCtx(txn, alloc, io, fs, assets, events, basic_comp, inventory_comp, role_comp, weapon_comp, echo_comp, quest_comp, side_quest_comp);
+    // The setting only affects how a pass row is rendered for other players;
+    // with a single-player board there is nothing to publish, so record the
+    // choice per challenge in the ledger and report success. Reading it back
+    // keeps the toggle stable across sessions.
+    const activity_id = h2.resolveActivityId(assets, 0, .Abyss);
+    if (activity_id != 0 and txn.message.ChallengeId > 0) {
+        var info = simple_activity2.loadInfo(fs, alloc.arena, basic_comp.player_id);
+        info = activity_progress.set(
+            alloc.arena,
+            info,
+            activity_id,
+            h2.grp_ab_show_name,
+            txn.message.ChallengeId,
+            if (txn.message.ShowName) 1 else 0,
+        ) catch info;
+        if (!simple_activity2.saveInfo(fs, alloc.arena, basic_comp.player_id, info)) {
+            txn.respond(.{ .ErrorCode = .InternalError });
+            return;
+        }
+    }
+    _ = ctx;
+    txn.respond(.{ .ErrorCode = .Success });
+}
+
+pub fn onAbyssReviveCharacterRequest(
+    txn: *Transaction(pb.AbyssReviveCharacterRequest),
+    alloc: mem.Alloc,
+    io: std.Io,
+    fs: *common.FileSystem,
+    assets: *const Assets,
+    events: *EventQueue,
+    basic_comp: *PlayerBasicComponent,
+    inventory_comp: *PlayerInventoryComponent,
+    role_comp: *PlayerRoleComponent,
+    weapon_comp: *PlayerWeaponComponent,
+    echo_comp: *PlayerEchoComponent,
+    quest_comp: *const PlayerQuestComponent,
+    side_quest_comp: *const PlayerSideQuestComponent,
+) !void {
+    // The per-layer revive budget is authenticated data (AbyssInst.ReviveTimes),
+    // so the server is what counts the revives down: a client that keeps asking
+    // past the budget has to be refused, not acknowledged.
+    const ctx = makeCtx(txn, alloc, io, fs, assets, events, basic_comp, inventory_comp, role_comp, weapon_comp, echo_comp, quest_comp, side_quest_comp);
+    var cur_inst: i32 = 0;
+    if (ctx.dungeon_comp) |d| cur_inst = d.info.current_instance_id;
+    const code = h2.abyssReviveCharacter(
+        ctx,
+        0,
+        0,
+        cur_inst,
+        txn.message.ReviveAll,
+        txn.message.RoleId,
+    ) catch |err| blk: {
+        log.err("abyss revive failed: {t}", .{err});
+        break :blk pb.ErrorCode.InternalError;
+    };
+    txn.respond(.{ .ErrorCode = code });
+}
+
+pub fn onAbyssChallengeGotoNextRoomRequest(
+    txn: *Transaction(pb.AbyssChallengeGotoNextRoomRequest),
+    alloc: mem.Alloc,
+    io: std.Io,
+    fs: *common.FileSystem,
+    assets: *const Assets,
+    events: *EventQueue,
+    basic_comp: *PlayerBasicComponent,
+    inventory_comp: *PlayerInventoryComponent,
+    role_comp: *PlayerRoleComponent,
+    weapon_comp: *PlayerWeaponComponent,
+    echo_comp: *PlayerEchoComponent,
+    quest_comp: *const PlayerQuestComponent,
+    side_quest_comp: *const PlayerSideQuestComponent,
+) !void {
+    const ctx = makeCtx(txn, alloc, io, fs, assets, events, basic_comp, inventory_comp, role_comp, weapon_comp, echo_comp, quest_comp, side_quest_comp);
+    // Room transitions are client-driven (the client loads the room sublevel
+    // itself), so the server only proves the transition is reachable: the
+    // request's RoomId must be an authored AbyssRoom, and the layer the player
+    // is standing in must own a route (AbyssInst.RouteId -> AbyssRoute.Floor).
+    // Anything else is a bad request rather than a no-op success.
+    const activity_id = h2.resolveActivityId(assets, 0, .Abyss);
+    if (activity_id == 0) {
+        txn.respond(.{ .ErrorCode = pb.ErrorCode.ErrActivityNotOpenTip });
+        return;
+    }
+    if (txn.message.RoomId <= 0 or assets.tables.abyss_room.getDataById(txn.message.RoomId) == null) {
+        txn.respond(.{ .ErrorCode = pb.ErrorCode.RequestParamError });
+        return;
+    }
+    // The layer the player stands in supplies its authored route; a layer with
+    // no route has no authored floor plan, so the room claim fails closed.
+    var route_id: i32 = 0;
+    if (ctx.dungeon_comp) |d| {
+        for (assets.tables.abyss_inst.items) |row| {
+            if (row.ActivityId != activity_id) continue;
+            if (row.InstId != d.info.current_instance_id) continue;
+            route_id = row.RouteId;
+            break;
+        }
+    }
+    if (route_id <= 0) {
+        txn.respond(.{ .ErrorCode = pb.ErrorCode.ErrMoonTargetNoFinish });
+        return;
+    }
+    var floor_count: i32 = 0;
+    for (assets.tables.abyss_route.items) |row| {
+        if (row.RouteId != route_id) continue;
+        if (row.Floor > floor_count) floor_count = row.Floor;
+    }
+    if (floor_count <= 0) {
+        txn.respond(.{ .ErrorCode = pb.ErrorCode.ErrMoonTargetNoFinish });
+        return;
+    }
+    txn.respond(.{ .ErrorCode = pb.ErrorCode.Success });
+}
+
 pub fn onAbyssChallengeUnlockRequest(
     txn: *Transaction(pb.AbyssChallengeUnlockRequest),
     alloc: mem.Alloc,
@@ -223,20 +438,14 @@ pub fn onAbyssChallengeQuitRequest(
     echo_comp: *PlayerEchoComponent,
     quest_comp: *const PlayerQuestComponent,
     side_quest_comp: *const PlayerSideQuestComponent,
+    dungeon_comp: *const PlayerDungeonComponent,
 ) !void {
-    _ = alloc;
-    _ = io;
-    _ = fs;
-    _ = assets;
-    _ = events;
-    _ = basic_comp;
-    _ = inventory_comp;
-    _ = role_comp;
-    _ = weapon_comp;
-    _ = echo_comp;
-    _ = quest_comp;
-    _ = side_quest_comp;
-    // Quitting a challenge is purely client-side cleanup; the run's result
-    // never advanced anything server-side (AbyssSelfPass is the only writer).
-    txn.respond(.{ .ErrorCode = .Success });
+    const ctx = makeCtx(txn, alloc, io, fs, assets, events, basic_comp, inventory_comp, role_comp, weapon_comp, echo_comp, quest_comp, side_quest_comp);
+    // A quit ends the layer just like a pass does, so it has to hand the
+    // revive budget back; otherwise the revives spent in an abandoned run are
+    // gone for good. The request names nothing, so the layer comes from the
+    // instance the player stands in.
+    const inst: i32 = dungeon_comp.info.current_instance_id;
+    const code = h2.abyssQuitChallenge(ctx, 0, inst) catch pb.ErrorCode.InternalError;
+    txn.respond(.{ .ErrorCode = code });
 }

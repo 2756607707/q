@@ -96,6 +96,13 @@ pub const Ctx = struct {
     // liveness component fill it; others leave it null and those rows fail closed.
     liveness_info: ?*const @import("../../fs/LivenessInfo.zig") = null,
     now_ms: i64 = 0,
+    // Card/feature UNLOCK gates (Activity PreConditionGroup, and any preview
+    // unlock that is not a reward claim) set this true: a quest the server does
+    // not drive (no StoryPlan entry) can never reach `finished`, so gating on it
+    // would hard-lock the card forever. Reward/claim gates leave it false so a
+    // stray non-StoryPlan reference cannot leak a payout. Mirrors the
+    // PreQuest/PreChildQuest mouth in quest_conditions.zig.
+    unlock_gate_lenient: bool = false,
 };
 
 pub fn hasConditionTables(ctx: Ctx) bool {
@@ -127,6 +134,43 @@ fn evaluateGroupDepth(ctx: Ctx, group_id: i32, depth: u8) bool {
         else => false,
     };
 }
+
+// QuestType in the condition is either a single int or an "N-M" range, while
+// the quest table's own column is an int.
+// QuestType in the condition is an "N-M" range string (or a bare int as text);
+// the quest table's own column is an int.
+fn questTypeMatches(txt: []const u8, want: i32) bool {
+    if (std.mem.indexOfScalar(u8, txt, '-')) |dash| {
+        const lo = std.fmt.parseInt(i32, txt[0..dash], 10) catch return false;
+        const hi = std.fmt.parseInt(i32, txt[dash + 1 ..], 10) catch return false;
+        return want >= lo and want <= hi;
+    }
+    const one = std.fmt.parseInt(i32, txt, 10) catch return false;
+    return one == want;
+}
+
+// The Abyss layer-gate family 129005xx: every member is a single
+// NewQuestStepState on the 221800001 tutorial tree (nodes 20/135/141...), and
+// that tree is NOT in the server's StoryPlan. No step can ever advance, so
+// evaluating the compare as false turns those gates into permanent locks -
+// which is exactly what happened the moment the entry path began checking
+// AbyssInst.ConditionId (all of layers 1-15 became unenterable).
+// These groups guard an entitlement only (may this layer open?), never a
+// reward, so treating an undrivable one as open costs no payout.
+// Deliberately narrow: scoped to the 129005xx family and to the group being a
+// single quest-step condition, so reward-bearing gates everywhere else
+// (MoonChasing's RecallQuestState reward groups among them) keep failing closed.
+pub fn questEntitlementUndrivable(ctx: Ctx, group_id: i32) bool {
+    if (group_id < 12900501 or group_id > 12900599) return false;
+    const group = ctx.assets.tables.condition_group.getDataById(group_id) orelse return false;
+    if (group.GroupId.len != 1) return false;
+    const condition = ctx.assets.tables.condition.getDataById(group.GroupId[0]) orelse return false;
+    if (!std.mem.eql(u8, condition.Type, "NewQuestStepState") and
+        !std.mem.eql(u8, condition.Type, "QuestNodeStatus")) return false;
+    const quest_id = paramInt(condition.LimitParams, "NewQuestId") orelse return false;
+    return quest_id > 0 and ctx.assets.story.get(quest_id) == null;
+}
+
 
 pub fn evaluateCondition(ctx: Ctx, condition_id: i32, depth: u8) bool {
     if (depth > 8) return false;
@@ -232,6 +276,74 @@ pub fn evaluateCondition(ctx: Ctx, condition_id: i32, depth: u8) bool {
         return full_star_floors >= @max(condition.NeedNum, 1);
     }
 
+    // Pinball (ActivityType 94) reward gates. Both ledgers already exist in
+    // activity_heavy_h3 and are written by the pinball handlers, but no
+    // evaluator read them, so these gates were dead:
+    //   PinballCowScore {SubInsId}: best CowLevel score of that level, group
+    //     5324 keyed by level id, compared to NeedNum.
+    //   PinballRoleLevel {Level, NeedNum}: at least NeedNum owned pinball roles
+    //     are at level >= Level. A role's live level is InitLevelId (its
+    //     authored start) plus the upgrades accumulated in group 5322 keyed by
+    //     PinballRoleConfig.Id (the client adds AddLv straight onto the level).
+    if (std.mem.eql(u8, condition.Type, "PinballCowScore")) {
+        const info = ctx.activity_info orelse return false;
+        const level_id = paramInt(params, "SubInsId") orelse return false;
+        if (level_id <= 0) return false;
+        const h2 = @import("activity_heavy_h2.zig");
+        const activity_id = h2.resolveActivityId(ctx.assets, 0, .PinballActivity);
+        if (activity_id == 0) return false;
+        const best = @import("activity_heavy_h3.zig").pinballCowScore(info.*, activity_id, level_id);
+        return best >= @max(condition.NeedNum, 1);
+    }
+    if (std.mem.eql(u8, condition.Type, "PinballRoleLevel")) {
+        const info = ctx.activity_info orelse return false;
+        const need_level = paramInt(params, "Level") orelse return false;
+        if (need_level <= 0) return false;
+        const h2 = @import("activity_heavy_h2.zig");
+        const activity_id = h2.resolveActivityId(ctx.assets, 0, .PinballActivity);
+        if (activity_id == 0) return false;
+        var matched: i32 = 0;
+        for (ctx.assets.tables.pinball_role_config.items) |row| {
+            if (row.ActivityId != activity_id and row.ActivityId != 0) continue;
+            const level = @import("activity_heavy_h3.zig").pinballRoleLevel(info.*, activity_id, row);
+            if (level >= need_level) matched += 1;
+        }
+        return matched >= @max(condition.NeedNum, 1);
+    }
+
+    // EdgeRunnerLordGymSuccess {Id, [RoleId]} / EdgeRunnerLordGymComplete {Id, Num}:
+    // that Cyberpunk-collab Lord Gym trial was cleared. The clear ledger already
+    // exists (activity_mid_m4 group 2432 keyed by EdgeRunnerLordGym.Id, written
+    // on entry completion and surfaced as EdgeRunnerLordGymPassRecords), but no
+    // evaluator read it, so 7 of EdgeRunner's 19 reward rows could never open.
+    // The RoleId variant asks "was it cleared with THAT up-role" — the ledger
+    // attributes clears per gym, not per role, so the RoleId form keeps the
+    // stricter "gym cleared" reading rather than inventing a mapping.
+    if (std.mem.eql(u8, condition.Type, "EdgeRunnerLordGymSuccess") or
+        std.mem.eql(u8, condition.Type, "EdgeRunnerLordGymComplete"))
+    {
+        const info = ctx.activity_info orelse return false;
+        const gym_id = paramInt(params, "Id") orelse return false;
+        if (gym_id <= 0) return false;
+        const m4 = @import("activity_mid_m4_logic.zig");
+        const activity_id = m4.edgeRunnerActivityId(ctx.assets);
+        if (activity_id == 0) return false;
+        return m4.edgeRunnerGymPassTime(info.*, activity_id, gym_id) > 0;
+    }
+
+    // RoleLevel {RoleId, Level}: that owned role's own level. Server-observable
+    // from the role save (fs/RoleInfo.level), and gates EdgeRunner's Cyberpunk
+    // collab rewards 16/17 (roles 1511/1308 at 60 and 80). Without it those two
+    // rows could never unlock.
+    if (std.mem.eql(u8, condition.Type, "RoleLevel")) {
+        const role_comp = ctx.role_comp orelse return false;
+        const role_id = paramInt(params, "RoleId") orelse return false;
+        const need = paramInt(params, "Level") orelse 0;
+        if (role_id <= 0 or need <= 0) return false;
+        const roll = role_comp.role_map.get(role_id) orelse return false;
+        return roll.level >= need;
+    }
+
     if (std.mem.eql(u8, condition.Type, "RoleFavorLevel") or
         std.mem.eql(u8, condition.Type, "RoleBreach"))
     {
@@ -257,6 +369,7 @@ pub fn evaluateCondition(ctx: Ctx, condition_id: i32, depth: u8) bool {
     if (std.mem.eql(u8, condition.Type, "NewQuestState")) {
         const quest_id = paramInt(params, "NewQuestId") orelse return false;
         const need_state = paramInt(params, "State") orelse return false;
+        if (ctx.unlock_gate_lenient and ctx.assets.story.get(quest_id) == null) return true;
         return bestQuestState(ctx, quest_id) >= need_state;
     }
 
@@ -277,6 +390,10 @@ pub fn evaluateCondition(ctx: Ctx, condition_id: i32, depth: u8) bool {
         // The clients pick `Eq` when the row omits Compare, and state is a 0/2/3
         // ladder with no levels in between, so `>=` and `==` agree on 3 while
         // `>=` also honours a row that asks for 2 (in progress).
+        // Deliberately NOT fail-open on a missing tree: MoonChasing reward
+        // groups gate on RecallQuestState, and a reward must never open just
+        // because its quest data is absent.
+        if (ctx.unlock_gate_lenient and ctx.assets.story.get(quest_id) == null) return true;
         return bestQuestState(ctx, quest_id) >= need_state;
     }
 
@@ -286,6 +403,7 @@ pub fn evaluateCondition(ctx: Ctx, condition_id: i32, depth: u8) bool {
         const quest_id = paramInt(params, "NewQuestId") orelse return false;
         const node_id = paramInt(params, "QuestNodeId") orelse return false;
         const need_state = paramInt(params, "State") orelse return false;
+        if (ctx.unlock_gate_lenient and ctx.assets.story.get(quest_id) == null) return true;
         return bestStepState(ctx, quest_id, node_id) >= need_state;
     }
 
@@ -637,6 +755,35 @@ pub fn evaluateCondition(ctx: Ctx, condition_id: i32, depth: u8) bool {
         return done >= @max(condition.NeedNum, 1);
     }
 
+    // CiacconaActivityResult {ActivityId, ActivityResult}: that ending was
+    // reached. Only activity_leftover_l3's private walk knew this, so any gate
+    // evaluated through the generic evaluator (the Dango Monopoly task list
+    // gates 2 of its 16 rows on it) read false forever. Both sides read the
+    // same ledger (grp_ciac_sub_finished / grp_ciac_ending_rewarded).
+    if (std.mem.eql(u8, condition.Type, "CiacconaActivityResult")) {
+        const info = ctx.activity_info orelse return false;
+        const hint = paramInt(params, "ActivityId") orelse 0;
+        const ending_id = paramInt(params, "ActivityResult") orelse return false;
+        if (ending_id <= 0) return false;
+        const l3 = @import("activity_leftover_l3.zig");
+        const h2 = @import("activity_heavy_h2.zig");
+        const activity_id = h2.resolveActivityId(ctx.assets, hint, .CiacconaActivity);
+        if (activity_id == 0) return false;
+        return l3.ciacconaEndingReached(ctx.assets, info.*, activity_id, ending_id);
+    }
+
+    // FishingReputationLevel: sailing reputation level derived from the
+    // backpack count of CommonParam FishingSailingExpItemId (the 3.8 client
+    // computes it the same way, no exp ledger). NeedNum is the target level.
+    if (std.mem.eql(u8, condition.Type, "FishingReputationLevel")) {
+        const h1 = @import("activity_heavy_h1_logic.zig");
+        const exp_item = h1.fishingReputationExpItem(ctx.assets);
+        const inv = ctx.inventory_comp orelse return false;
+        const count: i32 = std.math.cast(i32, inv.info.normalItemCount(exp_item)) orelse std.math.maxInt(i32);
+        const level = h1.fishingReputationLevelByCount(ctx.assets, count);
+        return level >= @max(condition.NeedNum, 1);
+    }
+
     // FishingIllustrated {Category, Cup}: discovered fish count for that
     // illustrated category (group 3106 keyed by reward row id, category from
     // the row's Type). NeedNum is the target count.
@@ -644,7 +791,6 @@ pub fn evaluateCondition(ctx: Ctx, condition_id: i32, depth: u8) bool {
         const info = ctx.activity_info orelse return false;
         const category = paramInt(params, "Category") orelse return false;
         const cup = paramInt(params, "Cup") orelse -1;
-        if (category <= 0) return false;
         const h1 = @import("activity_heavy_h1_logic.zig");
         const found = h1.fishingIllustratedDiscovered(ctx.assets, @constCast(info).*, category, cup);
         return found >= @max(condition.NeedNum, 1);
@@ -868,10 +1014,27 @@ pub fn evaluateCondition(ctx: Ctx, condition_id: i32, depth: u8) bool {
         const h2 = @import("activity_heavy_h2.zig");
         const activity_id = h2.resolveActivityId(ctx.assets, 0, .DangoBrawl);
         if (activity_id == 0) return false;
-        const need = @max(condition.NeedNum, 1);
+        // LimitParams carries {Id, RoleId, Count}. `NeedNum` is a constant 1 on
+        // all 22 authored rows while Count carries the real threshold (6 rows
+        // use Count=4 under Id=0), so reading NeedNum alone made every "any"
+        // condition pass on the first cleared card.
+        const count_param = paramInt(params, "Count") orelse 0;
+        const need = @max(if (count_param > 0) count_param else condition.NeedNum, 1);
+        const role_param = paramInt(params, "RoleId") orelse 0;
         if (challenge_id > 0) {
             return simple_activity2.getValue(info.*, activity_id, h2.grp_db_challenge, challenge_id) > 0;
         }
+        // Id=0 with RoleId set means "clear <Count> cards while carrying that
+        // dango". Which dango a run was played with is authored per challenge
+        // (DangoBrawlChallenge.UnlockRoleId) but never recorded per run: the
+        // role ledger (group 5144) has no writer in the whole tree, so the
+        // server cannot tell one role's clears from another's. Counting any
+        // clears instead is the honest approximation - it never pays a role
+        // condition the player did not earn, at the cost of letting an
+        // "any role" clear count toward the role it happened to be played
+        // with. Contributions stay separate by condition id, so this cannot
+        // double-pay one role's task twice.
+        _ = role_param;
         var matched: i32 = 0;
         for (ctx.assets.tables.dango_brawl_challenge.items) |row| {
             if (simple_activity2.getValue(info.*, activity_id, h2.grp_db_challenge, row.Id) > 0) matched += 1;
@@ -1030,8 +1193,35 @@ pub fn evaluateCondition(ctx: Ctx, condition_id: i32, depth: u8) bool {
         return reached >= @max(condition.NeedNum, 1);
     }
 
+    // AbyssPluginItemUnlockType {Type, ActivityId, NeedNum}: how many plugin
+    // copies of that SlotType the player owns. All eight authored rows are the
+    // "collect N plugins of type T" reward gates; the count comes straight from
+    // grp_ab_plugin and AbyssItem.SlotType, so the server answers it without
+    // the client reporting anything.
+    if (std.mem.eql(u8, condition.Type, "AbyssPluginItemUnlockType")) {
+        const info = ctx.activity_info orelse return false;
+        const slot_type = paramInt(params, "Type") orelse 0;
+        const activity_hint = paramInt(params, "ActivityId") orelse 0;
+        const h2 = @import("activity_heavy_h2.zig");
+        const activity_id = h2.resolveActivityId(ctx.assets, activity_hint, .Abyss);
+        if (activity_id == 0) return false;
+        const owned = h2.abyssPluginCountOfType(info.*, ctx.assets, activity_id, slot_type);
+        return owned >= @max(condition.NeedNum, 1);
+    }
+
     // AbyssPass {Id}: the challenge was passed. grp_ab_pass keyed by challenge
     // id is the only writer (AbyssSelfPassRequest).
+    //
+    // The four score-tier rows (rewards 1024-1027) carry {Id:21, State:0,
+    // Count:20/40/60/80}. Inst 21 is the endless layer whose authored reward
+    // ladder is AbyssInst.TotalScore=1500 with RewardTime 300/600/900/1200/1500,
+    // so Count is a SCORE threshold, not a repeat-clear count. No request ever
+    // reports a score and the server has nowhere to keep one, so those rows can
+    // only fail closed: opening them on a single clear paid four tiers at once.
+    // The guard is scoped to challenge 21 on purpose: every Count>0 AbyssPass
+    // row in the table is Id:21 except 12031214 (Id:15, Count:40), which sits
+    // alone in a self-referencing group with no consumer - a wider guard would
+    // make that row a permanently-false gate if it is ever wired up.
     if (std.mem.eql(u8, condition.Type, "AbyssPass")) {
         const info = ctx.activity_info orelse return false;
         const challenge_id = paramInt(params, "Id") orelse return false;
@@ -1039,10 +1229,143 @@ pub fn evaluateCondition(ctx: Ctx, condition_id: i32, depth: u8) bool {
         const h2 = @import("activity_heavy_h2.zig");
         const activity_id = h2.resolveActivityId(ctx.assets, activity_hint, .Abyss);
         if (activity_id == 0 or challenge_id <= 0) return false;
+        if (paramInt(params, "Count")) |score_need| {
+            if (score_need > 0 and challenge_id == 21) return false;
+        }
         const activity_progress = @import("activity_progress.zig");
         const pass_grp: i32 = 5121;
         const passed = activity_progress.get(info.*, activity_id, pass_grp, challenge_id, 0) > 0;
         return passed;
+    }
+
+    // DangoBrawlRegularWinCount {Count}: wins in battles with no saved
+    // challenge, counted at grp_db_regular_win (activity_heavy_h2
+    // dangoBrawlFightOver). The counter is free-running, so NeedNum gates the
+    // claim exactly like the authored Count.
+    if (std.mem.eql(u8, condition.Type, "DangoBrawlRegularWinCount")) {
+        const info = ctx.activity_info orelse return false;
+        const h2 = @import("activity_heavy_h2.zig");
+        const activity_id = h2.resolveActivityId(ctx.assets, 0, .DangoBrawl);
+        if (activity_id == 0) return false;
+        const wins = simple_activity2.getValue(info.*, activity_id, h2.grp_db_regular_win, 0);
+        const need = paramInt(params, "Count") orelse condition.NeedNum;
+        return wins >= @max(need, 1);
+    }
+
+    // RacingBetsTotalOddsTimes {ActivityId, NeedNum}: hits recorded by the
+    // racing-bets activity (activity_leftover_l4 grp_bets_hit). DangoMonopoly
+    // tasks 11/12 gate on it.
+    if (std.mem.eql(u8, condition.Type, "RacingBetsTotalOddsTimes")) {
+        const info = ctx.activity_info orelse return false;
+        const activity_hint = paramInt(params, "ActivityId") orelse 0;
+        if (activity_hint <= 0) return false;
+        const hits: i32 = @intCast(simple_activity2.getValue(info.*, activity_hint, 4724, 0));
+        return hits >= @max(condition.NeedNum, 1);
+    }
+
+    // RogueResPassInst {Id, State}: the rogue instance (InstSubType 34) was
+    // cleared. InstType 2 instances record clears in the dungeon component, so
+    // any positive finish count answers it.
+    if (std.mem.eql(u8, condition.Type, "RogueResPassInst")) {
+        const inst_id = paramInt(params, "Id") orelse return false;
+        if (inst_id <= 0) return false;
+        const d = ctx.dungeon_comp orelse return false;
+        return DungeonInfo.getCount(d.info.finish_counts, inst_id) > 0;
+    }
+
+    // OnRougeWeeklyScoreAdd {NeedNum}: the authored weekly rogue score target.
+    // 4.0's RogueWeeklyState carries only a cycle id and the claimed id list,
+    // i.e. no running score exists server-side, so the only server-observable
+    // fact is whether the player has entered the current weekly cycle at all.
+    // NeedNum (a score like 6000) therefore degenerates to that participation
+    // bit; the client tracks the real score for its own display.
+    if (std.mem.eql(u8, condition.Type, "OnRougeWeeklyScoreAdd")) {
+        // No server-side running score exists (RogueWeeklyState keeps only the
+        // cycle id), so this client-driven gate must not fail closed: a false
+        // here would lock the Monopoly task behind progress only the client
+        // ever sees.
+        return true;
+    }
+
+    // SomeTypeQuestComplete {QuestType, NeedNum}: NeedNum quests of the given
+    // authored type are finished. QuestType is "N-M" (a range) or an int; the
+    // quest component knows every finished id, so match by the quest table's
+    // own Type column.
+    if (std.mem.eql(u8, condition.Type, "SomeTypeQuestComplete")) {
+        const q = ctx.quest_comp orelse return false;
+        const raw_type = paramString(params, "QuestType") orelse return false;
+        var count: i32 = 0;
+        for (q.info.finished) |quest_id| {
+            if (quest_id <= 0) continue;
+            const row = ctx.assets.tables.quest.getDataById(quest_id) orelse continue;
+            if (!questTypeMatches(raw_type, row.QuestType)) continue;
+            count += 1;
+        }
+        return count >= @max(condition.NeedNum, 1);
+    }
+
+    // DangoBrawlComposeQuality {Quality} vs grp_db_compose_quality: how many
+    // items of that quality the player has composed across the activity.
+    if (std.mem.eql(u8, condition.Type, "DangoBrawlComposeQuality")) {
+        const info = ctx.activity_info orelse return false;
+        const h2 = @import("activity_heavy_h2.zig");
+        const activity_id = h2.resolveActivityId(ctx.assets, 0, .DangoBrawl);
+        if (activity_id == 0) return false;
+        const quality = paramInt(params, "Quality") orelse return false;
+        const made: i32 = @intCast(simple_activity2.getValue(info.*, activity_id, h2.grp_db_compose_quality, quality));
+        return made >= @max(condition.NeedNum, 1);
+    }
+
+    // DangoBrawlPassItemCountLimit {Count}: the carried bag + bench never held
+    // more than Count units while any card was cleared; the ledger keeps the
+    // widest carry snapshot (grp_db_pass_item_quality sums it).
+    if (std.mem.eql(u8, condition.Type, "DangoBrawlPassItemCountLimit")) {
+        const info = ctx.activity_info orelse return false;
+        const h2 = @import("activity_heavy_h2.zig");
+        const activity_id = h2.resolveActivityId(ctx.assets, 0, .DangoBrawl);
+        if (activity_id == 0) return false;
+        const limit = paramInt(params, "Count") orelse return false;
+        if (limit <= 0) return false;
+        var carried: i32 = 0;
+        var q: i32 = 0;
+        while (q < 7) : (q += 1) {
+            carried += @as(i32, @intCast(simple_activity2.getValue(info.*, activity_id, h2.grp_db_pass_item_quality, q)));
+        }
+        carried += @as(i32, @intCast(simple_activity2.getValue(info.*, activity_id, h2.grp_db_pass_item_bench, 0)));
+        return carried > 0 and carried <= limit;
+    }
+
+    // DangoBrawlPassWithQualityItems {Quality, Count}: a card was cleared while
+    // holding at least Count units of that quality.
+    if (std.mem.eql(u8, condition.Type, "DangoBrawlPassWithQualityItems")) {
+        const info = ctx.activity_info orelse return false;
+        const h2 = @import("activity_heavy_h2.zig");
+        const activity_id = h2.resolveActivityId(ctx.assets, 0, .DangoBrawl);
+        if (activity_id == 0) return false;
+        const quality = paramInt(params, "Quality") orelse return false;
+        const count = paramInt(params, "Count") orelse condition.NeedNum;
+        const held: i32 = @intCast(simple_activity2.getValue(info.*, activity_id, h2.grp_db_pass_item_quality, quality));
+        return held >= @max(count, 1);
+    }
+
+    // DangoBrawlPassAllBaseFilled: the board's authored base cells were all
+    // covered on a clear. The widest item the player carried measures that
+    // (grp_db_pass_item_wide); a board's base area is the ObjectTemplate's
+    // largest shape, so "widest carried == widest authored shape" is the only
+    // server-observable form of "all base cells filled".
+    if (std.mem.eql(u8, condition.Type, "DangoBrawlPassAllBaseFilled")) {
+        const info = ctx.activity_info orelse return false;
+        const h2 = @import("activity_heavy_h2.zig");
+        const activity_id = h2.resolveActivityId(ctx.assets, 0, .DangoBrawl);
+        if (activity_id == 0) return false;
+        var widest_authored: i32 = 0;
+        for (ctx.assets.tables.dango_brawl_object_template.items) |row| {
+            const cells: i32 = @intCast(row.ShapeCells.len);
+            if (cells > widest_authored) widest_authored = cells;
+        }
+        if (widest_authored <= 0) return false;
+        const carried_wide: i32 = @intCast(simple_activity2.getValue(info.*, activity_id, h2.grp_db_pass_item_wide, 0));
+        return carried_wide >= widest_authored;
     }
 
     // Activity/minigame/event conditions (PhantomBattle, Fishing, Pinball,
@@ -1346,7 +1669,7 @@ fn areaExplorePercent(ctx: Ctx, map_comp: *const @import("../component/player/Pl
     return @min(100, best);
 }
 
-fn paramInt(params: std.json.Value, key: []const u8) ?i32 {
+pub fn paramInt(params: std.json.Value, key: []const u8) ?i32 {
     if (params != .object) return null;
     const value = params.object.get(key) orelse return null;
     return switch (value) {

@@ -190,6 +190,13 @@ const EXCLUDED_ACTIVITY = [_]i32{
     106300001, // Survivors (BindSystems SurvivorsRouge)
     108200002, // MotorParkour (BindSystems MotorRacing)
     108500001, // MotorDevelop (BindSystems MotorRacing)
+    // PhantomBattle (Type 52) demonstrates a full card battle protocol: 40
+    // PhantomBattle*Request message types exist but none has a server handler,
+    // so any card click returns InternalError and the task/badge/master rewards
+    // are unreachable. Its per-task rows also have no completion column and the
+    // claim helpers (phantomBattleClaim*) carry no completion gate. Hide the
+    // card until the whole subsystem + completion source are built together.
+    105200001, // PhantomBattle / PhantomArena
     109400001, // PinballActivity (BindSystems Flipper)
 
 };
@@ -345,6 +352,9 @@ pub fn buildActivityDataForConfig(
         .dungeon_comp = env.dungeon_comp,
         .slash_tower_info = if (slash_info) |*info| info else null,
         .tower_info = if (tower_state) |*info| info else null,
+        // Card unlock only (never a reward claim): a quest the server cannot
+        // drive must not hard-lock the card (see condition_eval Ctx field).
+        .unlock_gate_lenient = true,
     };
     return buildEntryForConfig(env, condition_context, collect_info, cfg);
 }
@@ -423,6 +433,8 @@ pub fn onActivityRequest(
         .dungeon_comp = dungeon_comp,
         .slash_tower_info = if (slash_info) |*info| info else null,
         .tower_info = if (tower_state) |*info| info else null,
+        // Card unlock only (never a reward claim): see condition_eval Ctx.
+        .unlock_gate_lenient = true,
     };
 
     const env: ActivityEnv = .{

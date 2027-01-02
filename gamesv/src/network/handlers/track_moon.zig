@@ -109,6 +109,7 @@ pub fn onTrackMoonRoleDataRequest(
 ) !void {
     const ctx = makeCtx(txn, alloc, io, fs, assets, events, basic_comp, inventory_comp, role_comp, weapon_comp, echo_comp, quest_comp, side_quest_comp);
     const team_info = moon_team.loadInfo(alloc.gpa, alloc.arena, fs, basic_comp.player_id) catch MoonTeamInfo{};
+    defer moon_team.deinitInfo(team_info, alloc.gpa);
     var infos: std.ArrayList(pb.EntrustRoleInfo) = .empty;
     for (assets.tables.entrust_role.items) |row| {
         if (!roleUnlocked(ctx, row)) continue;
@@ -328,12 +329,21 @@ pub fn onRoleTrainRequest(
 ) !void {
     const item_txn = @import("../../logic/helpers/item_txn.zig");
     const file_util = @import("../../fs/file_util.zig");
-    _ = .{ io, events, role_comp, weapon_comp, echo_comp, quest_comp, side_quest_comp };
+    _ = .{ io, events, role_comp, weapon_comp, echo_comp };
 
     const row = assets.tables.entrust_role.getDataById(txn.message.RoleId) orelse {
         txn.respond(.{ .ErrorCode = pb.ErrorCode.ErrTrackMoonRoleLocked });
         return;
     };
+    // 12 of the 14 EntrustRole rows carry a UnLockCondition (a
+    // RecallQuestState{State:3} group), and onTrackMoonRoleDataRequest already
+    // hides those roles from the panel until the task is finished. This handler
+    // must enforce the same gate: without it a crafted RoleTrainRequest trains
+    // (and charges a wish for) a role the player never unlocked.
+    if (!roleUnlocked(makeCtx(txn, alloc, io, fs, assets, events, basic_comp, inventory_comp, role_comp, weapon_comp, echo_comp, quest_comp, side_quest_comp), row)) {
+        txn.respond(.{ .ErrorCode = pb.ErrorCode.ErrTrackMoonRoleLocked });
+        return;
+    }
     var curve_row: ?Assets.DataTables.RoleDevelopCurve = null;
     for (assets.tables.role_develop_curve.items) |c| {
         if (c.GroupId == row.ExPropertyCurve and c.TrainType == txn.message.TrainType) {

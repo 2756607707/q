@@ -14,7 +14,7 @@ const DailyResetScheduler = @import("../../logic/schedulers/DailyResetScheduler.
 const daily_progress = @import("../../logic/helpers/daily_progress.zig");
 const PlayerBasicComponent = @import("../../logic/component/player/PlayerBasicComponent.zig");
 
-pub fn onSceneTraceRequest(txn: *Transaction(pb.SceneTraceRequest)) !void {
+pub fn onSceneTraceRequest(txn: *Transaction(pb.JoinSceneNotifyConfirmRequest)) !void {
     const log = std.log.scoped(.scene_trace);
     log.debug("trace id: {d}", .{txn.message.SceneTraceId});
 

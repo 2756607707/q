@@ -65,7 +65,7 @@ fn appendFavoriteMusicIds(arena: std.mem.Allocator, source: []const i32, valid_i
 }
 
 pub fn onGetMusicInfoRequest(
-    txn: *Transaction(pb.GetMusicInfoRequest),
+    txn: *Transaction(pb.PhantomMusicInfoRequest),
     music_comp: *PlayerMusicComponent,
     assets: *const Assets,
     alloc: mem.Alloc,

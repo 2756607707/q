@@ -260,6 +260,11 @@ pub const AbyssInst = @import("tables/AbyssInst.zig");
 pub const AbyssLittleRole = @import("tables/AbyssLittleRole.zig");
 pub const AbyssReward = @import("tables/AbyssReward.zig");
 pub const AbyssRoleLevel = @import("tables/AbyssRoleLevel.zig");
+pub const AbyssItem = @import("tables/AbyssItem.zig");
+pub const AbyssSynthesis = @import("tables/AbyssSynthesis.zig");
+pub const AbyssRoleSlot = @import("tables/AbyssRoleSlot.zig");
+const AbyssRoom = @import("tables/AbyssRoom.zig");
+const AbyssRoute = @import("tables/AbyssRoute.zig");
 pub const ActivityLinkage = @import("tables/ActivityLinkage.zig");
 pub const ActivityQuestConfig = @import("tables/ActivityQuestConfig.zig");
 pub const AdventureTaskChapterV2 = @import("tables/AdventureTaskChapterV2.zig");
@@ -302,6 +307,15 @@ pub const DangoBrawlChallenge = @import("tables/DangoBrawlChallenge.zig");
 pub const DangoBrawlReward = @import("tables/DangoBrawlReward.zig");
 pub const DangoBrawlRole = @import("tables/DangoBrawlRole.zig");
 pub const DangoBrawlScoreReward = @import("tables/DangoBrawlScoreReward.zig");
+pub const DangoBrawlRound = @import("tables/DangoBrawlRound.zig");
+pub const DangoBrawlLevel = @import("tables/DangoBrawlLevel.zig");
+pub const DangoBrawlOpponent = @import("tables/DangoBrawlOpponent.zig");
+pub const DangoBrawlItem = @import("tables/DangoBrawlItem.zig");
+pub const DangoBrawlProGroup = @import("tables/DangoBrawlProGroup.zig");
+pub const DangoBrawlShopEvt = @import("tables/DangoBrawlShopEvt.zig");
+const DangoBrawlObjectTemplate = @import("tables/DangoBrawlObjectTemplate.zig");
+const DangoBrawlShopRefresh = @import("tables/DangoBrawlShopRefresh.zig");
+pub const DangoBrawlItemCompose = @import("tables/DangoBrawlItemCompose.zig");
 pub const DangoMonopoly = @import("tables/DangoMonopoly.zig");
 pub const DangoMonopolyBoard = @import("tables/DangoMonopolyBoard.zig");
 pub const DangoMonopolyGrid = @import("tables/DangoMonopolyGrid.zig");
@@ -335,6 +349,7 @@ pub const FishingDelivery = @import("tables/FishingDelivery.zig");
 pub const FishingPoint = @import("tables/FishingPoint.zig");
 pub const FishingPort = @import("tables/FishingPort.zig");
 pub const FishingShipSkin = @import("tables/FishingShipSkin.zig");
+pub const FishingReputation = @import("tables/FishingReputation.zig");
 pub const FishingTech = @import("tables/FishingTech.zig");
 pub const FishingTechEffect = @import("tables/FishingTechEffect.zig");
 pub const FlagChallengeLevel = @import("tables/FlagChallengeLevel.zig");
@@ -437,6 +452,7 @@ pub const PhotoFightActivityGroup = @import("tables/PhotoFightActivityGroup.zig"
 pub const PhotoFightReward = @import("tables/PhotoFightReward.zig");
 pub const PinballChapterConfig = @import("tables/PinballChapterConfig.zig");
 pub const PinballLevelConfig = @import("tables/PinballLevelConfig.zig");
+pub const PinballRoleConfig = @import("tables/PinballRoleConfig.zig");
 pub const PinballTask = @import("tables/PinballTask.zig");
 pub const PreheatSignRe = @import("tables/PreheatSignRe.zig");
 pub const RacingBetsGroupMatch = @import("tables/RacingBetsGroupMatch.zig");
@@ -642,6 +658,9 @@ pub const CommonParam = struct {
     CalabashExpItemId: i32 = 0,
     MechaExpItemId: i32 = 0,
     MechaSkillPointItemId: i32 = 0,
+    // Sailing reputation exp is the stack count of this item (3.8 client:
+    // FishingModel.GetFishingReputationLevelByItemCount over FishingReputation).
+    FishingSailingExpItemId: i32 = 0,
     MotorExpItemId: i32 = 0,
     MotorcycleSingleStrengthValue: i32 = 0,
     MotorExpMonsterDropDailyLimit: i32 = 0,
@@ -962,6 +981,11 @@ elemental_box_define: Table(ElementalBoxDefine, "Id"),
     abyss_little_role: Table(AbyssLittleRole, "Id"),
     abyss_reward: Table(AbyssReward, "Id"),
     abyss_role_level: Table(AbyssRoleLevel, "Id"),
+    abyss_item: Table(AbyssItem, "Id"),
+    abyss_synthesis: Table(AbyssSynthesis, "Id"),
+    abyss_role_slot: Table(AbyssRoleSlot, "Id"),
+    abyss_room: Table(AbyssRoom, "Id"),
+    abyss_route: Table(AbyssRoute, "Id"),
     activity_linkage: Table(ActivityLinkage, "Id"),
     activity_quest_config: Table(ActivityQuestConfig, "Id"),
     adventure_task_chapter_v2: Table(AdventureTaskChapterV2, "Id"),
@@ -1004,6 +1028,15 @@ elemental_box_define: Table(ElementalBoxDefine, "Id"),
     dango_brawl_reward: Table(DangoBrawlReward, "Id"),
     dango_brawl_role: Table(DangoBrawlRole, "Id"),
     dango_brawl_score_reward: Table(DangoBrawlScoreReward, "Id"),
+    dango_brawl_round: Table(DangoBrawlRound, "Id"),
+    dango_brawl_level: Table(DangoBrawlLevel, "Id"),
+    dango_brawl_opponent: Table(DangoBrawlOpponent, "Id"),
+    dango_brawl_item: Table(DangoBrawlItem, "Id"),
+    dango_brawl_pro_group: Table(DangoBrawlProGroup, "Id"),
+    dango_brawl_shop_evt: Table(DangoBrawlShopEvt, "Id"),
+    dango_brawl_object_template: Table(DangoBrawlObjectTemplate, "Id"),
+    dango_brawl_shop_refresh: Table(DangoBrawlShopRefresh, "Id"),
+    dango_brawl_item_compose: Table(DangoBrawlItemCompose, "Id"),
     dango_monopoly: Table(DangoMonopoly, "ActivityId"),
     dango_monopoly_board: Table(DangoMonopolyBoard, "BoardId"),
     dango_monopoly_dice: Table(DangoMonopolyDice, "DiceNum"),
@@ -1034,6 +1067,7 @@ elemental_box_define: Table(ElementalBoxDefine, "Id"),
     fishing_point: Table(FishingPoint, "Id"),
     fishing_port: Table(FishingPort, "Id"),
     fishing_ship_skin: Table(FishingShipSkin, "Id"),
+    fishing_reputation: Table(FishingReputation, "Level"),
     fishing_tech: Table(FishingTech, "Id"),
     fishing_tech_effect: Table(FishingTechEffect, "Id"),
     flag_challenge_level: Table(FlagChallengeLevel, "Id"),
@@ -1136,6 +1170,7 @@ elemental_box_define: Table(ElementalBoxDefine, "Id"),
     photo_fight_reward: Table(PhotoFightReward, "Id"),
     pinball_chapter_config: Table(PinballChapterConfig, "Id"),
     pinball_level_config: Table(PinballLevelConfig, "Id"),
+    pinball_role_config: Table(PinballRoleConfig, "Id"),
     pinball_task: Table(PinballTask, "Id"),
     preheat_sign_re: Table(PreheatSignRe, "Id"),
     racing_bets_group_match: Table(RacingBetsGroupMatch, "Id"),

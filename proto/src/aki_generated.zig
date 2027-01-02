@@ -31,10 +31,10 @@ pub const AbyssPluginItemInfo = struct {
 };
 pub const AbyssRewardInfo = struct {
     pub const Id_field_number: u32 = 1;
-    pub const CanGetReward_field_number: u32 = 4;
-    pub const CurrentProgress_field_number: u32 = 6;
-    pub const TargetProgress_field_number: u32 = 7;
-    pub const CanUnlock_field_number: u32 = 9;
+    pub const Rewarded_field_number: u32 = 4;
+    pub const Current_field_number: u32 = 6;
+    pub const Target_field_number: u32 = 7;
+    pub const IsFinish_field_number: u32 = 9;
 };
 pub const AddCountItemInfo = struct {
     pub const Id_field_number: u32 = 1;
@@ -2353,11 +2353,11 @@ pub const FloroRanchSubDungeonHistoryData = struct {
 };
 pub const LifePointChallengeData = struct {
     pub const ChallengeId_field_number: u32 = 1;
-    pub const CanGetReward_field_number: u32 = 2;
+    pub const Rewarded_field_number: u32 = 2;
     pub const OpenTime_field_number: u32 = 3;
     pub const RewardId_field_number: u32 = 4;
     pub const EntityConfigId_field_number: u32 = 5;
-    pub const IsPreChallengeState_field_number: u32 = 6;
+    pub const PreChallenged_field_number: u32 = 6;
 };
 pub const LifePointDrawActivityData = struct {
     pub const LifePointChallengeData_field_number: u32 = 1;
@@ -2383,16 +2383,7 @@ pub const TrapDefenseRewardData = struct {
     pub const StartTime_field_number: u32 = 2;
     pub const EndTime_field_number: u32 = 3;
 };
-pub const TrapDefenseLevelData = struct {
-    pub const ChallengeId_field_number: u32 = 1;
-    pub const CanUnlock_field_number: u32 = 2;
-    pub const TargetProgress_field_number: u32 = 3;
-    pub const IsPassed_field_number: u32 = 4;
-    pub const CanGetReward_field_number: u32 = 5;
-    pub const UnlockTime_field_number: u32 = 6;
-    pub const IsLeaved_field_number: u32 = 7;
-    pub const MaxFinishWaveTimes_field_number: u32 = 8;
-};
+pub const TrapDefenseLevelData = TrapDefenseChallengeInfo;
 pub const TrapDefenseBuildingData = struct {
     pub const Id_field_number: u32 = 1;
     pub const Level_field_number: u32 = 2;
@@ -2411,11 +2402,11 @@ pub const TrapDefenseAuxiliaryData = struct {
 };
 pub const LineCrossChallengeData = struct {
     pub const ChallengeId_field_number: u32 = 1;
-    pub const CanGetReward_field_number: u32 = 2;
+    pub const Rewarded_field_number: u32 = 2;
     pub const OpenTime_field_number: u32 = 3;
-    pub const RewardDataId_field_number: u32 = 4;
+    pub const RewardId_field_number: u32 = 4;
     pub const EntityConfigId_field_number: u32 = 5;
-    pub const IsPreChallengeState_field_number: u32 = 6;
+    pub const PreChallenged_field_number: u32 = 6;
 };
 pub const ActivityLineCrossData = struct {
     pub const Challenges_field_number: u32 = 1;
@@ -8853,9 +8844,9 @@ pub const TempFishPointInfo = struct {
 };
 pub const FishingIllustratedRewardInfo = struct {
     pub const Id_field_number: u32 = 1;
-    pub const CurrentProgress_field_number: u32 = 2;
-    pub const TargetProgress_field_number: u32 = 3;
-    pub const HasPassed_field_number: u32 = 4;
+    pub const Current_field_number: u32 = 2;
+    pub const Target_field_number: u32 = 3;
+    pub const IsFinished_field_number: u32 = 4;
     pub const IsTaken_field_number: u32 = 5;
 };
 pub const HandInInfo = struct {

@@ -292,7 +292,7 @@ fn buildCleanPresetList(motor_comp: *PlayerMotorComponent, alloc: mem.Alloc) !pb
     return .{ .Plan = presets };
 }
 
-fn buildEquippedOutlook(motor_comp: *PlayerMotorComponent, alloc: mem.Alloc) !pb.MotorDiyEquippedPb {
+fn buildEquippedOutlook(motor_comp: *PlayerMotorComponent, alloc: mem.Alloc) !pb.MotorOutlookEquippedPb {
     return .{
         .SkinEquipped = motor_comp.info.equipped_skin,
         .StickerEquipped = try intList(alloc.arena, motor_comp.info.equipped_stickers),
@@ -498,7 +498,7 @@ fn freePreset(gpa: std.mem.Allocator, preset: MotorInfo.Preset) void {
     if (preset.decorations.len != 0) gpa.free(preset.decorations);
 }
 
-fn makePreset(gpa: std.mem.Allocator, id: i32, name: []const u8, equipped: pb.MotorDiyEquippedPb, fallback_skin: i32) !MotorInfo.Preset {
+fn makePreset(gpa: std.mem.Allocator, id: i32, name: []const u8, equipped: pb.MotorOutlookEquippedPb, fallback_skin: i32) !MotorInfo.Preset {
     return .{
         .id = id,
         .name = try gpa.dupe(u8, name),
@@ -509,15 +509,15 @@ fn makePreset(gpa: std.mem.Allocator, id: i32, name: []const u8, equipped: pb.Mo
     };
 }
 
-fn buildMotorDiy(motor_comp: *PlayerMotorComponent, alloc: mem.Alloc) !pb.MotorDiyPb {
+fn buildMotorDiy(motor_comp: *PlayerMotorComponent, alloc: mem.Alloc) !pb.MotorOutlookPb {
     return .{
-        .MotorDiyOnwer = .{
+        .MotorOutlookOwned = .{
             .SkinOwned = try intList(alloc.arena, motor_comp.info.owned_skins),
-            .StickerOnwed = try intList(alloc.arena, motor_comp.info.owned_stickers),
+            .StickerOwned = try intList(alloc.arena, motor_comp.info.owned_stickers),
             .DecorationsOwned = try intList(alloc.arena, motor_comp.info.owned_decorations),
             .FrameOwned = try intList(alloc.arena, motor_comp.info.owned_frames),
         },
-        .MotorDiyEquipped = .{
+        .MotorOutlookEquipped = .{
             .SkinEquipped = motor_comp.info.equipped_skin,
             .StickerEquipped = try intList(alloc.arena, motor_comp.info.equipped_stickers),
             .DecorationsEquipped = try intList(alloc.arena, motor_comp.info.equipped_decorations),
@@ -673,7 +673,7 @@ pub fn onMotorInfoRequest(
 }
 
 pub fn onMotorDiyInfoRequest(
-    txn: *Transaction(pb.MotorDiyInfoRequest),
+    txn: *Transaction(pb.MotorOutlookInfoRequest),
     alloc: mem.Alloc,
     motor_comp: *PlayerMotorComponent,
     io: std.Io,
@@ -688,7 +688,7 @@ pub fn onMotorDiyInfoRequest(
 
     txn.respond(.{
         .ErrorCode = .Success,
-        .MotorDiy = try buildMotorDiy(motor_comp, alloc),
+        .MotorOutlook = try buildMotorDiy(motor_comp, alloc),
     });
 }
 
@@ -846,7 +846,7 @@ pub fn onVehicleChangePassengerRequest(
 }
 
 pub fn RemoveRideSharingPassengerRequest(
-    txn: *Transaction(pb.RemoveRideSharingPassengerRequest),
+    txn: *Transaction(pb.VehicleRemovePassengerRequest),
     alloc: mem.Alloc,
     fs: *FileSystem,
     player_id: PlayerID,
@@ -1152,7 +1152,7 @@ pub fn onMotorUseSkinRequest(
     try replaceList(alloc.gpa, &motor_comp.info.equipped_decorations, decorations);
     try motor_comp.save(fs, alloc.arena);
     try txn.conn.push(alloc.gpa, io, pb.MotorOutlookEquippedChangeNotify{
-        .MotorDiyEquipped = try buildEquippedOutlook(motor_comp, alloc),
+        .MotorOutlookEquipped = try buildEquippedOutlook(motor_comp, alloc),
     });
     if (try updateMotorOutlookEntity(alloc, fs, scene, assets, motor_comp)) |entity| {
         if (previous_frame != frame) {
@@ -1169,7 +1169,7 @@ pub fn onMotorUseSkinRequest(
         } else {
             try txn.conn.push(alloc.gpa, io, pb.EntityMotorOutlookChangeNotify{
                 .EntityId = entity.net_id,
-                .MotorDiyEquipped = try buildEquippedOutlook(motor_comp, alloc),
+                .MotorOutlookEquipped = try buildEquippedOutlook(motor_comp, alloc),
             });
         }
     }
@@ -1219,7 +1219,7 @@ pub fn onMotorChangeOutlookRequest(
     motor_comp.info.equipped_frame = frame;
     try motor_comp.save(fs, alloc.arena);
     try txn.conn.push(alloc.gpa, io, pb.MotorOutlookEquippedChangeNotify{
-        .MotorDiyEquipped = try buildEquippedOutlook(motor_comp, alloc),
+        .MotorOutlookEquipped = try buildEquippedOutlook(motor_comp, alloc),
     });
     if (try updateMotorOutlookEntity(alloc, fs, scene, assets, motor_comp)) |entity| {
         if (previous_frame != frame) {
@@ -1236,7 +1236,7 @@ pub fn onMotorChangeOutlookRequest(
         } else {
             try txn.conn.push(alloc.gpa, io, pb.EntityMotorOutlookChangeNotify{
                 .EntityId = entity.net_id,
-                .MotorDiyEquipped = try buildEquippedOutlook(motor_comp, alloc),
+                .MotorOutlookEquipped = try buildEquippedOutlook(motor_comp, alloc),
             });
         }
     }

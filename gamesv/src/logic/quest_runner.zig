@@ -35,6 +35,7 @@ const daily_progress = @import("helpers/daily_progress.zig");
 const AchievementInfo = @import("../fs/AchievementInfo.zig");
 const BuildingInfo = @import("../fs/BuildingInfo.zig");
 const moon_building = @import("helpers/moon_building.zig");
+const moon_chasing = @import("helpers/moon_chasing.zig");
 
 const FileSystem = common.FileSystem;
 const log = std.log.scoped(.quest);
@@ -534,16 +535,46 @@ fn pushBehaviorTreeDelete(ctx: Ctx, quest_id: i32) !void {
 // be served once that activity returns. The snapshot below therefore reports
 // "unavailable" and the push stays a no-op instead of inventing a message.
 fn moonChasingTeamSnapshot(ctx: Ctx) ?std.ArrayList(i32) {
-    _ = ctx;
-    return null;
+    const side = ctx.side_quest_comp orelse return null;
+    const building = moon_building.readInfo(ctx.alloc.arena, ctx.fs, ctx.qc.player_id);
+    return moon_chasing.collectOwnedIds(
+        ctx.alloc.arena,
+        ctx.assets,
+        ctx.basic_comp,
+        ctx.qc,
+        side,
+        if (building) |b| &b else null,
+    ) catch null;
 }
 
 /// Pushes the delta between `before_opt` and now. Passing the snapshot itself
 /// means one call site reads "took a snapshot, then changed state, then pushed";
 /// a null snapshot (see above) makes this a no-op.
 fn pushMoonChasingTeamUnlocks(ctx: Ctx, before_opt: ?[]const i32) void {
-    _ = ctx;
-    _ = before_opt;
+    const before = before_opt orelse return;
+    const side = ctx.side_quest_comp orelse return;
+    const building = moon_building.readInfo(ctx.alloc.arena, ctx.fs, ctx.qc.player_id);
+    // 4.0 has no Act23338. The unlock still has to reach the client: the
+    // `TrackMoonConditionNotify{TrackMoonConditionType.TrackMoonRole}` push is
+    // the activity's own "role conditions changed, re-read the role list"
+    // signal - TrackMoonRolePropChangeNotify carries the trained values, and
+    // the role-data reply (27096/25752) is the only place ownership is spelled
+    // out. Role-training already sends both (handlers/track_moon.zig:454-459)
+    // after a train, so reusing them here keeps one wire shape for "the role
+    // set moved". Nothing is sent when no team just unlocked, so a quest that
+    // touches no gated row stays silent.
+    moon_chasing.pushUnlockedTeams(
+        ctx.conn,
+        ctx.alloc.gpa,
+        ctx.io,
+        ctx.assets,
+        ctx.basic_comp,
+        ctx.qc,
+        side,
+        if (building) |b| &b else null,
+        null,
+        before,
+    );
 }
 
 fn pushQuestAccept(ctx: Ctx, quest_id: i32) !void {

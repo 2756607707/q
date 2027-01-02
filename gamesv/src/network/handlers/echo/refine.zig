@@ -78,7 +78,7 @@ pub fn onPhantomRefiningRequest(
 }
 
 pub fn onCalabashBatchRefiningRequest(
-    txn: *Transaction(pb.CalabashBatchRefiningRequest),
+    txn: *Transaction(pb.PhantomBatchRefiningRequest),
     alloc: mem.Alloc,
     fs: *FileSystem,
     assets: *const Assets,

@@ -10,7 +10,7 @@ const PlayerBasicComponent = @import("../../logic/component/player/PlayerBasicCo
 const PlayerRoleComponent = @import("../../logic/component/player/PlayerRoleComponent.zig");
 const FileSystem = common.FileSystem;
 
-pub fn onPlayerHeadDataRequest(txn: *Transaction(pb.PlayerHeadDataRequest), assets: *const Assets, alloc: mem.Alloc) !void {
+pub fn onPlayerHeadRequest(txn: *Transaction(pb.PlayerHeadRequest), assets: *const Assets, alloc: mem.Alloc) !void {
     var ids: std.ArrayList(i32) = .empty;
     try ids.ensureTotalCapacity(alloc.arena, assets.tables.player_head_re.items.len);
 
@@ -19,24 +19,24 @@ pub fn onPlayerHeadDataRequest(txn: *Transaction(pb.PlayerHeadDataRequest), asse
     }
 
     txn.respond(.{
-        .PlayerHeadDataIds = ids,
+        .PlayerHeadIds = ids,
     });
 }
 
-pub fn onPlayerTitleDataRequest(txn: *Transaction(pb.PlayerTitleDataRequest), assets: *const Assets, alloc: mem.Alloc) !void {
-    var title_data: std.ArrayList(pb.PlayerTitleData) = .empty;
+pub fn onPlayerTitleRequest(txn: *Transaction(pb.PlayerTitleRequest), assets: *const Assets, alloc: mem.Alloc) !void {
+    var title_data: std.ArrayList(pb.PlayerTitleInfo) = .empty;
     try title_data.ensureTotalCapacity(alloc.arena, assets.tables.player_title.items.len);
 
     for (assets.tables.player_title.items) |title| {
         title_data.appendAssumeCapacity(.{
             .PlayerTitleId = title.Id,
             .IsUnlock = true,
-            .StarLevel = 1,
+            .ExtraInfo = 0,
         });
     }
 
     txn.respond(.{
-        .PlayerTitleData = title_data,
+        .PlayerTitleInfo = title_data,
         .ErrorCode = .Success,
     });
 }

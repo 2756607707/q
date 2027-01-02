@@ -420,18 +420,40 @@ pub fn buildInfoPb(ctx: *const Context, now: i64) !pb.LivenessInfo {
     };
 }
 
+/// The liveness counter alone moved (a task paid its points). 4.0 has
+/// `LivenessCountUpdateNotify` (17062) carrying exactly `LivenessCount`, so a
+/// count-only change does not need to re-send the whole panel.
 pub fn pushUpdate(ctx: *const Context, now: i64) void {
-    _ = ctx;
     _ = now;
+    ctx.conn.push(ctx.alloc.gpa, ctx.io, pb.LivenessCountUpdateNotify{
+        .LivenessCount = ctx.liveness_comp.info.liveness_count,
+    }) catch |err| {
+        log.err("failed to push liveness count: {t}", .{err});
+    };
 }
 
 pub fn pushCount(ctx: *const Context) void {
-    _ = ctx;
+    ctx.conn.push(ctx.alloc.gpa, ctx.io, pb.LivenessCountUpdateNotify{
+        .LivenessCount = ctx.liveness_comp.info.liveness_count,
+    }) catch |err| {
+        log.err("failed to push liveness count: {t}", .{err});
+    };
 }
 
+/// The whole panel after a daily reset: task list, taken flags, milestone
+/// state and the new `DayEnd`. `LivenessRefreshNotify` (15025) carries a
+/// complete `LivenessInfo`, which is what a reset invalidates. Callers that
+/// lack the inventory/quest/echo components send `pushCount` directly instead.
 pub fn pushFullData(ctx: *const Context, now: i64) void {
-    _ = ctx;
-    _ = now;
+    const info = buildInfoPb(ctx, now) catch |err| {
+        log.err("failed to build liveness panel for reset push: {t}", .{err});
+        return;
+    };
+    ctx.conn.push(ctx.alloc.gpa, ctx.io, pb.LivenessRefreshNotify{
+        .LivenessInfo = info,
+    }) catch |err| {
+        log.err("failed to push liveness refresh: {t}", .{err});
+    };
 }
 
 pub fn prepareTaskClaim(ctx: *const Context, ids: []const i32) !TaskClaimResult {

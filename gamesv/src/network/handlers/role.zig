@@ -661,15 +661,15 @@ fn toClientRoleInfo(info: *const RoleInfo, arena: std.mem.Allocator, id: i32) !p
 }
 
 pub fn onRobotRolePropRequest(
-    txn: *Transaction(pb.RobotRolePropRequest),
+    txn: *Transaction(pb.RolePropRequest),
     alloc: mem.Alloc,
     role_comp: *PlayerRoleComponent,
 ) !void {
-    var prop_list: std.ArrayList(pb.RobotRoleInfo) = .empty;
+    var prop_list: std.ArrayList(pb.RolePropInfo) = .empty;
 
     for (txn.message.RoleIds.items) |role_id| {
         const role = role_comp.role_map.get(role_id) orelse continue;
-        var prop: pb.RobotRoleInfo = .{ .RoleId = role_id };
+        var prop: pb.RolePropInfo = .{ .RoleId = role_id };
 
         try prop.BaseProp.ensureTotalCapacity(alloc.arena, role.base_prop.len);
         for (role.base_prop, 0..) |value, key| {
@@ -686,7 +686,7 @@ pub fn onRobotRolePropRequest(
 
     txn.respond(.{
         .Error = .Success,
-        .RobotRoleInfo = prop_list,
+        .RoleProps = prop_list,
     });
 }
 

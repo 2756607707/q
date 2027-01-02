@@ -32,6 +32,34 @@ fn rewardTargetProgress(assets: *const Assets, condition_group_id: i32) i32 {
     return 1;
 }
 
+// The handbook row renders "Current/Target" (FishingHandBookRewardItem.Refresh)
+// and every shipped FishingIllustratedReward group is a single condition whose
+// NeedNum is the real target (rep level 3/6/9/12, N fish discovered). So
+// `Current` has to be that condition's own counter - the reputation level or
+// the discovered-fish count - not a 0/1 "met" flag, or every row reads "0/1".
+fn rewardCurrentProgress(ctx: condition_eval.Ctx, condition_group_id: i32) i32 {
+    const group = ctx.assets.tables.condition_group.getDataById(condition_group_id) orelse return 0;
+    if (group.Relation != 0 or group.GroupId.len != 1) return 0;
+    const condition_id = group.GroupId[0];
+    const condition = ctx.assets.tables.condition.getDataById(condition_id) orelse return 0;
+    const h1 = @import("../../logic/helpers/activity_heavy_h1_logic.zig");
+    if (std.mem.eql(u8, condition.Type, "FishingReputationLevel")) {
+        // The authored target is a LEVEL, so the displayed counter is the level.
+        const count = h1.fishingReputationCount(ctx.assets, ctx.inventory_comp);
+        return h1.fishingReputationLevelByCount(ctx.assets, count);
+    }
+    if (std.mem.eql(u8, condition.Type, "FishingIllustrated")) {
+        const params = condition.LimitParams;
+        const category = condition_eval.paramInt(params, "Category") orelse -1;
+        const cup = condition_eval.paramInt(params, "Cup") orelse -1;
+        const info = ctx.activity_info orelse return 0;
+        return h1.fishingIllustratedDiscovered(ctx.assets, info.*, category, cup);
+    }
+    // Anything else keeps the coarse "met or not" reading.
+    if (conditionSatisfied(ctx, condition_id)) return @max(condition.NeedNum, 1);
+    return 0;
+}
+
 pub fn onFishingDataRequest(
     txn: *Transaction(pb.FishingInfoRequest),
     alloc: mem.Alloc,
@@ -129,12 +157,36 @@ pub fn onFishingDataRequest(
 
     var rewarded: std.ArrayList(pb.FishingIllustratedRewardInfo) = .empty;
     for (assets.tables.fishing_illustrated_reward.items) |reward| {
+        const finished = reward.ConditionGroup <= 0 or condition_eval.evaluateGroup(ctx, reward.ConditionGroup);
+        const taken = simple2.getValue(progress, act_id, h1.group_illustrated_claimed, reward.Id) > 0;
         try rewarded.append(alloc.arena, .{
             .Id = reward.Id,
-            .CurrentProgress = 0,
-            .TargetProgress = rewardTargetProgress(assets, reward.ConditionGroup),
-            .HasPassed = false,
-            .IsTaken = false,
+            .Current = rewardCurrentProgress(ctx, reward.ConditionGroup),
+            .Target = rewardTargetProgress(assets, reward.ConditionGroup),
+            .IsFinished = finished,
+            .IsTaken = taken,
+        });
+    }
+
+    // The handbook list is the only source the client has for its species
+    // grid: without it every one of the 72 fish renders as uncaught. Size
+    // bounds come from the authored SizeWeight bands (first band's min, last
+    // band's max).
+    var illustrated: std.ArrayList(pb.OneFishingIllustratedData) = .empty;
+    for (assets.tables.fishing_item.items) |fish_row| {
+        const discovered = simple2.getValue(progress, act_id, h1.group_illustrated_discovered, fish_row.Id) > 0;
+        if (!discovered) continue;
+        var min_size: i32 = 0;
+        var max_size: i32 = 0;
+        for (fish_row.SizeWeight) |band| {
+            if (band.ArrayInt.len < 3) continue;
+            if (min_size == 0 or band.ArrayInt[0] < min_size) min_size = band.ArrayInt[0];
+            if (band.ArrayInt[1] > max_size) max_size = band.ArrayInt[1];
+        }
+        try illustrated.append(alloc.arena, .{
+            .Id = fish_row.Id,
+            .MaxSize = max_size,
+            .MinSize = min_size,
         });
     }
 
@@ -151,7 +203,7 @@ pub fn onFishingDataRequest(
             .LastPortId = port_id,
         },
         .IllustratedInfo = .{
-            .IllustratedList = .empty,
+            .IllustratedList = illustrated,
             .RewardedId = rewarded,
             .UnlockDetections = .empty,
         },
@@ -648,3 +700,27 @@ pub fn onFishingPointInfoRequest(
     txn.respond(.{ .ErrorCode = r.code, .FishPointInfo = r.point });
 }
 
+
+pub fn onFishingSkillBombRequest(
+    txn: *Transaction(pb.FishingSkillBombRequest),
+    alloc: mem.Alloc,
+    io: std.Io,
+    fs: *common.FileSystem,
+    assets: *const Assets,
+    events: *@import("../../logic/EventQueue.zig"),
+    basic_comp: *PlayerBasicComponent,
+    inventory_comp: *PlayerInventoryComponent,
+    role_comp: *@import("../../logic/component/player/PlayerRoleComponent.zig"),
+    weapon_comp: *@import("../../logic/component/player/PlayerWeaponComponent.zig"),
+    echo_comp: *PlayerEchoComponent,
+    quest_comp: *const PlayerQuestComponent,
+    side_quest_comp: *const PlayerSideQuestComponent,
+) !void {
+    const ctx = makeActionCtx(txn, alloc, io, fs, assets, events, basic_comp, inventory_comp, role_comp, weapon_comp, echo_comp, quest_comp, side_quest_comp);
+    const h1 = @import("../../logic/helpers/activity_heavy_h1_logic.zig");
+    const r = h1.fishingBombSkill(ctx, txn.message.ItemId) catch |err| blk: {
+        std.log.scoped(.fishing).err("bomb skill failed: {t}", .{err});
+        break :blk h1.BombResult{ .code = pb.ErrorCode.InternalError, .items = std.ArrayList(pb.FishingItemInfo).empty };
+    };
+    txn.respond(.{ .ErrorCode = r.code, .Items = r.items });
+}

@@ -174,7 +174,7 @@ fn cloneDungeonInfo(gpa: std.mem.Allocator, src: *const DungeonInfo) !DungeonInf
 }
 
 pub fn onExchangeRewardRequest(
-    txn: *Transaction(pb.ExchangeRewardRequest),
+    txn: *Transaction(pb.ExchangeRewardInfoRequest),
     alloc: mem.Alloc,
     io: std.Io,
     fs: *FileSystem,
@@ -224,8 +224,8 @@ pub fn onExchangeRewardRequest(
     }
 
     txn.respond(.{
-        .ExchangeShareData = share_entries,
-        .ExchangeRewardData = reward_entries,
+        .SharedDict = share_entries,
+        .ExchangeRewardDict = reward_entries,
     });
 
     var enter_infos: std.ArrayList(pb.InstEnterInfoPb) = .empty;

@@ -105,17 +105,17 @@ fn codeMaxLen(assets: *const Assets) usize {
     return if (configured > 0) @intCast(configured) else 30;
 }
 
-fn configFromPb(arena: std.mem.Allocator, src: pb.PhantomManageConfig) !EchoManageConfig.Config {
-    var rules = try arena.alloc(EchoManageConfig.Rule, src.PhantomRule.items.len);
-    for (src.PhantomRule.items, 0..) |rule, i| {
+fn configFromPb(arena: std.mem.Allocator, src: pb.OnePhantomSetting) !EchoManageConfig.Config {
+    var rules = try arena.alloc(EchoManageConfig.Rule, src.RuleList.items.len);
+    for (src.RuleList.items, 0..) |rule, i| {
         rules[i] = .{
-            .RuleId = rule.RuleId,
-            .ValueList = try arena.dupe(i32, rule.ValueList.items),
+            .RuleId = rule.FilterRuleId,
+            .ValueList = try arena.dupe(i32, rule.IdList.items),
         };
     }
     return .{
         .Index = src.Index,
-        .IsOn = src.IsOn,
+        .IsOn = src.On,
         .Name = try arena.dupe(u8, src.Name),
         .PhantomRule = rules,
     };
@@ -137,32 +137,32 @@ fn copyConfig(arena: std.mem.Allocator, src: EchoManageConfig.Config) !EchoManag
     };
 }
 
-fn configToPb(cfg: EchoManageConfig.Config, arena: std.mem.Allocator) !pb.PhantomManageConfig {
-    var rules: std.ArrayList(pb.PhantomRuleMap) = .empty;
+fn configToPb(cfg: EchoManageConfig.Config, arena: std.mem.Allocator) !pb.OnePhantomSetting {
+    var rules: std.ArrayList(pb.OneItemFilterRule) = .empty;
     for (cfg.PhantomRule) |rule| {
         var values: std.ArrayList(i32) = .empty;
         try values.appendSlice(arena, rule.ValueList);
         try rules.append(arena, .{
-            .RuleId = rule.RuleId,
-            .ValueList = values,
+            .FilterRuleId = rule.RuleId,
+            .IdList = values,
         });
     }
     return .{
         .Index = cfg.Index,
-        .IsOn = cfg.IsOn,
+        .On = cfg.IsOn,
         .Name = try arena.dupe(u8, cfg.Name),
-        .PhantomRule = rules,
+        .RuleList = rules,
     };
 }
 
-fn rulesValid(arena: std.mem.Allocator, cfg: pb.PhantomManageConfig, max_rules: usize) bool {
+fn rulesValid(arena: std.mem.Allocator, cfg: pb.OnePhantomSetting, max_rules: usize) bool {
     _ = arena;
-    if (cfg.PhantomRule.items.len > max_rules) return false;
+    if (cfg.RuleList.items.len > max_rules) return false;
     return true;
 }
 
 pub fn onPhantomManageConfigRequest(
-    txn: *Transaction(pb.PhantomManageConfigRequest),
+    txn: *Transaction(pb.PhantomSettingRequest),
     alloc: mem.Alloc,
     fs: *FileSystem,
     assets: *const Assets,
@@ -187,8 +187,8 @@ pub fn onPhantomManageConfigRequest(
         };
     }
 
-    var auto_lock: std.ArrayList(pb.PhantomManageConfig) = .empty;
-    var auto_disuse: std.ArrayList(pb.PhantomManageConfig) = .empty;
+    var auto_lock: std.ArrayList(pb.OnePhantomSetting) = .empty;
+    var auto_disuse: std.ArrayList(pb.OnePhantomSetting) = .empty;
     for (info.auto_lock) |cfg| {
         try auto_lock.append(alloc.arena, try configToPb(cfg, alloc.arena));
     }
@@ -196,8 +196,8 @@ pub fn onPhantomManageConfigRequest(
         try auto_disuse.append(alloc.arena, try configToPb(cfg, alloc.arena));
     }
     txn.respond(.{
-        .AutoLock = auto_lock,
-        .AutoDisuse = auto_disuse,
+        .AutoLockSettings = auto_lock,
+        .AutoDisuseSettings = auto_disuse,
     });
 }
 
@@ -254,7 +254,7 @@ pub fn onPhantomSettingBatchUpdateRequest(
 }
 
 pub fn onPhantomManageConfigUpdateRequest(
-    txn: *Transaction(pb.PhantomManageConfigUpdateRequest),
+    txn: *Transaction(pb.PhantomSettingUpdateRequest),
     alloc: mem.Alloc,
     fs: *FileSystem,
     assets: *const Assets,
@@ -267,7 +267,7 @@ pub fn onPhantomManageConfigUpdateRequest(
     };
     const max_rules = maxSettingRuleCount(assets);
     const max_name_len = maxSettingNameLen(assets);
-    if (setting.PhantomRule.items.len > max_rules or setting.Name.len > max_name_len) {
+    if (setting.RuleList.items.len > max_rules or setting.Name.len > max_name_len) {
         txn.respond(.{ .ErrorCode = .ErrPhantomRuleCount });
         return;
     }

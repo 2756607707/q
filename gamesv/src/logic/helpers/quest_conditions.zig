@@ -927,6 +927,30 @@ fn evalCheckDungeonFinish(ctx: Ctx, cond: std.json.Value) Result {
     return satisfiedIf((count > 0) == want_finished);
 }
 
+// CheckDangoCultivationProgress {CheckType: CountDangoOverTargetLevel
+// {Type, TargetNumber, TargetLevel}} asks whether at least TargetNumber
+// DangoAbyss little roles have been trained to TargetLevel. That is the same
+// question the Condition table spells as AbyssLittleRoleLevel {NeedNum, Level}
+// — both read the Abyss activity ledger's per-role level group (5123) — so
+// this branch delegates to the same counter instead of re-deriving it.
+//
+// The 221800001 (团子深渊) tree gates its whole middle section on it
+// (node 20: 1 role @2, node 94: 3 @4, node 98: 5 @10). Without a branch here
+// those nodes could never advance, which is one of the two locks on that tree.
+fn evalCheckDangoCultivationProgress(ctx: Ctx, cond: std.json.Value) Result {
+    const info = ctx.activity_info orelse return .pending;
+    const check = quest_vars.field(cond, "CheckType");
+    const h2 = @import("activity_heavy_h2.zig");
+    const activity_id = h2.resolveActivityId(ctx.assets, 0, .Abyss);
+    if (activity_id == 0) return .pending;
+    // TargetLevel is the authored stair; a row that omits it can never be met.
+    const need_level = std.math.cast(i32, quest_vars.intField(check, "TargetLevel", 0)) orelse return .pending;
+    if (need_level <= 0) return .pending;
+    const need_count = std.math.cast(i32, quest_vars.intField(check, "TargetNumber", 1)) orelse 1;
+    const reached = h2.abyssRoleCountAtLeast(info.*, ctx.assets, activity_id, need_level);
+    return satisfiedIf(reached >= @max(need_count, 1));
+}
+
 fn evalCheckLevelPlay(ctx: Ctx, cond: std.json.Value) Result {
     const ids = quest_vars.asArray(quest_vars.field(cond, "LevelPlayIds")) orelse return .unsupported;
     const required = quest_vars.intField(cond, "CompleteNumber", 1);
@@ -1753,6 +1777,7 @@ if (eql(ctype, "CheckTreasureBeenClaimed")) {
 if (eql(ctype, "CheckEntitesExist")) return evalCheckEntitiesExist(ctx, cond);
 if (eql(ctype, "CheckChildQuestFinished")) return evalCheckChildQuestFinished(ctx, cond);
 if (eql(ctype, "CheckDungeonFinish")) return evalCheckDungeonFinish(ctx, cond);
+if (eql(ctype, "CheckDangoCultivationProgress")) return evalCheckDangoCultivationProgress(ctx, cond);
 if (eql(ctype, "HourToHour")) return evalHourToHour(ctx, cond);
 if (eql(ctype, "CompareTimePeriod")) return evalCompareTimePeriod(ctx, cond);
 if (eql(ctype, "CheckPlayerGender")) return evalCheckPlayerGender(ctx, cond);

@@ -60,10 +60,10 @@ pub const AbyssPluginItemInfo = struct {
 pub const AbyssRewardInfo = struct {
     pub const default: @This() = .{};
     Id: i32 = 0,
-    CanGetReward: bool = false,
-    CurrentProgress: i32 = 0,
-    TargetProgress: i32 = 0,
-    CanUnlock: bool = false,
+    Rewarded: bool = false,
+    Current: i32 = 0,
+    Target: i32 = 0,
+    IsFinish: bool = false,
 };
 pub const DoubleDropFrom = enum(i32) {
     pub const default: @This() = @field(@This(), std.meta.fieldNames(@This())[0]);
@@ -8816,11 +8816,11 @@ pub const FloroRanchSubDungeonHistoryData = struct {
 pub const LifePointChallengeData = struct {
     pub const default: @This() = .{};
     ChallengeId: i32 = 0,
-    CanGetReward: bool = false,
+    Rewarded: bool = false,
     OpenTime: i64 = 0,
     RewardId: i32 = 0,
     EntityConfigId: i32 = 0,
-    IsPreChallengeState: bool = false,
+    PreChallenged: bool = false,
 };
 pub const LifePointDrawActivityData = struct {
     pub const default: @This() = .{};
@@ -8849,17 +8849,7 @@ pub const TrapDefenseRewardData = struct {
     StartTime: i64 = 0,
     EndTime: i64 = 0,
 };
-pub const TrapDefenseLevelData = struct {
-    pub const default: @This() = .{};
-    ChallengeId: i32 = 0,
-    CanUnlock: bool = false,
-    TargetProgress: std.ArrayList(i32) = .empty,
-    IsPassed: bool = false,
-    CanGetReward: bool = false,
-    UnlockTime: i64 = 0,
-    IsLeaved: bool = false,
-    MaxFinishWaveTimes: i32 = 0,
-};
+pub const TrapDefenseLevelData = TrapDefenseChallengeInfo;
 pub const TrapDefenseBuildingData = struct {
     pub const default: @This() = .{};
     Id: i32 = 0,
@@ -8881,11 +8871,11 @@ pub const TrapDefenseAuxiliaryData = struct {
 pub const LineCrossChallengeData = struct {
     pub const default: @This() = .{};
     ChallengeId: i32 = 0,
-    CanGetReward: bool = false,
+    Rewarded: bool = false,
     OpenTime: i64 = 0,
-    RewardDataId: i32 = 0,
+    RewardId: i32 = 0,
     EntityConfigId: i32 = 0,
-    IsPreChallengeState: bool = false,
+    PreChallenged: bool = false,
 };
 pub const ActivityLineCrossData = struct {
     pub const default: @This() = .{};
@@ -13391,7 +13381,7 @@ pub const MotorChangeOutlookResponse = struct {
 };
 pub const MotorOutlookCreatePresetRequest = struct {
     pub const default: @This() = .{};
-    Preset: ?MotorDiyEquippedPb = null,
+    Preset: ?MotorOutlookEquippedPb = null,
     name: []const u8 = "",
 };
 pub const MotorOutlookCreatePresetResponse = struct {
@@ -13419,13 +13409,13 @@ pub const MotorOutlookEditPresetResponse = struct {
 };
 pub const MotorOutlookEquippedChangeNotify = struct {
     pub const default: @This() = .{};
-    MotorDiyEquipped: ?MotorDiyEquippedPb = null,
-    LatestMotorSkinSuit: std.ArrayList(MotorDiyEquippedPb) = .empty,
+    MotorOutlookEquipped: ?MotorOutlookEquippedPb = null,
+    LatestMotorSkinSuit: std.ArrayList(MotorOutlookEquippedPb) = .empty,
 };
 pub const EntityMotorOutlookChangeNotify = struct {
     pub const default: @This() = .{};
     EntityId: i64 = 0,
-    MotorDiyEquipped: ?MotorDiyEquippedPb = null,
+    MotorOutlookEquipped: ?MotorOutlookEquippedPb = null,
 };
 pub const MotorOutlookRegionInfoNotify = struct {
     pub const default: @This() = .{};
@@ -13465,7 +13455,7 @@ pub const MotorOutlookPlayerPresetPb = struct {
 };
 pub const MotorOutlookPresetPlanPb = struct {
     pub const default: @This() = .{};
-    Preset: ?MotorDiyEquippedPb = null,
+    Preset: ?MotorOutlookEquippedPb = null,
     Mame: []const u8 = "",
     Id: i32 = 0,
 };
@@ -16462,9 +16452,9 @@ pub const TempFishPointInfo = struct {
 pub const FishingIllustratedRewardInfo = struct {
     pub const default: @This() = .{};
     Id: i32 = 0,
-    CurrentProgress: i32 = 0,
-    TargetProgress: i32 = 0,
-    HasPassed: bool = false,
+    Current: i32 = 0,
+    Target: i32 = 0,
+    IsFinished: bool = false,
     IsTaken: bool = false,
 };
 pub const HandInInfo = struct {
@@ -18156,7 +18146,7 @@ pub const PhantomManageConfigUpdateResponse = struct {
 };
 pub const PhantomSettingInfo = struct {
     pub const default: @This() = .{};
-    Setting: ?PhantomManageConfig = null,
+    Setting: ?OnePhantomSetting = null,
     SettingType: ?PhantomSettingType = null,
 };
 pub const PhantomSettingBatchUpdateRequest = struct {

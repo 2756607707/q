@@ -270,7 +270,17 @@ pub fn save(comp: *PlayerDungeonComponent, fs: *FileSystem, arena: Allocator) !v
 pub fn joinScene(comp: *PlayerDungeonComponent, fs: *FileSystem, arena: Allocator, id: i32, inst_type: i32) !void {
     const prev = comp.info;
     errdefer comp.info = prev;
-    if (inst_type == 2) {
+    // `InstType 6` is a `Dungeon`-tree instance that carries no settlement: every
+    // one of its 33 rows (and all 9 the StoryPlan references) has a `InstType 2`
+    // twin whose SubLevels/BornPosition/InstSubType/SettleButtonType/Entrance
+    // fields are byte-identical - only `InstType` differs. It is therefore a
+    // real instanced level, not a big-world scene, and it must keep the run
+    // bookkeeping the clear path depends on: `recordClear`'s first guard is
+    // `id == current_instance_id`, so clearing the id makes a type-6 FinishDungeon
+    // step unreachable no matter how the route is authored. Settlement and
+    // rewards stay gated on `InstType == 2` at their own sites (dungeon40.zig
+    // 404/589/830), which is where the "no settlement variant" belongs.
+    if (inst_type == 2 or inst_type == 6) {
         if (prev.current_instance_id != id or prev.run_id <= 0) {
             comp.info.current_instance_id = id;
             comp.info.run_id = @max(prev.run_id, 0) + 1;
@@ -281,7 +291,7 @@ pub fn joinScene(comp: *PlayerDungeonComponent, fs: *FileSystem, arena: Allocato
     }
     if (prev.current_instance_id != comp.info.current_instance_id or prev.run_id != comp.info.run_id or
         prev.origin_instance_id != comp.info.origin_instance_id) try comp.save(fs, arena);
-    if (inst_type == 2) comp.retreated_instance_id = 0;
+    if (inst_type == 2 or inst_type == 6) comp.retreated_instance_id = 0;
     comp.pending_teleport_instance_id = 0;
 }
 

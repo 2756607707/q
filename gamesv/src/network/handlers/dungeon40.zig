@@ -16,6 +16,7 @@ const PlayerResetComponent = @import("../../logic/component/player/PlayerResetCo
 const DungeonInfo = @import("../../fs/DungeonInfo.zig");
 const ResetInfo = @import("../../fs/ResetInfo.zig");
 const item_txn = @import("../../logic/helpers/item_txn.zig");
+const quest_vars = @import("../../logic/helpers/quest_vars.zig");
 const dungeon_reward = @import("../../logic/helpers/dungeon_reward.zig");
 const world_reward = @import("../../logic/helpers/world_reward.zig");
 
@@ -25,7 +26,11 @@ const file_util = @import("../../fs/file_util.zig");
 const comp_util = @import("../../logic/component/comp_util.zig");
 const activity_heavy_h2 = @import("../../logic/helpers/activity_heavy_h2.zig");
 const simple_activity2 = @import("../../logic/helpers/simple_activity2.zig");
+const activity_progress = @import("../../logic/helpers/activity_progress.zig");
 const tower_flow_helper = @import("../../logic/helpers/tower_flow.zig");
+const condition_eval = @import("../../logic/helpers/condition_eval.zig");
+const PlayerQuestComponent = @import("../../logic/component/player/PlayerQuestComponent.zig");
+const PlayerSideQuestComponent = @import("../../logic/component/player/PlayerSideQuestComponent.zig");
 
 const log = std.log.scoped(.dungeon40);
 
@@ -184,6 +189,94 @@ fn switchToInstance(
     try events.enqueue(.initial_scene_join, .{ .location = location, .rotation = rotation });
 }
 
+// Abyss inst entry gate: AbyssInst.ConditionId (12900501+ = quest step
+// story progression) was never checked on the enter path, so a client could
+// enter 9300-9320 directly and light the AbyssPass panel without the quest
+// step done. Fails open when the row has no ConditionId (rows 16-21 carry 0)
+// or the activity is not open. Returns the blocking condition group or 0.
+// InstanceDungeon.EnterCondition is the unlock rule the client shows on the
+// entrance card (InstanceDungeonEntranceModel.CheckInstanceUnlock). Its shapes
+// are [type, value] / [type, value, node]:
+//   1 -> player level >= value
+//   2 -> world level >= value
+//   3 -> quest `value` finished, or in progress with node `node` done
+//   4 -> instance `value` cleared   (needs a clear record; not modelled here)
+//   5 -> activity-level unlock      (needs activity level ledger)
+//   6 -> tower-defense unlock       (needs tower defense state)
+// 503 of 2407 rows author one. Types 4/5/6 have no server-side source, so they
+// are left open rather than guessed; 1/2/3 are checked exactly, which is what
+// stops a level-1 account from walking into any authored level-gated instance.
+fn enterConditionBlocked(
+    assets: *const Assets,
+    info: *const DungeonInfo,
+    basic_comp: *const PlayerBasicComponent,
+    quest_comp: *const PlayerQuestComponent,
+    side_quest_comp: *const PlayerSideQuestComponent,
+    inst: Assets.DataTables.InstanceDungeon,
+) bool {
+    if (inst.EnterCondition.len < 2) return false;
+    const kind = inst.EnterCondition[0];
+    const value = inst.EnterCondition[1];
+    switch (kind) {
+        1 => return basic_comp.info.attributes.level < value,
+        2 => return basic_comp.info.attributes.cur_world_level < value,
+        3 => {
+            const state = quest_vars.questState(assets, quest_comp, &side_quest_comp.quest, value);
+            if (state >= 3) return false;
+            if (state != 2) return true;
+            if (inst.EnterCondition.len >= 3 and inst.EnterCondition[2] > 0) {
+                // In progress: the authored node has to have been walked.
+                return !quest_comp.info.hasNodeHistory(value, inst.EnterCondition[2]);
+            }
+            return false;
+        },
+        // Type 4 is "clear instance `value` first". The same column
+        // planInstExchangeClaim trusts as the clear proof is the prerequisite
+        // instance's first-clear reward count: entering a type-4 instance pays
+        // its FirstRewardId exactly once, so a non-zero count means the
+        // prerequisite was really played through. Leaving this open let a
+        // client enter 8025-8028 (each gated on 8024) straight from the
+        // entrance and collect 50,000 cash apiece with no gameplay.
+        4 => {
+            const prev = assets.tables.instance_dungeon.getDataById(value) orelse return false;
+            if (prev.FirstRewardId <= 0) return false;
+            return DungeonInfo.getCount(info.reward_counts, prev.FirstRewardId) == 0;
+        },
+        // Types 5/6 need an activity-level ledger and a tower-defense state
+        // respectively; neither exists server-side, so they stay open rather
+        // than guessed shut.
+        else => return false,
+    }
+}
+
+fn abyssEntryBlockedGroup(
+    assets: *const Assets,
+    basic_comp: *const PlayerBasicComponent,
+    quest_comp: *const PlayerQuestComponent,
+    side_quest_comp: *const PlayerSideQuestComponent,
+    target_id: i32,
+) i32 {
+    const activity_id = activity_heavy_h2.resolveActivityId(assets, 0, .Abyss);
+    if (activity_id == 0) return 0;
+    for (assets.tables.abyss_inst.items) |row| {
+        if (row.ActivityId != activity_id) continue;
+        if (row.InstId != target_id) continue;
+        if (row.ConditionId <= 0) return 0;
+        const cond = condition_eval.Ctx{
+            .assets = assets,
+            .basic_comp = basic_comp,
+            .quest_comp = quest_comp,
+            .side_quest_comp = side_quest_comp,
+        };
+        // Family 129005xx is a quest-step gate on tutorial tree 221800001,
+        // which the server's StoryPlan does not carry: it can never be driven
+        // here, so it must not lock the layer (see questEntitlementUndrivable).
+        if (condition_eval.questEntitlementUndrivable(cond, row.ConditionId)) return 0;
+        if (!condition_eval.evaluateGroup(cond, row.ConditionId)) return row.ConditionId;
+    }
+    return 0;
+}
+
 pub fn onEnterInstRequest(
     txn: *Transaction(pb.EnterInstRequest),
     alloc: mem.Alloc,
@@ -194,6 +287,8 @@ pub fn onEnterInstRequest(
     scene_comp: *PlayerSceneComponent,
     dungeon_comp: *PlayerDungeonComponent,
     basic_comp: *const PlayerBasicComponent,
+    quest_comp: *const PlayerQuestComponent,
+    side_quest_comp: *const PlayerSideQuestComponent,
 ) !void {
     const now = nowSeconds(io);
     var target_id = txn.message.InstanceId;
@@ -249,6 +344,10 @@ pub fn onEnterInstRequest(
         txn.respond(.{ .ErrorCode = .ErrCreateInstanceHaveNotConfig });
         return;
     };
+    if (abyssEntryBlockedGroup(assets, basic_comp, quest_comp, side_quest_comp, target_id) != 0) {
+        txn.respond(.{ .ErrorCode = .ErrCreateInstanceConditionNotMatch });
+        return;
+    }
     if (txn.message.EntranceId != 0) {
         const entrance = assets.tables.instance_dungeon_entrance.getDataById(txn.message.EntranceId) orelse {
             txn.respond(.{ .ErrorCode = .ErrCreateInstanceHaveNotEntranceConfig });
@@ -258,6 +357,11 @@ pub fn onEnterInstRequest(
             txn.respond(.{ .ErrorCode = .ErrCreateInstanceNotContainEntrance });
             return;
         }
+    }
+
+    if (enterConditionBlocked(assets, &dungeon_comp.info, basic_comp, quest_comp, side_quest_comp, inst)) {
+        txn.respond(.{ .ErrorCode = .ErrCreateInstanceConditionNotMatch });
+        return;
     }
     if (enterControlBlocked(assets, &dungeon_comp.info, inst, now)) {
         txn.respond(.{ .ErrorCode = .ErrCreateInstanceEnterCountNotEnough });
@@ -325,6 +429,51 @@ pub fn onEnterInstRequest(
                     });
                 }
             }
+        }
+    }
+
+    // Entering the DangoBrawl arena (InstanceDungeon 9520, InstSubType 58) is
+    // how a run begins: the client picks a challenge in its own UI, then
+    // enters through the shared instance gate (the 4.0 EnterInstContext has no
+    // DangoBrawl branch, so the challenge cannot ride the request). Record the
+    // challenge the player can reach so DangoBrawlStartFight has a run to
+    // start, then push the run snapshot the client renders.
+    if (inst.InstSubType == 58) {
+        const db_activity = activity_heavy_h2.resolveActivityId(assets, 0, .DangoBrawl);
+        if (db_activity != 0) {
+            var info = simple_activity2.loadInfo(fs, alloc.arena, basic_comp.player_id);
+            const already = simple_activity2.getValue(info, db_activity, activity_heavy_h2.grp_db_save, 0);
+            if (already <= 0) {
+                // Pick the furthest challenge the player has unlocked and not
+                // yet passed; a fresh account starts at the root challenge.
+                const chosen = activity_heavy_h2.dangoBrawlPickChallenge(assets, fs, alloc.arena, basic_comp.player_id, db_activity);
+                if (chosen > 0) {
+                    // A newly opened run starts on round 0 with no coin of its
+                    // own; DangoBrawlRun is the ledger, so every field it reads
+                    // has to be written here or StartFight sees a stale run.
+                    info = activity_progress.set(alloc.arena, info, db_activity, activity_heavy_h2.grp_db_save, 0, chosen) catch info;
+                    info = activity_progress.set(alloc.arena, info, db_activity, activity_heavy_h2.grp_db_run_round, 0, 0) catch info;
+                    info = activity_progress.set(alloc.arena, info, db_activity, activity_heavy_h2.grp_db_run_coin, 0, 0) catch info;
+                    info = activity_progress.set(alloc.arena, info, db_activity, activity_heavy_h2.grp_db_run_win, 0, 0) catch info;
+                    info = activity_progress.set(alloc.arena, info, db_activity, activity_heavy_h2.grp_db_run_lose, 0, 0) catch info;
+                    info = activity_progress.set(alloc.arena, info, db_activity, activity_heavy_h2.grp_db_shop_refresh_count, 0, 0) catch info;
+                    info = activity_progress.set(alloc.arena, info, db_activity, activity_heavy_h2.grp_db_phase, 0, 0) catch info;
+                    if (simple_activity2.saveInfo(fs, alloc.arena, basic_comp.player_id, info)) {
+                        log.info("dango brawl run opened challenge={d}", .{chosen});
+                    }
+                }
+            }
+            // The arena screen has no other snapshot channel: entering 9520
+            // must hand the client the run header, bag and event slots.
+            activity_heavy_h2.dangoBrawlPushBoard(.{
+                .assets = assets,
+                .fs = fs,
+                .arena = alloc.arena,
+                .gpa = alloc.gpa,
+                .io = io,
+                .conn = txn.conn,
+                .player_id = basic_comp.player_id,
+            });
         }
     }
 

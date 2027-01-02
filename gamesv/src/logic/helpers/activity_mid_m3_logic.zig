@@ -759,16 +759,28 @@ fn dropCatchLevelEntry(
     };
 }
 
+/// One row's reward states moved (a level was finished or claimed, or a new
+/// best score crossed a threshold). 4.0's
+/// `DropCatchLevelRewardUpdateNotify` (17472, `DropCatchLevelInfos@3`) carries
+/// exactly the entries `dropCatchLevelEntry` already builds, so a per-row
+/// change does not need to re-send the whole activity panel.
 fn pushDropCatchLevelNotify(
     ctx: simple_activity2.Ctx,
     activity_id: i32,
     row: Assets.DataTables.DropCatchGameplay,
     info: ActivityProgressInfo,
 ) void {
-    _ = ctx;
-    _ = activity_id;
-    _ = row;
-    _ = info;
+    var entries: std.ArrayList(pb.DropCatchLevelInfo) = .empty;
+    const entry = dropCatchLevelEntry(ctx.alloc.arena, ctx.assets, info, activity_id, row) catch |err| {
+        log.err("failed to build dropcatch level entry {d}: {t}", .{ row.Id, err });
+        return;
+    };
+    entries.append(ctx.alloc.arena, entry) catch return;
+    ctx.conn.push(ctx.alloc.gpa, ctx.io, pb.DropCatchLevelRewardUpdateNotify{
+        .DropCatchLevelInfos = entries,
+    }) catch |err| {
+        log.err("failed to push dropcatch level update {d}: {t}", .{ row.Id, err });
+    };
 }
 
 pub fn buildDropCatch(ctx: simple_activity2.BuildContext) !pb.DropCatchActivityInfo {

@@ -769,7 +769,7 @@ pub fn onEquipTakeOnRequest(
                     entity,
                     buffs,
                     current_weapon_reson.Effect,
-                    old_weapon_reson.?.Effect,
+                    if (old_weapon_reson) |reson| reson.Effect else &.{},
                 );
 
                 equip.weapon_id = if (old_weapon) |ow| ow.id else 0;
